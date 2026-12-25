@@ -322,7 +322,12 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     void executeGuardedAction(
       `XY 变量矩阵 (${cols}×${rows} = ${cols * rows} 格)`,
       async (token) => {
-        await client.enqueueXySweep(spec, token)
+        const items = await client.enqueueXySweep(spec, token)
+        setQueue((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id))
+          const missing = items.filter((i) => !existingIds.has(i.id))
+          return missing.length > 0 ? [...prev, ...missing] : prev
+        })
         setXyModalOpen(false)
         setRightTab('queue')
       },

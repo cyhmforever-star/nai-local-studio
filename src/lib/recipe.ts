@@ -563,7 +563,9 @@ export function estimateBatchCostLocal(
 
     let uncached = 0
     for (const vibe of activeVibes) {
-      const hasEncoding = vibe.encodings.some((e) => e.model === eff.effectiveModel && e.encoding.length > 0)
+      const hasEncoding = vibe.encodings.some(
+        (e) => e.model === eff.effectiveModel && e.encoding.trim().length > 0,
+      )
       if (hasEncoding) continue
       const key = `${vibe.id || vibe.imageBase64 || vibe.name}:${eff.effectiveModel}:${vibe.informationExtracted}`
       if (seenUncached.has(key)) continue

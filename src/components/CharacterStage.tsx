@@ -146,10 +146,6 @@ export function CharacterStage({
 
   function handleStagePointerMove(e: PointerEvent<HTMLDivElement>) {
     if (draggingIdx === null) return
-    if (e.buttons === 0) {
-      setDraggingIdx(null)
-      return
-    }
     const pos = pointerToPosition(e)
     setCharacterCoord(draggingIdx, pos)
   }

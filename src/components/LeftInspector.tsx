@@ -929,9 +929,8 @@ export function LeftInspector({
         {recipe.vibes.length > 0 && (
           <div className="conditioning-list">
             {recipe.vibes.map((vibe, idx) => {
-              const targetVibeModel = eff.effectiveV5 ? 'nai-diffusion-4-5-full' : eff.effectiveModel
               const cached = vibe.encodings.some(
-                (e) => e.model === targetVibeModel && e.encoding.length > 0,
+                (e) => e.model === eff.effectiveModel && e.encoding.trim().length > 0,
               )
               return (
                 <div

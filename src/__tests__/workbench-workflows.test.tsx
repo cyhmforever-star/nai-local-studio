@@ -722,11 +722,14 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
 
     const board = screen.getByTestId('character-2d-stage')
     const pin1 = screen.getByRole('button', { name: '角色标记 #1' })
-    const initialX = char1X.value
+    // Synthetic pointerMove (buttons === 0 in jsdom) drags pin1 cleanly to snapped cell (0.9, 0.1)
     fireEvent.pointerDown(pin1, { clientX: 125, clientY: 125, pointerId: 1 })
+    fireEvent.pointerMove(board, { clientX: 225, clientY: 25, pointerId: 1 })
+    expect(char1X.value).toBe('0.9')
+    // Releasing pointer outside stage stops drag so subsequent hover move does not reposition pin1
     fireEvent.pointerUp(document.body, { clientX: 240, clientY: 240, pointerId: 1 })
     fireEvent.pointerMove(board, { clientX: 15, clientY: 15, buttons: 0, pointerId: 1 })
-    expect(char1X.value).toBe(initialX)
+    expect(char1X.value).toBe('0.9')
 
     // 5. Vibe cache badge reflects target model (V4.5 Full cached vs V4.5 Curated uncached +2 Anlas)
     const fullOnlyVibe = new File(
