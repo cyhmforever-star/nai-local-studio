@@ -30,10 +30,32 @@ pub enum StudioError {
     InvalidSubscription,
     #[error("Anlas confirmation required")]
     GuardrailConfirmationRequired(CostEstimate),
+    #[error("Invalid parameters: {0}")]
+    Validation(String),
+    #[error("Protocol error: {0}")]
+    Protocol(String),
+    #[error("No NovelAI metadata found: {0}")]
+    NoMetadata(String),
+    #[error("Resource not found: {0}")]
+    NotFound(String),
+    #[error("File I/O error: {0}")]
+    Io(String),
+    #[error("NovelAI rate limited the request")]
+    RateLimited,
+    #[error("Insufficient Anlas balance")]
+    InsufficientAnlas,
+    #[error("Request may have been billed before failure: {0}")]
+    MaybeProcessed(String),
     #[error("Operation not implemented: {0}")]
     NotImplemented(&'static str),
     #[error("No gateway fixture configured for {0}")]
     MissingFixture(&'static str),
+}
+
+impl From<std::io::Error> for StudioError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.kind().to_string())
+    }
 }
 
 impl From<rusqlite::Error> for StudioError {

@@ -261,10 +261,33 @@ export interface BootstrapState {
 export type StudioError =
   | { code: 'GuardrailConfirmationRequired'; data: CostEstimate }
   | { code: 'HttpStatus'; data: number }
-  | { code: 'MissingFixture' | 'NotImplemented'; data: string }
-  | { code: 'MissingToken' | 'InvalidToken' | 'VaultUnavailable' | 'AccountChanged'
-    | 'Database' | 'InvalidArchiveDirectory' | 'Unauthorized' | 'Network'
-    | 'InvalidSubscription' | 'PreviewOnly' }
+  | {
+      code:
+        | 'Validation'
+        | 'Protocol'
+        | 'NoMetadata'
+        | 'NotFound'
+        | 'Io'
+        | 'MaybeProcessed'
+        | 'MissingFixture'
+        | 'NotImplemented'
+      data: string
+    }
+  | {
+      code:
+        | 'MissingToken'
+        | 'InvalidToken'
+        | 'VaultUnavailable'
+        | 'AccountChanged'
+        | 'Database'
+        | 'InvalidArchiveDirectory'
+        | 'Unauthorized'
+        | 'Network'
+        | 'InvalidSubscription'
+        | 'RateLimited'
+        | 'InsufficientAnlas'
+        | 'PreviewOnly'
+    }
 
 export interface StudioEvents {
   AccountUpdated: AccountState | null

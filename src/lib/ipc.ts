@@ -113,6 +113,14 @@ export function errorMessage(error: unknown): string {
     case 'Network': return '无法连接到 NovelAI，请检查网络后再试。'
     case 'InvalidSubscription': return '无法读取订阅信息，请稍后重试。'
     case 'HttpStatus': return 'NovelAI 服务暂时不可用，请稍后刷新。'
+    case 'RateLimited': return '请求过于频繁，请稍后重试。'
+    case 'InsufficientAnlas': return 'Anlas 余额不足，无法完成此次请求。'
+    case 'Validation': return `参数校验未通过：${(error as { data: string }).data}`
+    case 'Protocol': return `协议解析失败：${(error as { data: string }).data}`
+    case 'NoMetadata': return '未在该图片中检测到 NovelAI 生成元数据。'
+    case 'NotFound': return '未找到请求的目标资源。'
+    case 'Io': return '本地文件读写失败，请检查目录权限与磁盘空间。'
+    case 'MaybeProcessed': return '连接在服务端响应前中断，请求可能已扣费，已停止自动重试。'
     case 'PreviewOnly': return '浏览器预览无法验证订阅，请在桌面应用中连接。'
     default: return '操作未完成，请重试。'
   }
