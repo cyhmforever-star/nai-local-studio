@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -31,7 +32,7 @@ interface PromptEditorProps {
   tokenBudget?: number
   client: StudioIpc
   onChange: (nextValue: string) => void
-  onRegisterInserter?: (insertFn: (token: string) => void) => void
+  onRegisterInserter?: (insertFn: (token: string) => void) => (() => void) | void
 }
 
 export function PromptEditor({
@@ -54,6 +55,7 @@ export function PromptEditor({
   const weightSeqRef = useRef(0)
   const latestValueRef = useRef(value)
   latestValueRef.current = value
+  const unregisterInserterRef = useRef<(() => void) | void>(undefined)
 
   const [suggestions, setSuggestions] = useState<TagSuggestion[]>([])
   const [activeIndex, setActiveIndex] = useState(0)
@@ -78,7 +80,7 @@ export function PromptEditor({
     const after = current.slice(end)
     const needsLeadSep = before.trim().length > 0 && !/,\s*$/.test(before)
     const needsTrailSep = after.trim().length === 0 || !/^\s*,/.test(after)
-    const prefix = needsLeadSep ? (before.endsWith(' ') ? ', ' : ', ') : ''
+    const prefix = needsLeadSep ? ', ' : ''
     const suffix = needsTrailSep ? ', ' : ''
     const cleanBefore = needsLeadSep ? before.replace(/\s+$/, '') : before
     const nextText = `${cleanBefore}${prefix}${token}${suffix}${after}`
@@ -88,9 +90,25 @@ export function PromptEditor({
     el?.focus()
   }
 
+  const insertImplRef = useRef(insertTokenAtCursor)
+  insertImplRef.current = insertTokenAtCursor
+
+  const stableInserter = useCallback((token: string) => {
+    insertImplRef.current(token)
+  }, [])
+
   function handleFocus() {
-    onRegisterInserter?.(insertTokenAtCursor)
+    unregisterInserterRef.current?.()
+    unregisterInserterRef.current = onRegisterInserter?.(stableInserter)
   }
+
+  // Clean up registered inserter on unmount so stale closures never clobber restored prompts
+  useEffect(() => {
+    return () => {
+      unregisterInserterRef.current?.()
+      unregisterInserterRef.current = undefined
+    }
+  }, [])
 
   useEffect(() => {
     if (!tokenSpan || disabled) {
@@ -132,7 +150,9 @@ export function PromptEditor({
   function pickSuggestion(item: TagSuggestion) {
     if (!tokenSpan) return
     const applied = applyAutocompleteSuggestion(value, tokenSpan, item.tag)
-    pendingSelectionRef.current = { start: applied.caret, end: applied.caret }
+    if (applied.text !== value) {
+      pendingSelectionRef.current = { start: applied.caret, end: applied.caret }
+    }
     setOpen(false)
     setTokenSpan(null)
     onChange(applied.text)
@@ -151,13 +171,15 @@ export function PromptEditor({
       const selStart = el.selectionStart ?? value.length
       const selEnd = el.selectionEnd ?? selStart
 
-      // Immediate 1:1 Rust-mirrored local adjustment so rapid repeated shortcuts never lose selection
+      // Immediate 1:1 Rust-mirrored local adjustment; only arm pendingSelectionRef if text actually changed
       const localAdjusted = adjustTagWeightPure(value, selStart, selEnd, delta)
-      pendingSelectionRef.current = {
-        start: localAdjusted.selectionStart,
-        end: localAdjusted.selectionEnd,
+      if (localAdjusted.prompt !== value) {
+        pendingSelectionRef.current = {
+          start: localAdjusted.selectionStart,
+          end: localAdjusted.selectionEnd,
+        }
+        onChange(localAdjusted.prompt)
       }
-      onChange(localAdjusted.prompt)
 
       // Also notify/reconcile through StudioCore IPC contract
       const seq = ++weightSeqRef.current

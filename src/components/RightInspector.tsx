@@ -21,8 +21,8 @@ interface RightInspectorProps {
   queue: QueueItem[]
   client: StudioIpc
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
-  onSaveCharacterAsCard: (name: string, character: CharacterPrompt) => Promise<void>
-  onRegisterInserter: (insertFn: (token: string) => void) => void
+  onSaveCharacterAsCard: (name: string, character: CharacterPrompt) => Promise<boolean>
+  onRegisterInserter: (insertFn: (token: string) => void) => (() => void) | void
   onPauseQueue: () => void
   onResumeQueue: () => void
   onCancelQueueItem: (id: string) => void
@@ -107,7 +107,7 @@ export function RightInspector({
             <PromptEditor
               id="base-positive-prompt"
               label="正向提示词 (Base Prompt)"
-              rows={5}
+              rows={4}
               placeholder="输入英文 Danbooru 标签或中文别名（如：白发、景深、逆光）触发补全；支持 __wildcard__ 与 ||a|b||"
               value={recipe.prompt}
               model={recipe.model}
@@ -121,9 +121,9 @@ export function RightInspector({
             <PromptEditor
               id="base-negative-prompt"
               label="反向提示词 (Undesired Content)"
-              rows={3}
+              rows={2}
               disabled={eff.effectiveMedium}
-              disabledNote="V5 Medium 极速档位锁定官方 Heavy 反向词预设，不发送自定义反向词（启用精准参考自动升格 High 后可生效）。"
+              disabledNote="V5 Medium 极速档位跳过反向词预设与自定义反向词（启用精准参考自动升格 High 后可生效）。"
               placeholder="需要排除的元素标签（与左侧反向词预设自动拼装）"
               value={recipe.negativePrompt}
               model={recipe.model}

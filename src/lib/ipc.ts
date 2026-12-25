@@ -890,22 +890,45 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return [...snippets]
     },
     async upsertSnippet(snippet) {
-      const saved = { ...snippet, id: snippet.id.trim() || previewId('snip') }
+      const cleanName = snippet.name.trim()
+      const cleanText = snippet.text.replace(/^[,\s]+|[,\s]+$/g, '')
+      if (!cleanName || !cleanText) {
+        throw { code: 'Validation', data: 'Snippet name and text are required' } satisfies StudioError
+      }
+      const id = snippet.id.trim() || previewId('snip')
+      if (snippets.some((s) => s.id !== id && s.name.toLowerCase() === cleanName.toLowerCase())) {
+        throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
+      }
+      const saved = { ...snippet, id, name: cleanName, text: snippet.text.trim() }
       snippets = [...snippets.filter((s) => s.id !== saved.id), saved]
       return saved
     },
     async deleteSnippet(id) {
+      if (!snippets.some((s) => s.id === id)) {
+        throw { code: 'NotFound', data: 'Library item' } satisfies StudioError
+      }
       snippets = snippets.filter((s) => s.id !== id)
     },
     async listCharacterCards() {
       return [...characterCards]
     },
     async upsertCharacterCard(card) {
-      const saved = { ...card, id: card.id.trim() || previewId('card') }
+      const cleanName = card.name.trim()
+      if (!cleanName) {
+        throw { code: 'Validation', data: 'Library ID and name are required' } satisfies StudioError
+      }
+      const id = card.id.trim() || previewId('card')
+      if (characterCards.some((c) => c.id !== id && c.name.toLowerCase() === cleanName.toLowerCase())) {
+        throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
+      }
+      const saved = { ...card, id, name: cleanName }
       characterCards = [...characterCards.filter((c) => c.id !== saved.id), saved]
       return saved
     },
     async deleteCharacterCard(id) {
+      if (!characterCards.some((c) => c.id === id)) {
+        throw { code: 'NotFound', data: 'Library item' } satisfies StudioError
+      }
       characterCards = characterCards.filter((c) => c.id !== id)
     },
     async listWildcards() {
@@ -913,10 +936,20 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     },
     async upsertWildcard(wildcard) {
       const normalizedName = wildcard.name.trim().replace(/^__+/, '').replace(/__+$/, '').trim()
+      if (!normalizedName || normalizedName.includes('__') || /[,\r\n|]/.test(normalizedName)) {
+        throw { code: 'Validation', data: 'Invalid wildcard name' } satisfies StudioError
+      }
       const cleanedEntries = wildcard.entries.map((e) => e.trim()).filter(Boolean)
+      if (cleanedEntries.length === 0) {
+        throw { code: 'Validation', data: 'Wildcard needs at least one entry' } satisfies StudioError
+      }
+      const id = wildcard.id.trim() || previewId('wild')
+      if (wildcards.some((w) => w.id !== id && w.name.toLowerCase() === normalizedName.toLowerCase())) {
+        throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
+      }
       const saved = {
         ...wildcard,
-        id: wildcard.id.trim() || previewId('wild'),
+        id,
         name: normalizedName,
         entries: cleanedEntries,
       }
@@ -924,6 +957,9 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return saved
     },
     async deleteWildcard(id) {
+      if (!wildcards.some((w) => w.id === id)) {
+        throw { code: 'NotFound', data: 'Library item' } satisfies StudioError
+      }
       wildcards = wildcards.filter((w) => w.id !== id)
     },
     async suggestTags(query) {

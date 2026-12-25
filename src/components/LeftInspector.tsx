@@ -60,13 +60,13 @@ interface LeftInspectorProps {
   onExportVibes: () => Promise<void>
   onChooseDirectory: () => void
   onInsertPromptToken: (token: string) => void
-  onUpsertSnippet: (snippet: Snippet) => Promise<void>
-  onDeleteSnippet: (id: string) => Promise<void>
+  onUpsertSnippet: (snippet: Snippet) => Promise<boolean>
+  onDeleteSnippet: (id: string) => Promise<boolean>
   onApplyCharacterCard: (card: CharacterCard) => void
-  onUpsertCharacterCard: (card: CharacterCard) => Promise<void>
-  onDeleteCharacterCard: (id: string) => Promise<void>
-  onUpsertWildcard: (wildcard: Wildcard) => Promise<void>
-  onDeleteWildcard: (id: string) => Promise<void>
+  onUpsertCharacterCard: (card: CharacterCard) => Promise<boolean>
+  onDeleteCharacterCard: (id: string) => Promise<boolean>
+  onUpsertWildcard: (wildcard: Wildcard) => Promise<boolean>
+  onDeleteWildcard: (id: string) => Promise<boolean>
 }
 
 export function LeftInspector({
@@ -288,7 +288,7 @@ export function LeftInspector({
 
             {eff.effectiveMedium && (
               <p className="subtle-note">
-                V5 Medium 蒸馏档位固定 14 步与 Euler Ancestral，自动使用预设反向词，不发送自定义反向词与 CFG Rescale。
+                V5 Medium 蒸馏档位固定 14 步与 Euler Ancestral，跳过反向词预设、自定义反向词与 CFG Rescale。
               </p>
             )}
           </div>
@@ -576,7 +576,7 @@ export function LeftInspector({
             <select
               id="recipe-uc-preset"
               disabled={eff.effectiveMedium}
-              value={eff.effectiveMedium ? 'heavy' : recipe.ucPreset}
+              value={eff.effectiveMedium ? 'none' : recipe.ucPreset}
               onChange={(e) => onChangeRecipe((prev) => ({
                 ...prev,
                 ucPreset: e.target.value as UcPreset,
@@ -929,7 +929,10 @@ export function LeftInspector({
         {recipe.vibes.length > 0 && (
           <div className="conditioning-list">
             {recipe.vibes.map((vibe, idx) => {
-              const cached = vibe.encodings.length > 0
+              const targetVibeModel = eff.effectiveV5 ? 'nai-diffusion-4-5-full' : eff.effectiveModel
+              const cached = vibe.encodings.some(
+                (e) => e.model === targetVibeModel && e.encoding.length > 0,
+              )
               return (
                 <div
                   key={vibe.id || idx}

@@ -2,9 +2,16 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import { createPreviewIpc, PREVIEW_PNG_BASE64 } from '../lib/ipc'
-import { adjustTagWeightPure, parseXyValues, snapV45Coord } from '../lib/recipe'
-import type { AccountState, QueueItem } from '../types/domain'
+import { createPreviewIpc, PREVIEW_PNG_BASE64, type StudioIpc } from '../lib/ipc'
+import {
+  adjustTagWeightPure,
+  applyAutocompleteSuggestion,
+  createDefaultRecipe,
+  extractAutocompleteToken,
+  parseXyValues,
+  snapV45Coord,
+} from '../lib/recipe'
+import type { AccountState, ArchivedImage, QueueItem } from '../types/domain'
 
 const opusAccount: AccountState = {
   tier: 3,
@@ -513,5 +520,232 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
 
     await user.click(screen.getByRole('tab', { name: /角色卡/ }))
     expect(await screen.findByText('蓝瞳少年')).toBeVisible()
+  })
+
+  it('deduplicates Gallery PNG reads to O(N), hydrates items >36, and isolates Gallery filters from Workbench recent images', async () => {
+    const user = userEvent.setup()
+    const makeArchiveFixture = (idx: number): ArchivedImage => {
+      const r = createDefaultRecipe('nai-diffusion-5-full')
+      r.prompt = `tag_${idx}`
+      r.seed = 2000 + idx
+      return {
+        id: `arch-${idx}`,
+        path: `/tmp/archive/arch-${idx}.png`,
+        model: 'nai-diffusion-5-full',
+        modelHash: '657484A5',
+        seed: 2000 + idx,
+        width: 832,
+        height: 1216,
+        tags: [`tag_${idx}`],
+        starred: false,
+        recipe: r,
+        resolved: { prompt: r.prompt, negativePrompt: '', seed: 2000 + idx, characters: [] },
+        createdAt: 1700000000 + idx,
+      }
+    }
+
+    const fixtures = Array.from({ length: 42 }, (_, i) => makeArchiveFixture(i))
+    const readCounts = new Map<string, number>()
+    const base = createPreviewIpc(opusAccount)
+    const client: StudioIpc = {
+      ...base,
+      listArchivedImages: vi.fn(async (params) => {
+        if (params?.searchQuery === 'non-existent-tag') return []
+        return fixtures
+      }),
+      readArchivedImageDataUrl: vi.fn(async (id) => {
+        readCounts.set(id, (readCounts.get(id) ?? 0) + 1)
+        await new Promise((resolve) => setTimeout(resolve, 4))
+        return `data:image/png;base64,${PREVIEW_PNG_BASE64}`
+      }),
+    }
+
+    render(<App client={client} />)
+    expect(await screen.findByText('Seed 2000')).toBeVisible()
+
+    // Switch to Gallery -> inspect item #40 (beyond initial 24/36 batch) and verify single-read O(N) guarantee
+    await user.click(screen.getByRole('button', { name: '图库' }))
+    const grid = await screen.findByRole('list', { name: '归档作品网格' })
+    await waitFor(() => expect(within(grid).getAllByRole('listitem')).toHaveLength(42))
+
+    await user.click(within(grid).getAllByRole('listitem')[40])
+    await waitFor(() => expect(readCounts.get('arch-40') ?? 0).toBe(1))
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const maxReads = Math.max(0, ...Array.from(readCounts.values()))
+    expect(maxReads).toBe(1)
+
+    // Filter Gallery to 0 matches, then return to Workbench -> recent output Seed 2000 remains intact
+    await user.type(screen.getByLabelText('搜索归档图片'), 'non-existent-tag')
+    await waitFor(() => expect(screen.getByText('0 张 PNG')).toBeVisible())
+    await user.click(screen.getByRole('button', { name: '工作台' }))
+    expect(screen.getByText('Seed 2000')).toBeVisible()
+  })
+
+  it('surfaces Library CRUD errors without losing drafts, deduplicates CharacterCard references, and preserves live QueueUpdated status', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+
+    // QueueUpdated delivers Running before enqueueGeneration promise settles
+    let queueHandler: ((items: QueueItem[]) => void) | null = null
+    const origListen = client.listen.bind(client)
+    vi.spyOn(client, 'listen').mockImplementation(async (event, handler) => {
+      if (event === 'QueueUpdated') {
+        queueHandler = handler as (items: QueueItem[]) => void
+      }
+      return origListen(event, handler)
+    })
+    vi.spyOn(client, 'enqueueGeneration').mockImplementationOnce(async (recipe) => {
+      const runningItem: QueueItem = {
+        id: 'q-live-fast',
+        recipe,
+        resolved: { prompt: recipe.prompt, negativePrompt: '', seed: 777, characters: [] },
+        status: 'Running',
+        estimatedAnlas: 0,
+        error: null,
+        sweepId: null,
+        archivedImageIds: [],
+        createdAt: 1,
+      }
+      queueHandler?.([runningItem])
+      // Return older Pending snapshot after live Running event already arrived
+      return [{ ...runningItem, status: 'Pending' }]
+    })
+
+    render(<App client={client} />)
+
+    // 1. Library duplicate snippet name surfaces alert and retains typed draft
+    const snipName = (await screen.findByLabelText('词条名称')) as HTMLInputElement
+    const snipBody = screen.getByLabelText('词条内容') as HTMLTextAreaElement
+    await user.type(snipName, '胶片光')
+    await user.type(snipBody, 'film_grain')
+    await user.click(screen.getByRole('button', { name: /新建词条/ }))
+    expect(snipName.value).toBe('')
+
+    await user.type(snipName, '胶片光')
+    await user.type(snipBody, 'duplicate_body')
+    await user.click(screen.getByRole('button', { name: /新建词条/ }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Library name is already in use')
+    expect(snipName.value).toBe('胶片光')
+
+    // 2. Character Card with bound PreciseReference deduplicates (kind, imageBase64) across repeated applies
+    await user.upload(screen.getByLabelText('上传精准参考图'), makeDummyPngFile('bound-ref.png'))
+    await user.click(screen.getByRole('tab', { name: /角色卡/ }))
+    await user.type(screen.getByLabelText('角色卡名称'), '双子角色')
+    await user.type(screen.getByLabelText('角色卡正向词'), '1girl, twin_braids')
+    await user.click(screen.getByRole('button', { name: /保存角色卡/ }))
+    const applyBtn = await screen.findByRole('button', { name: /载入角色/ })
+    await user.click(applyBtn)
+    await user.click(applyBtn)
+    // Two characters instantiated, but Precise Reference remains 1/16 (not duplicated to 2/16 or 3/16)
+    expect(screen.getByText('1/16 · +5 Anlas/张')).toBeVisible()
+    expect(screen.getByText('2 / 32 角色')).toBeVisible()
+
+    // 3. Disable guardrail for direct enqueue test and verify Running status is not clobbered back to Pending
+    await user.click(screen.getByRole('switch', { name: 'Anlas Guardrail' }))
+    await user.click(screen.getByRole('button', { name: /生成 \/ 加入队列/ }))
+    await user.click(screen.getByRole('tab', { name: /生成队列/ }))
+    expect(await screen.findByText('生成中')).toBeVisible()
+  })
+
+  it('guards PromptEditor caret on no-op shortcuts, preserves :: on weighted autocomplete, cleans up unmounted inserters, and enforces V5/V4.5 stage/vibe invariants', async () => {
+    // Weighted autocomplete with trailing space preserves closing `::`
+    const weightedText = '1.2::白发:: '
+    const span = extractAutocompleteToken(weightedText, 7)
+    expect(span).not.toBeNull()
+    expect(applyAutocompleteSuggestion(weightedText, span!, 'white_hair').text).toBe(
+      '1.2::white_hair::, ',
+    )
+
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+    render(<App client={client} />)
+
+    // 1. No-op Ctrl+ArrowUp after trailing comma must not hijack caret on subsequent edit
+    const promptBox = (await screen.findByLabelText('正向提示词 (Base Prompt)')) as HTMLTextAreaElement
+    fireEvent.change(promptBox, { target: { value: '1girl, ' } })
+    promptBox.setSelectionRange(7, 7)
+    fireEvent.keyDown(promptBox, { key: 'ArrowUp', ctrlKey: true })
+    promptBox.setSelectionRange(0, 0)
+    fireEvent.change(promptBox, {
+      target: { value: 'a1girl, ', selectionStart: 1, selectionEnd: 1 },
+    })
+    expect(promptBox.selectionStart).toBe(1)
+
+    // 2. Unmounted PromptEditor cleans up inserter so inserting snippet on Queue tab never reverts restored prompt
+    fireEvent.focus(promptBox)
+    fireEvent.change(promptBox, { target: { value: 'stale_draft' } })
+    await user.click(screen.getByRole('tab', { name: /生成队列/ }))
+    // Update prompt via reverse import while PromptEditor is unmounted
+    const importedPng = buildPngWithTextChunks({
+      Comment: JSON.stringify({
+        model: 'nai-diffusion-5-full',
+        prompt: 'restored_night_scene',
+        width: 832,
+        height: 1216,
+        steps: 23,
+        scale: 7,
+        seed: 5566,
+      }),
+    })
+    await user.upload(screen.getByLabelText('导入图片 / Vibe 逆向解析'), importedPng)
+    await user.type(screen.getByLabelText('词条名称'), '光效')
+    await user.type(screen.getByLabelText('词条内容'), 'backlighting')
+    await user.click(screen.getByRole('button', { name: /新建词条/ }))
+    await user.click(await screen.findByRole('button', { name: '插入提示词' }))
+    await user.click(screen.getByRole('tab', { name: /提示词与多角色/ }))
+    const remountedPrompt = (await screen.findByLabelText('正向提示词 (Base Prompt)')) as HTMLTextAreaElement
+    expect(remountedPrompt.value).toContain('restored_night_scene')
+    expect(remountedPrompt.value).toContain('backlighting')
+    expect(remountedPrompt.value).not.toContain('stale_draft')
+
+    // 3. V5 Medium disabled UC preset shows 'none' (matching Rust UcPreset::None)
+    await user.click(screen.getByRole('button', { name: 'Medium (14步极速)' }))
+    const ucSelect = screen.getByLabelText('反向词预设') as HTMLSelectElement
+    expect(ucSelect).toBeDisabled()
+    expect(ucSelect.value).toBe('none')
+    await user.click(screen.getByRole('button', { name: 'High (标准高精)' }))
+
+    // 4. V5 (7 chars) -> V4.5 caps enabled characters at 6, sets X/Y min=0.1 step=0.2, and releases pointer outside stage
+    const addCharBtn = screen.getByRole('button', { name: /添加角色/ })
+    for (let i = 0; i < 7; i += 1) {
+      await user.click(addCharBtn)
+    }
+    await user.click(screen.getByRole('button', { name: /V4\.5 Full/ }))
+    const char7Toggle = screen.getByLabelText('启用角色 #7') as HTMLInputElement
+    expect(char7Toggle).toBeDisabled()
+    expect(screen.getAllByRole('button', { name: /角色标记 #\d+/ })).toHaveLength(6)
+
+    const char1X = screen.getByLabelText('角色 #1 X 坐标') as HTMLInputElement
+    expect(char1X.min).toBe('0.1')
+    expect(char1X.max).toBe('0.9')
+    expect(char1X.step).toBe('0.2')
+
+    const board = screen.getByTestId('character-2d-stage')
+    const pin1 = screen.getByRole('button', { name: '角色标记 #1' })
+    const initialX = char1X.value
+    fireEvent.pointerDown(pin1, { clientX: 125, clientY: 125, pointerId: 1 })
+    fireEvent.pointerUp(document.body, { clientX: 240, clientY: 240, pointerId: 1 })
+    fireEvent.pointerMove(board, { clientX: 15, clientY: 15, buttons: 0, pointerId: 1 })
+    expect(char1X.value).toBe(initialX)
+
+    // 5. Vibe cache badge reflects target model (V4.5 Full cached vs V4.5 Curated uncached +2 Anlas)
+    const fullOnlyVibe = new File(
+      [
+        JSON.stringify({
+          identifier: 'novelai-vibe-transfer',
+          version: 1,
+          type: 'encoding',
+          name: 'ModelScopedVibe',
+          encodings: { v45full: { h1: { encoding: 'ENC_DATA' } } },
+        }),
+      ],
+      'scoped.naiv4vibe',
+      { type: 'application/json' },
+    )
+    await user.upload(screen.getByLabelText('导入 Vibe 文件'), fullOnlyVibe)
+    const vibeCard = (await screen.findByText('ModelScopedVibe')).closest('.conditioning-card')!
+    expect(vibeCard).toHaveTextContent('SHA-256 已缓存 · 0 Anlas')
+    await user.click(screen.getByRole('button', { name: /V4\.5 Curated/ }))
+    expect(vibeCard).toHaveTextContent('首次编码 +2 Anlas')
   })
 })

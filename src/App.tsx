@@ -70,7 +70,9 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [snippets, setSnippets] = useState<Snippet[]>([])
   const [characterCards, setCharacterCards] = useState<CharacterCard[]>([])
   const [wildcards, setWildcards] = useState<Wildcard[]>([])
+  // Keep Workbench recent outputs isolated from Gallery filtered queries
   const [archivedImages, setArchivedImages] = useState<ArchivedImage[]>([])
+  const [galleryImages, setGalleryImages] = useState<ArchivedImage[]>([])
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({})
   const [activeImageId, setActiveImageId] = useState<string | null>(null)
   const [importNotice, setImportNotice] = useState<ReverseImportNotice | null>(null)
@@ -79,6 +81,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   const dragDepthRef = useRef(0)
   const promptInserterRef = useRef<((token: string) => void) | null>(null)
+  const loadedUrlIdsRef = useRef<Set<string>>(new Set())
+  const inFlightUrlIdsRef = useRef<Set<string>>(new Set())
   const importBackupRef = useRef<{
     before: GenerationRecipe
     imported: GenerationRecipe
@@ -88,18 +92,39 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     setState((current) => current && { ...current, ...changes })
   }
 
+  const handleRegisterInserter = useCallback((fn: (token: string) => void) => {
+    promptInserterRef.current = fn
+    return () => {
+      if (promptInserterRef.current === fn) {
+        promptInserterRef.current = null
+      }
+    }
+  }, [])
+
+  // O(N) deduplicated disk read: each archived image ID is read at most once concurrently or sequentially
   const ensureImageUrl = useCallback((id: string) => {
+    if (!id || loadedUrlIdsRef.current.has(id) || inFlightUrlIdsRef.current.has(id)) {
+      return
+    }
+    inFlightUrlIdsRef.current.add(id)
     void client
       .readArchivedImageDataUrl(id)
       .then((dataUrl) => {
+        inFlightUrlIdsRef.current.delete(id)
+        loadedUrlIdsRef.current.add(id)
         setImageUrls((prev) => (prev[id] ? prev : { ...prev, [id]: dataUrl }))
       })
-      .catch(() => {})
+      .catch(() => {
+        inFlightUrlIdsRef.current.delete(id)
+      })
   }, [client])
 
   // Primary bootstrap + live event subscriptions
   useEffect(() => {
     let active = true
+    loadedUrlIdsRef.current.clear()
+    inFlightUrlIdsRef.current.clear()
+
     const unlisteners: Promise<(() => void) | undefined>[] = [
       client.listen('AccountUpdated', (account) => {
         if (active) patch({ account })
@@ -121,6 +146,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       client.listen('ArchiveIndexed', (img) => {
         if (!active) return
         setArchivedImages((prev) => [img, ...prev.filter((x) => x.id !== img.id)])
+        setGalleryImages((prev) => [img, ...prev.filter((x) => x.id !== img.id)])
         setActiveImageId(img.id)
         setLiveFrame(null)
         ensureImageUrl(img.id)
@@ -157,6 +183,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       void client.listArchivedImages({ limit: 50, offset: 0 }).then((items) => {
         if (!active) return
         setArchivedImages(items)
+        setGalleryImages(items)
         if (items[0]) {
           setActiveImageId((curr) => curr ?? items[0].id)
           ensureImageUrl(items[0].id)
@@ -279,9 +306,11 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       `生成队列 (${count} 次运行)`,
       async (token) => {
         const items = await client.enqueueGeneration(snapRecipe, count, token)
+        // Preserve fresher statuses already delivered by live QueueUpdated events
         setQueue((prev) => {
-          const ids = new Set(items.map((i) => i.id))
-          return [...prev.filter((p) => !ids.has(p.id)), ...items]
+          const existingIds = new Set(prev.map((p) => p.id))
+          const missing = items.filter((i) => !existingIds.has(i.id))
+          return missing.length > 0 ? [...prev, ...missing] : prev
         })
       },
     )
@@ -465,33 +494,70 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }))
   }
 
-  async function handleUpsertSnippet(snippet: Snippet) {
-    const saved = await client.upsertSnippet(snippet)
-    setSnippets((prev) => [...prev.filter((s) => s.id !== saved.id), saved])
+  async function handleUpsertSnippet(snippet: Snippet): Promise<boolean> {
+    setError('')
+    try {
+      const saved = await client.upsertSnippet(snippet)
+      setSnippets((prev) => [...prev.filter((s) => s.id !== saved.id), saved])
+      return true
+    } catch (err) {
+      setError(errorMessage(err))
+      return false
+    }
   }
 
-  async function handleDeleteSnippet(id: string) {
-    await client.deleteSnippet(id)
-    setSnippets((prev) => prev.filter((s) => s.id !== id))
-    setRecipe((prev) => ({
-      ...prev,
-      snippetIds: prev.snippetIds.filter((s) => s !== id),
-    }))
+  async function handleDeleteSnippet(id: string): Promise<boolean> {
+    setError('')
+    try {
+      await client.deleteSnippet(id)
+      setSnippets((prev) => prev.filter((s) => s.id !== id))
+      setRecipe((prev) => ({
+        ...prev,
+        snippetIds: prev.snippetIds.filter((s) => s !== id),
+      }))
+      return true
+    } catch (err) {
+      setError(errorMessage(err))
+      return false
+    }
   }
 
   function handleApplyCharacterCard(card: CharacterCard) {
     setRecipe((prev) => {
       const maxChars = isV5Model(prev.model) ? 32 : 6
+      const enabledCount = prev.characters.filter((c) => c.enabled).length
+      const nextChar = structuredClone(card.character)
+      if (nextChar.enabled && enabledCount >= maxChars) {
+        nextChar.enabled = false
+      }
       const nextCharacters =
-        prev.characters.length < maxChars
-          ? [...prev.characters, structuredClone(card.character)]
+        prev.characters.length < maxChars || !nextChar.enabled
+          ? [...prev.characters, nextChar]
           : prev.characters
-      const nextRefs = [...prev.preciseReferences, ...structuredClone(card.preciseReferences)].slice(0, 16)
-      const existingVibeIds = new Set(prev.vibes.map((v) => v.id))
-      const addedVibes = structuredClone(card.vibes).filter((v) => !existingVibeIds.has(v.id))
+
+      // 1:1 mirror of Rust library::apply_character_card deduplication by (kind, imageBase64)
+      const seenRefKeys = new Set(
+        prev.preciseReferences.map((r) => `${r.kind}::${r.imageBase64}`),
+      )
+      const addedRefs = structuredClone(card.preciseReferences).filter((r) => {
+        const key = `${r.kind}::${r.imageBase64}`
+        if (seenRefKeys.has(key)) return false
+        seenRefKeys.add(key)
+        return true
+      })
+      const nextRefs = [...prev.preciseReferences, ...addedRefs].slice(0, 16)
+
+      const addedVibes = structuredClone(card.vibes).filter(
+        (v) =>
+          !prev.vibes.some(
+            (existing) =>
+              (v.id.trim().length > 0 && existing.id === v.id)
+              || JSON.stringify(existing) === JSON.stringify(v),
+          ),
+      )
       return {
         ...prev,
-        useCoords: true,
+        useCoords: prev.useCoords || Boolean(nextChar.position && nextChar.enabled),
         characters: nextCharacters,
         preciseReferences: nextRefs,
         vibes: [...prev.vibes, ...addedVibes].slice(0, 16),
@@ -500,13 +566,23 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     setRightTab('prompts')
   }
 
-  async function handleUpsertCharacterCard(card: CharacterCard) {
-    const saved = await client.upsertCharacterCard(card)
-    setCharacterCards((prev) => [...prev.filter((c) => c.id !== saved.id), saved])
+  async function handleUpsertCharacterCard(card: CharacterCard): Promise<boolean> {
+    setError('')
+    try {
+      const saved = await client.upsertCharacterCard(card)
+      setCharacterCards((prev) => [...prev.filter((c) => c.id !== saved.id), saved])
+      return true
+    } catch (err) {
+      setError(errorMessage(err))
+      return false
+    }
   }
 
-  async function handleSaveCharacterFromStage(name: string, character: CharacterPrompt) {
-    await handleUpsertCharacterCard({
+  async function handleSaveCharacterFromStage(
+    name: string,
+    character: CharacterPrompt,
+  ): Promise<boolean> {
+    return handleUpsertCharacterCard({
       id: '',
       name,
       character: structuredClone(character),
@@ -515,26 +591,47 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     })
   }
 
-  async function handleDeleteCharacterCard(id: string) {
-    await client.deleteCharacterCard(id)
-    setCharacterCards((prev) => prev.filter((c) => c.id !== id))
+  async function handleDeleteCharacterCard(id: string): Promise<boolean> {
+    setError('')
+    try {
+      await client.deleteCharacterCard(id)
+      setCharacterCards((prev) => prev.filter((c) => c.id !== id))
+      return true
+    } catch (err) {
+      setError(errorMessage(err))
+      return false
+    }
   }
 
-  async function handleUpsertWildcard(wildcard: Wildcard) {
-    const saved = await client.upsertWildcard(wildcard)
-    setWildcards((prev) => [...prev.filter((w) => w.id !== saved.id), saved])
+  async function handleUpsertWildcard(wildcard: Wildcard): Promise<boolean> {
+    setError('')
+    try {
+      const saved = await client.upsertWildcard(wildcard)
+      setWildcards((prev) => [...prev.filter((w) => w.id !== saved.id), saved])
+      return true
+    } catch (err) {
+      setError(errorMessage(err))
+      return false
+    }
   }
 
-  async function handleDeleteWildcard(id: string) {
-    await client.deleteWildcard(id)
-    setWildcards((prev) => prev.filter((w) => w.id !== id))
+  async function handleDeleteWildcard(id: string): Promise<boolean> {
+    setError('')
+    try {
+      await client.deleteWildcard(id)
+      setWildcards((prev) => prev.filter((w) => w.id !== id))
+      return true
+    } catch (err) {
+      setError(errorMessage(err))
+      return false
+    }
   }
 
-  // Gallery & Archive handlers
+  // Gallery & Archive handlers (filtering updates galleryImages without clobbering Workbench archivedImages)
   const handleQueryArchive = useCallback(async (params: ArchiveQueryParams) => {
     try {
       const list = await client.listArchivedImages(params)
-      setArchivedImages(list)
+      setGalleryImages(list)
     } catch {
       // Ignore unmocked background query errors
     }
@@ -544,6 +641,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     try {
       const updated = await client.toggleArchivedStar(img.id, !img.starred)
       setArchivedImages((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
+      setGalleryImages((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
     } catch (err) {
       setError(errorMessage(err))
     }
@@ -552,7 +650,16 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   async function handleDeleteArchivedImage(id: string, deleteFile: boolean) {
     try {
       await client.deleteArchivedImage(id, deleteFile)
+      loadedUrlIdsRef.current.delete(id)
+      inFlightUrlIdsRef.current.delete(id)
+      setImageUrls((prev) => {
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
       setArchivedImages((prev) => prev.filter((item) => item.id !== id))
+      setGalleryImages((prev) => prev.filter((item) => item.id !== id))
       if (activeImageId === id) setActiveImageId(null)
     } catch (err) {
       setError(errorMessage(err))
@@ -564,6 +671,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       await client.reindexArchive()
       const list = await client.listArchivedImages({ limit: 100, offset: 0 })
       setArchivedImages(list)
+      setGalleryImages(list)
     } catch (err) {
       setError(errorMessage(err))
     }
@@ -571,6 +679,9 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   function handleRestoreImageRecipe(img: ArchivedImage) {
     setRecipe(structuredClone(img.recipe))
+    setArchivedImages((prev) =>
+      prev.some((item) => item.id === img.id) ? prev : [img, ...prev],
+    )
     setActiveImageId(img.id)
     ensureImageUrl(img.id)
     setView('workbench')
@@ -713,7 +824,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             client={client}
             onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
             onSaveCharacterAsCard={handleSaveCharacterFromStage}
-            onRegisterInserter={(fn) => { promptInserterRef.current = fn }}
+            onRegisterInserter={handleRegisterInserter}
             onPauseQueue={() => {
               void client.pauseQueue().then(setQueue).catch((err) => setError(errorMessage(err)))
             }}
@@ -738,7 +849,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             client={client}
             settings={settings}
             busy={busy}
-            images={archivedImages}
+            images={galleryImages}
             imageUrls={imageUrls}
             onEnsureImageUrl={ensureImageUrl}
             onQueryArchive={handleQueryArchive}

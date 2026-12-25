@@ -388,14 +388,18 @@ export function extractAutocompleteToken(text: string, caret: number): Autocompl
   let replaceStart = start + leadingSpaces
   let replaceEnd = end
 
-  // Preserve numeric weight wrapper such as `1.2::银发::` or `1.2::银` while typing inside it.
+  // Preserve numeric weight wrapper such as `1.2::银发::` or `1.2::白发:: ` while typing inside it.
   const beforeCaret = text.slice(replaceStart, pos)
   const weightMatch = /^(-?\d+(?:\.\d+)?)::/.exec(beforeCaret)
   if (weightMatch) {
     replaceStart += weightMatch[0].length
   }
-  if (text.slice(pos, replaceEnd).endsWith('::')) {
-    replaceEnd -= 2
+  let trimmedEnd = replaceEnd
+  while (trimmedEnd > pos && /\s/.test(text[trimmedEnd - 1])) {
+    trimmedEnd -= 1
+  }
+  if (text.slice(pos, trimmedEnd).endsWith('::')) {
+    replaceEnd = trimmedEnd - 2
   }
 
   const rawQuery = text.slice(replaceStart, pos).replace(/[{}[\]]/g, '').trim()
@@ -576,6 +580,16 @@ export function estimateBatchCostLocal(
       ? `preview-confirm-${totalAnlas}-${recipes.length}-${lineItems.map((l) => `${l.quantity}x${l.unitAnlas}`).join('_')}`
       : null,
   }
+}
+
+export function estimateCostLocal(
+  recipeOrRecipes: GenerationRecipe | GenerationRecipe[],
+  account: AccountState | null,
+): CostEstimate {
+  return estimateBatchCostLocal(
+    Array.isArray(recipeOrRecipes) ? recipeOrRecipes : [recipeOrRecipes],
+    account,
+  )
 }
 
 export function expandXyRecipesLocal(spec: XySweepSpec): GenerationRecipe[] {

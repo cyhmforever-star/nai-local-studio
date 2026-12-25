@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent } from 'react'
+import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { BookmarkPlus, Crosshair, MapPin, Plus, Trash2, Users } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
 import {
@@ -27,8 +27,8 @@ interface CharacterStageProps {
   recipe: GenerationRecipe
   client: StudioIpc
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
-  onSaveCharacterAsCard: (name: string, character: CharacterPrompt) => Promise<void>
-  onRegisterInserter: (insertFn: (token: string) => void) => void
+  onSaveCharacterAsCard: (name: string, character: CharacterPrompt) => Promise<boolean>
+  onRegisterInserter: (insertFn: (token: string) => void) => (() => void) | void
 }
 
 export function CharacterStage({
@@ -46,7 +46,20 @@ export function CharacterStage({
   const [cardDraftName, setCardDraftName] = useState('')
 
   const activeIdx = Math.min(selectedIdx, Math.max(0, recipe.characters.length - 1))
+  const enabledCount = recipe.characters.filter((c) => c.enabled).length
   const canAdd = recipe.characters.length < eff.maxCharacters
+
+  // Release active drag cleanly even if pointerup/pointercancel fires outside `.stage-board`
+  useEffect(() => {
+    if (draggingIdx === null) return
+    const endDrag = () => setDraggingIdx(null)
+    window.addEventListener('pointerup', endDrag)
+    window.addEventListener('pointercancel', endDrag)
+    return () => {
+      window.removeEventListener('pointerup', endDrag)
+      window.removeEventListener('pointercancel', endDrag)
+    }
+  }, [draggingIdx])
 
   function normalizeForCurrentModel(raw: CharacterPosition): CharacterPosition {
     const clamped = clampFreePosition(raw)
@@ -56,7 +69,9 @@ export function CharacterStage({
   function addCharacter() {
     if (!canAdd) return
     onChangeRecipe((prev) => {
-      const freeform = computeEffectiveState(prev).effectiveV5
+      const prevEff = computeEffectiveState(prev)
+      if (prev.characters.length >= prevEff.maxCharacters) return prev
+      const freeform = prevEff.effectiveV5
       const rawPos = nextDefaultCharacterPosition(prev.characters, freeform)
       const position = freeform ? clampFreePosition(rawPos) : snapV45Position(rawPos)
       const nextChars: CharacterPrompt[] = [
@@ -78,10 +93,20 @@ export function CharacterStage({
   }
 
   function updateCharacter(idx: number, patch: Partial<CharacterPrompt>) {
-    onChangeRecipe((prev) => ({
-      ...prev,
-      characters: prev.characters.map((c, i) => (i === idx ? { ...c, ...patch } : c)),
-    }))
+    onChangeRecipe((prev) => {
+      const maxChars = computeEffectiveState(prev).maxCharacters
+      const currEnabled = prev.characters.filter((c) => c.enabled).length
+      return {
+        ...prev,
+        characters: prev.characters.map((c, i) => {
+          if (i !== idx) return c
+          if (patch.enabled === true && !c.enabled && currEnabled >= maxChars) {
+            return c
+          }
+          return { ...c, ...patch }
+        }),
+      }
+    })
   }
 
   function removeCharacter(idx: number) {
@@ -114,7 +139,6 @@ export function CharacterStage({
 
   function handleStagePointerDown(e: PointerEvent<HTMLDivElement>) {
     if (recipe.characters.length === 0) return
-    // Ignore clicks starting on grid cell buttons or pin buttons which handle their own action
     if ((e.target as HTMLElement).closest('button')) return
     const pos = pointerToPosition(e)
     setCharacterCoord(activeIdx, pos)
@@ -122,6 +146,10 @@ export function CharacterStage({
 
   function handleStagePointerMove(e: PointerEvent<HTMLDivElement>) {
     if (draggingIdx === null) return
+    if (e.buttons === 0) {
+      setDraggingIdx(null)
+      return
+    }
     const pos = pointerToPosition(e)
     setCharacterCoord(draggingIdx, pos)
   }
@@ -134,18 +162,20 @@ export function CharacterStage({
     const target = recipe.characters[idx]
     if (!target) return
     const fallback = target.prompt.split(',')[0]?.trim() || `角色 #${idx + 1}`
-    await onSaveCharacterAsCard(cardDraftName.trim() || fallback, target)
-    setSavingIdx(null)
-    setCardDraftName('')
+    const ok = await onSaveCharacterAsCard(cardDraftName.trim() || fallback, target)
+    if (ok) {
+      setSavingIdx(null)
+      setCardDraftName('')
+    }
   }
 
   return (
     <section className="panel-section character-stage-section" aria-label="多角色空间提示词与 2D 舞台">
       <div className="section-header">
-        <h3><Users /> 多角色空间舞台</h3>
+        <h3><Users /> 2D 角色坐标舞台</h3>
         <div className="header-inline-controls">
           <span className="meta-pill mono-token">
-            {recipe.characters.length} / {eff.maxCharacters} 角色
+            {enabledCount} / {eff.maxCharacters} 角色
           </span>
           <button
             type="button"
@@ -246,6 +276,11 @@ export function CharacterStage({
                   aria-label={`角色标记 #${idx + 1}`}
                   onPointerDown={(e) => {
                     e.stopPropagation()
+                    try {
+                      e.currentTarget.setPointerCapture?.(e.pointerId)
+                    } catch {
+                      // Synthetic JSDOM pointer events may omit active pointer registration
+                    }
                     setSelectedIdx(idx)
                     setDraggingIdx(idx)
                   }}
@@ -273,6 +308,7 @@ export function CharacterStage({
           {recipe.characters.map((char, idx) => {
             const color = PIN_COLORS[idx % PIN_COLORS.length]
             const isSelected = idx === activeIdx
+            const capReachedForEnable = !char.enabled && enabledCount >= eff.maxCharacters
             const effectivePos = char.position
               ? eff.effectiveV5
                 ? clampFreePosition(char.position)
@@ -290,12 +326,24 @@ export function CharacterStage({
                     <span className="char-color-pill" style={{ background: color }}>
                       #{idx + 1}
                     </span>
-                    <label className="checkbox-row">
+                    <label
+                      className="checkbox-row"
+                      title={
+                        capReachedForEnable
+                          ? `当前模型最多允许同时启用 ${eff.maxCharacters} 名角色`
+                          : undefined
+                      }
+                    >
                       <input
                         type="checkbox"
                         aria-label={`启用角色 #${idx + 1}`}
                         checked={char.enabled}
-                        onChange={(e) => updateCharacter(idx, { enabled: e.target.checked })}
+                        disabled={capReachedForEnable}
+                        onChange={(e) => {
+                          const nextEnabled = e.target.checked
+                          if (nextEnabled && capReachedForEnable) return
+                          updateCharacter(idx, { enabled: nextEnabled })
+                        }}
                       />
                       <span>角色 #{idx + 1}</span>
                     </label>
@@ -360,8 +408,8 @@ export function CharacterStage({
                       <input
                         type="number"
                         aria-label={`角色 #${idx + 1} X 坐标`}
-                        min={0}
-                        max={1}
+                        min={eff.effectiveV5 ? 0 : 0.1}
+                        max={eff.effectiveV5 ? 1 : 0.9}
                         step={eff.effectiveV5 ? 0.01 : 0.2}
                         value={effectivePos?.x ?? 0.5}
                         onChange={(e) => {
@@ -377,8 +425,8 @@ export function CharacterStage({
                       <input
                         type="number"
                         aria-label={`角色 #${idx + 1} Y 坐标`}
-                        min={0}
-                        max={1}
+                        min={eff.effectiveV5 ? 0 : 0.1}
+                        max={eff.effectiveV5 ? 1 : 0.9}
                         step={eff.effectiveV5 ? 0.01 : 0.2}
                         value={effectivePos?.y ?? 0.5}
                         onChange={(e) => {

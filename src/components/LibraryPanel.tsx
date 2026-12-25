@@ -27,13 +27,13 @@ interface LibraryPanelProps {
   wildcards: Wildcard[]
   onToggleSnippetId: (id: string) => void
   onInsertPromptToken: (token: string) => void
-  onUpsertSnippet: (snippet: Snippet) => Promise<void>
-  onDeleteSnippet: (id: string) => Promise<void>
+  onUpsertSnippet: (snippet: Snippet) => Promise<boolean>
+  onDeleteSnippet: (id: string) => Promise<boolean>
   onApplyCharacterCard: (card: CharacterCard) => void
-  onUpsertCharacterCard: (card: CharacterCard) => Promise<void>
-  onDeleteCharacterCard: (id: string) => Promise<void>
-  onUpsertWildcard: (wildcard: Wildcard) => Promise<void>
-  onDeleteWildcard: (id: string) => Promise<void>
+  onUpsertCharacterCard: (card: CharacterCard) => Promise<boolean>
+  onDeleteCharacterCard: (id: string) => Promise<boolean>
+  onUpsertWildcard: (wildcard: Wildcard) => Promise<boolean>
+  onDeleteWildcard: (id: string) => Promise<boolean>
 }
 
 export function LibraryPanel({
@@ -73,21 +73,23 @@ export function LibraryPanel({
   async function submitSnippet(e: FormEvent) {
     e.preventDefault()
     if (!snipName.trim() || !snipText.trim()) return
-    await onUpsertSnippet({
+    const ok = await onUpsertSnippet({
       id: snipId,
       name: snipName.trim(),
       text: snipText.trim(),
     })
-    setSnipId('')
-    setSnipName('')
-    setSnipText('')
+    if (ok) {
+      setSnipId('')
+      setSnipName('')
+      setSnipText('')
+    }
   }
 
   async function submitCard(e: FormEvent) {
     e.preventDefault()
     if (!cardName.trim() || !cardPrompt.trim()) return
     const pos = nextDefaultCharacterPosition(recipe.characters, isV5Model(recipe.model))
-    await onUpsertCharacterCard({
+    const ok = await onUpsertCharacterCard({
       id: cardId,
       name: cardName.trim(),
       character: {
@@ -103,28 +105,32 @@ export function LibraryPanel({
         ? structuredClone(recipe.vibes.filter((v) => v.enabled))
         : [],
     })
-    setCardId('')
-    setCardName('')
-    setCardPrompt('')
-    setCardUc('')
+    if (ok) {
+      setCardId('')
+      setCardName('')
+      setCardPrompt('')
+      setCardUc('')
+    }
   }
 
   async function submitWildcard(e: FormEvent) {
     e.preventDefault()
-    const cleanName = wildName.trim().replace(/^__+/, '').replace(/__+$/, '').trim()
+    const rawName = wildName.trim()
     const entries = wildEntriesText
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean)
-    if (!cleanName || entries.length === 0) return
-    await onUpsertWildcard({
+    if (!rawName || entries.length === 0) return
+    const ok = await onUpsertWildcard({
       id: wildId,
-      name: cleanName,
+      name: rawName,
       entries,
     })
-    setWildId('')
-    setWildName('')
-    setWildEntriesText('')
+    if (ok) {
+      setWildId('')
+      setWildName('')
+      setWildEntriesText('')
+    }
   }
 
   return (

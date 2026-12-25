@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   FolderOpen,
   Grid,
@@ -28,6 +28,9 @@ interface GalleryViewProps {
   onChooseDirectory: () => void
 }
 
+const INITIAL_BATCH_SIZE = 24
+const PROGRESSIVE_BATCH_SIZE = 24
+
 function isXyCompositeImage(img: ArchivedImage): boolean {
   return (
     img.tags.includes('xy-grid')
@@ -54,6 +57,7 @@ export function GalleryView({
   const [starredOnly, setStarredOnly] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [confirmDeleteFile, setConfirmDeleteFile] = useState(false)
+  const gridRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -69,13 +73,68 @@ export function GalleryView({
     return () => window.clearTimeout(timer)
   }, [searchQuery, selectedTag, modelFilter, starredOnly, onQueryArchive])
 
+  // Progressive image hydration without depending on `imageUrls` (prevents O(N^2) re-trigger storm).
   useEffect(() => {
-    for (const item of images.slice(0, 36)) {
-      if (!imageUrls[item.id]) {
-        onEnsureImageUrl(item.id)
-      }
+    if (images.length === 0) return
+
+    // Immediately load the first viewport batch
+    const initialCount = Math.min(images.length, INITIAL_BATCH_SIZE)
+    for (let i = 0; i < initialCount; i += 1) {
+      onEnsureImageUrl(images[i].id)
     }
-  }, [images, imageUrls, onEnsureImageUrl])
+    if (images.length <= initialCount) return
+
+    // Use IntersectionObserver when supported in native desktop WebViews
+    let observer: IntersectionObserver | null = null
+    if (typeof IntersectionObserver === 'function' && gridRef.current) {
+      observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              const id = (entry.target as HTMLElement).dataset.imageId
+              if (id) {
+                onEnsureImageUrl(id)
+                observer?.unobserve(entry.target)
+              }
+            }
+          }
+        },
+        { rootMargin: '240px' },
+      )
+      const nodes = gridRef.current.querySelectorAll<HTMLElement>('[data-image-id]')
+      nodes.forEach((node) => observer?.observe(node))
+    }
+
+    // Progressive background batching so items #25..#100 also hydrate cleanly without scroll dependency
+    let cursor = initialCount
+    const interval = window.setInterval(() => {
+      const end = Math.min(images.length, cursor + PROGRESSIVE_BATCH_SIZE)
+      for (let i = cursor; i < end; i += 1) {
+        onEnsureImageUrl(images[i].id)
+      }
+      cursor = end
+      if (cursor >= images.length) {
+        window.clearInterval(interval)
+      }
+    }, 40)
+
+    return () => {
+      observer?.disconnect()
+      window.clearInterval(interval)
+    }
+  }, [images, onEnsureImageUrl])
+
+  const inspected = useMemo(
+    () => images.find((img) => img.id === selectedId) ?? images[0] ?? null,
+    [images, selectedId],
+  )
+
+  const inspectedId = inspected?.id ?? null
+  useEffect(() => {
+    if (inspectedId) {
+      onEnsureImageUrl(inspectedId)
+    }
+  }, [inspectedId, onEnsureImageUrl])
 
   const topTags = useMemo(() => {
     const counts = new Map<string, number>()
@@ -90,11 +149,6 @@ export function GalleryView({
       .slice(0, 12)
       .map(([tag]) => tag)
   }, [images])
-
-  const inspected = useMemo(
-    () => images.find((img) => img.id === selectedId) ?? images[0] ?? null,
-    [images, selectedId],
-  )
 
   return (
     <section className="gallery-view" aria-label="本地 PNG 归档图库">
@@ -217,7 +271,7 @@ export function GalleryView({
         </div>
       ) : (
         <div className="gallery-workspace">
-          <div className="gallery-grid" role="list" aria-label="归档作品网格">
+          <div ref={gridRef} className="gallery-grid" role="list" aria-label="归档作品网格">
             {images.map((item) => {
               const src = imageUrls[item.id]
               const active = inspected?.id === item.id
@@ -225,11 +279,13 @@ export function GalleryView({
               return (
                 <article
                   key={item.id}
+                  data-image-id={item.id}
                   role="listitem"
                   className={`gallery-card ${active ? 'selected' : ''}`}
                   onClick={() => {
                     setSelectedId(item.id)
                     setConfirmDeleteFile(false)
+                    onEnsureImageUrl(item.id)
                   }}
                 >
                   <div
