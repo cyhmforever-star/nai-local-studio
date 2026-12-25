@@ -1,1 +1,401 @@
-//! Lossless PNG persistence and the archived image index.
+//! Verbatim PNG persistence and a rebuildable, searchable SQLite gallery.
+use crate::{
+    db::StudioDb,
+    domain::{ArchivedImage, GenerationRecipe, ModelId, ResolvedPrompt},
+    metadata::{png_dimensions, read_record},
+    StudioError, StudioResult,
+};
+use chrono::Local;
+use indexmap::IndexSet;
+use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, Row};
+use serde::de::DeserializeOwned;
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Write},
+    path::Path,
+};
+use uuid::Uuid;
+
+fn model_short(model: ModelId) -> &'static str {
+    match model {
+        ModelId::V5Full => "v5full",
+        ModelId::V5FullMedium => "v5medium",
+        ModelId::V5Curated => "v5curated",
+        ModelId::V45Full => "v45full",
+        ModelId::V45Curated => "v45curated",
+    }
+}
+
+fn clean_tag(mut text: &str) -> String {
+    loop {
+        let trimmed = text.trim_matches(|c: char| c.is_whitespace() || "{}[]".contains(c));
+        let unweighted = match trimmed.split_once("::") {
+            Some((weight, body)) if weight.trim().parse::<f64>().is_ok() => body,
+            _ => trimmed,
+        };
+        let next = unweighted
+            .trim_end_matches("::")
+            .trim_matches(|c: char| c.is_whitespace() || "{}[]".contains(c));
+        if next.len() == text.len() {
+            return next.to_lowercase();
+        }
+        text = next;
+    }
+}
+
+fn without_auto_text(prompt: &str) -> &str {
+    match prompt.find("teXt:") {
+        Some(idx)
+            if idx == 0
+                || prompt[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || ",.:[]{}、。".contains(c)) =>
+        {
+            prompt[..idx].trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+        }
+        _ => prompt,
+    }
+}
+
+fn tags(recipe: &GenerationRecipe, resolved: &ResolvedPrompt) -> Vec<String> {
+    let characters = if resolved.characters.is_empty() {
+        &recipe.characters
+    } else {
+        &resolved.characters
+    };
+    let base = if resolved.prompt.is_empty() {
+        &recipe.prompt
+    } else {
+        &resolved.prompt
+    };
+    std::iter::once(without_auto_text(base))
+        .chain(
+            characters
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| without_auto_text(&c.prompt)),
+        )
+        .flat_map(|prompt| prompt.split(','))
+        .map(clean_tag)
+        .filter(|tag| !tag.is_empty())
+        .collect::<IndexSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn db_path(path: &Path) -> StudioResult<&str> {
+    path.to_str().ok_or(StudioError::InvalidArchiveDirectory)
+}
+
+fn insert(db: &StudioDb, image: &ArchivedImage) -> StudioResult<bool> {
+    let tags = serde_json::to_string(&image.tags).map_err(|_| StudioError::Database)?;
+    let recipe = serde_json::to_string(&image.recipe).map_err(|_| StudioError::Database)?;
+    let resolved = serde_json::to_string(&image.resolved).map_err(|_| StudioError::Database)?;
+    let written = db.connection().execute(
+        "INSERT INTO archived_images
+            (id, path, model, model_hash, seed, width, height, tags_json, starred, recipe_json, resolved_json, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(path) DO NOTHING",
+        params![image.id, image.path, image.model.as_str(), image.model_hash, image.seed, image.width,
+            image.height, tags, image.starred, recipe, resolved, image.created_at],
+    )?;
+    Ok(written == 1)
+}
+
+pub fn archive_generated_png(
+    db: &StudioDb,
+    archive_dir: &Path,
+    png_bytes: &[u8],
+    recipe: &GenerationRecipe,
+    resolved: &ResolvedPrompt,
+    model_hash: Option<&str>,
+) -> StudioResult<ArchivedImage> {
+    if archive_dir.as_os_str().is_empty() {
+        return Err(StudioError::InvalidArchiveDirectory);
+    }
+    let (width, height) = png_dimensions(png_bytes)?;
+    fs::create_dir_all(archive_dir)?;
+    let dir = fs::canonicalize(archive_dir)?;
+    db_path(&dir)?;
+    let now = Local::now();
+    let (id, path, mut file) = loop {
+        let id = Uuid::new_v4().simple().to_string();
+        let path = dir.join(format!(
+            "NAI_{}_{}_{}_{}.png",
+            now.format("%Y%m%d_%H%M%S"),
+            model_short(recipe.model),
+            resolved.seed,
+            &id[..12],
+        ));
+        match File::create_new(&path) {
+            Ok(file) => break (id, path, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    // Never re-encode or rewrite metadata. Remove an incomplete write, but
+    // preserve a complete paid image for re-indexing if the DB later fails.
+    if let Err(error) = file.write_all(png_bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
+    drop(file);
+    let image = ArchivedImage {
+        id,
+        path: db_path(&path)?.into(),
+        model: recipe.model,
+        model_hash: model_hash.map(str::to_owned),
+        seed: resolved.seed,
+        width,
+        height,
+        tags: tags(recipe, resolved),
+        starred: false,
+        recipe: recipe.clone(),
+        resolved: resolved.clone(),
+        created_at: now.timestamp(),
+    };
+    if !insert(db, &image)? {
+        return Err(StudioError::Database);
+    }
+    Ok(image)
+}
+
+fn json_field<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    let value = row.get_ref(column)?.as_str()?;
+    serde_json::from_str(value).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            row.as_ref().column_index(column).unwrap_or(0),
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        )
+    })
+}
+
+fn from_row(row: &Row<'_>) -> rusqlite::Result<ArchivedImage> {
+    let recipe: GenerationRecipe = json_field(row, "recipe_json")?;
+    let model = row.get::<_, String>("model")?;
+    let model = serde_json::from_value(model.into()).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(ArchivedImage {
+        id: row.get("id")?,
+        path: row.get("path")?,
+        model,
+        model_hash: row.get("model_hash")?,
+        seed: row.get("seed")?,
+        width: row.get("width")?,
+        height: row.get("height")?,
+        starred: row.get("starred")?,
+        tags: json_field(row, "tags_json")?,
+        recipe,
+        resolved: json_field(row, "resolved_json")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn missing() -> StudioError {
+    StudioError::NotFound("Archived image".into())
+}
+
+/// Use equality predicates on the existing model, star and seed indexes.
+/// Page lightweight paths first so missing files do not consume gallery slots
+/// or force deserialization of potentially large recipe images.
+pub fn query_archived_images(
+    db: &StudioDb,
+    search_query: Option<&str>,
+    tag: Option<&str>,
+    model: Option<ModelId>,
+    starred_only: bool,
+    limit: usize,
+    offset: usize,
+) -> StudioResult<Vec<ArchivedImage>> {
+    let mut sql = String::from("SELECT id, path FROM archived_images WHERE 1=1");
+    let mut args: Vec<Value> = Vec::new();
+    if let Some(model) = model {
+        sql.push_str(" AND model=?");
+        args.push(model.as_str().to_owned().into());
+    }
+    if starred_only {
+        sql.push_str(" AND starred=1");
+    }
+    if let Some(tag) = tag.map(clean_tag).filter(|s| !s.is_empty()) {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value=? COLLATE NOCASE)",
+        );
+        args.push(tag.into());
+    }
+    if let Some(text) = search_query.map(str::trim).filter(|s| !s.is_empty()) {
+        const TEXT_PRED: &str =
+            "instr(lower(tags_json),?) OR instr(lower(path),?) OR instr(lower(model),?)
+            OR instr(lower(coalesce(model_hash,'')),?)
+            OR instr(lower(coalesce(json_extract(recipe_json,'$.prompt'),'')),?)
+            OR instr(lower(coalesce(json_extract(resolved_json,'$.prompt'),'')),?)
+            OR instr(lower(coalesce(json_extract(recipe_json,'$.negativePrompt'),'')),?)
+            OR instr(lower(coalesce(json_extract(resolved_json,'$.negativePrompt'),'')),?)";
+        if let Ok(seed) = text.parse::<i64>() {
+            sql.push_str(&format!(" AND (seed=? OR {TEXT_PRED})"));
+            args.push(seed.into());
+        } else {
+            sql.push_str(&format!(" AND ({TEXT_PRED})"));
+        }
+        args.extend(std::iter::repeat_n(Value::Text(text.to_lowercase()), 8));
+    }
+    const PAGE: usize = 128;
+    sql.push_str(" ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?");
+    args.push((PAGE as i64).into());
+    let mut scanned = 0;
+    let mut skip = offset;
+    let mut result = Vec::new();
+    while result.len() < limit {
+        args.push(Value::Integer(scanned));
+        let paths = {
+            let conn = db.connection();
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(&args), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        args.pop();
+        let count = paths.len();
+        scanned += count as i64;
+        for (id, path) in paths {
+            if !Path::new(&path).is_file() {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let image = db
+                .connection()
+                .prepare_cached("SELECT * FROM archived_images WHERE id=?1")?
+                .query_row([id], from_row)
+                .optional()?;
+            if let Some(image) = image {
+                result.push(image);
+            }
+            if result.len() == limit {
+                break;
+            }
+        }
+        if count < PAGE {
+            break;
+        }
+    }
+    Ok(result)
+}
+
+pub fn set_archived_image_starred(
+    db: &StudioDb,
+    id: &str,
+    starred: bool,
+) -> StudioResult<ArchivedImage> {
+    db.connection()
+        .query_row(
+            "UPDATE archived_images SET starred=?1 WHERE id=?2 RETURNING *",
+            params![starred, id],
+            from_row,
+        )
+        .optional()?
+        .ok_or_else(missing)
+}
+
+pub fn delete_archived_image_record(
+    db: &StudioDb,
+    id: &str,
+    delete_file: bool,
+) -> StudioResult<()> {
+    if delete_file {
+        let path: String = db
+            .connection()
+            .query_row(
+                "SELECT path FROM archived_images WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(missing)?;
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if db
+        .connection()
+        .execute("DELETE FROM archived_images WHERE id=?1", [id])?
+        == 0
+    {
+        return Err(missing());
+    }
+    Ok(())
+}
+
+/// Index external files in place. Unknown, damaged and concurrently removed
+/// images are skipped individually; indexing errors are reported to the caller.
+pub fn reindex_archive_directory(db: &StudioDb, archive_dir: &Path) -> StudioResult<usize> {
+    if archive_dir.as_os_str().is_empty() {
+        return Err(StudioError::InvalidArchiveDirectory);
+    }
+    let dir = fs::canonicalize(archive_dir)?;
+    let mut added = 0;
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let path = file.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            || !file.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let Some(path) = path.to_str() else { continue };
+        if db.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM archived_images WHERE path=?1)",
+            [path],
+            |row| row.get::<_, bool>(0),
+        )? {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path) else { continue };
+        let Ok((width, height)) = png_dimensions(&bytes) else {
+            continue;
+        };
+        let Ok((record, resolved)) = read_record(&bytes, false) else {
+            continue;
+        };
+        let model_hash = record
+            .source
+            .split_whitespace()
+            .last()
+            .filter(|hash| hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
+        let created_at = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or_else(
+                || Local::now().timestamp(),
+                |duration| duration.as_secs() as i64,
+            );
+        let image = ArchivedImage {
+            id: Uuid::new_v4().simple().to_string(),
+            path: path.into(),
+            model: record.recipe.model,
+            model_hash,
+            seed: resolved.seed,
+            width,
+            height,
+            tags: tags(&record.recipe, &resolved),
+            starred: false,
+            recipe: record.recipe,
+            resolved,
+            created_at,
+        };
+        added += usize::from(insert(db, &image)?);
+    }
+    Ok(added)
+}
