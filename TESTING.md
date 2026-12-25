@@ -71,8 +71,8 @@ pnpm test \
   - Checksum Integrity (`hdiutil verify`): **`VALID`** (MBR CRC32 `$8018AB68`, Apple_HFS CRC32 `$50737903`, Whole-Image CRC32 `$946615C6`).
 
 ### 4.2 Windows Installer CI & Helper Script Verification
-- `.github/workflows/ci.yml` & `.github/workflows/release.yml`: Parsed and validated cleanly via YAML schema check; `release.yml` builds `x86_64-pc-windows-msvc` (**NSIS `*-setup.exe` + WiX `*.msi`**) on `windows-latest` and `aarch64-apple-darwin` (**`*.dmg` + `*.app`**) on `macos-latest` on both `workflow_dispatch` and `v*` tag pushes.
-- `scripts/publish-github.sh`: Validated with `bash -n` and `./scripts/publish-github.sh --dry-run --trigger-release --tag v0.1.0`, confirming dirty-tree & sensitive-file (`HANDOFF.md`, `.env*`, `*.sqlite`) blocking, URL credential redaction, separate `git push` / tag push execution, and `gh workflow run release.yml` dispatch.
+- `.github/workflows/ci.yml` & `.github/workflows/release.yml`: Parsed and validated cleanly via YAML schema check; `release.yml` runs isolated frontend (`pnpm test`) and Rust (`cargo test --manifest-path src-tauri/Cargo.toml`) steps so Windows PowerShell never masks a non-zero test exit code, builds `x86_64-pc-windows-msvc` (**NSIS `*-setup.exe` + WiX `*.msi`**) on `windows-latest` and `aarch64-apple-darwin` (**`*.dmg` + `*.app`**) on `macos-latest` under `permissions: contents: read`, and uses a single downstream `publish` job (`needs: bundle`, `if: startsWith(github.ref, 'refs/tags/v')`, `permissions: contents: write`) to publish all Windows & macOS installers atomically to GitHub Releases without parallel matrix race conditions.
+- `scripts/publish-github.sh`: Validated with `bash -n`, the 24-assertion adversarial probe suite, and additional recursive/token probes, confirming dirty-tree blocking, recursive `:(glob)**/{HANDOFF.md,.env,.env.*,*.sqlite,*.sqlite3,*.db}` blocking, tracked `pst-...` Persistent API Token leak rejection (with output redaction), strict `gh auth status` & `gh api user` verification when `origin` is absent, URL credential redaction, separate `git push` / tag push execution, and `gh workflow run release.yml` dispatch.
 
 ---
 

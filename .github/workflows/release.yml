@@ -7,12 +7,14 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   bundle:
     name: Bundle (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -59,18 +61,23 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify frontend & Rust suites before packaging (0 Anlas spent)
-        run: |
-          pnpm test
-          cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run Frontend Unit Tests
+        run: pnpm test
+
+      - name: Run Rust Core & Integration Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       # Optional code-signing & notarization secrets (configure in GitHub Repository Secrets when ready):
-      #   macOS Apple Developer ID & Notarization:
-      #     APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
-      #     APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
-      #   Windows Authenticode / Azure Trusted Signing / OV-EV Certificate:
-      #     TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-      #     (plus certificateThumbprint / timestampUrl in src-tauri/tauri.conf.json)
+      #   1. macOS Apple Developer ID & Notarization:
+      #        APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
+      #        APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
+      #   2. Windows Authenticode Installer Signing (OV/EV PFX or Azure Trusted Signing):
+      #        Configure `bundle.windows.certificateThumbprint` + `bundle.windows.timestampUrl`
+      #        (or a custom `bundle.windows.signCommand` for SignTool / Azure Trusted Signing)
+      #        in `src-tauri/tauri.conf.json` and import certificate/OIDC secrets in a prior step.
+      #   3. Tauri In-App Updater Signature Keys (separate from OS Authenticode signing):
+      #        TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+      #        (only used when `bundle.createUpdaterArtifacts` is enabled).
       - name: Build native Tauri v2 desktop installers (${{ matrix.target }})
         run: pnpm tauri build --ci --target ${{ matrix.target }}
 
@@ -92,17 +99,28 @@ jobs:
             src-tauri/target/*/release/bundle/macos/*.app
             src-tauri/target/*/release/bundle/macos/*.app/**
 
-      - name: Publish installers to GitHub Release (on v* tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish:
+    name: Publish GitHub Release
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Publish Windows & macOS installers to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/dmg/*.dmg
-            src-tauri/target/*/release/bundle/nsis/*.exe
-            src-tauri/target/*/release/bundle/msi/*.msi
-            src-tauri/target/*/release/bundle/dmg/*.dmg
+            release-artifacts/**/*.exe
+            release-artifacts/**/*.msi
+            release-artifacts/**/*.dmg
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
