@@ -177,6 +177,12 @@ export interface TagSuggestion {
   confidence: number
 }
 
+export interface TagWeightAdjustment {
+  prompt: string
+  selectionStart: number
+  selectionEnd: number
+}
+
 export type QueueStatus =
   | 'Pending'
   | 'Running'

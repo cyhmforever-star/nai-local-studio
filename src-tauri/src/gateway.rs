@@ -111,4 +111,53 @@ impl NovelAiGateway for HttpNovelAiGateway {
             status => Err(StudioError::HttpStatus(status.as_u16())),
         }
     }
+
+    async fn generate_image(
+        &self,
+        token: &str,
+        request: Value,
+        stream_previews: bool,
+        on_preview: PreviewCallback,
+    ) -> StudioResult<GeneratedArtifact> {
+        validate_token(token)?;
+        crate::protocol::send_generate_http(
+            &self.client,
+            token,
+            request,
+            stream_previews,
+            on_preview,
+        )
+        .await
+    }
+
+    async fn encode_vibe(
+        &self,
+        token: &str,
+        model: ModelId,
+        image_bytes: &[u8],
+        information_extracted: f64,
+        imported_mask: Option<&str>,
+    ) -> StudioResult<EncodedVibePayload> {
+        validate_token(token)?;
+        crate::vibe::send_encode_vibe_http(
+            &self.client,
+            token,
+            model,
+            image_bytes,
+            information_extracted,
+            imported_mask,
+        )
+        .await
+    }
+
+    async fn suggest_tags(
+        &self,
+        token: &str,
+        model: ModelId,
+        furry_mode: bool,
+        query: &str,
+    ) -> StudioResult<Vec<TagSuggestion>> {
+        validate_token(token)?;
+        crate::tags::send_suggest_tags_http(&self.client, token, model, furry_mode, query).await
+    }
 }

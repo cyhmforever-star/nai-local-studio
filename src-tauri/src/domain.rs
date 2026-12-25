@@ -317,6 +317,14 @@ pub struct TagSuggestion {
     pub confidence: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagWeightAdjustment {
+    pub prompt: String,
+    pub selection_start: usize,
+    pub selection_end: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueueStatus {
     Pending,

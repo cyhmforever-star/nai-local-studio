@@ -28,11 +28,14 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            let sink = Arc::new(commands::TauriEventSink::new(app.handle().clone()));
             let core = StudioCore::new(
                 db::StudioDb::open(dir.join("studio.sqlite"))?,
                 Arc::new(vault::OsKeyringVault),
                 Arc::new(gateway::HttpNovelAiGateway::new()?),
-            )?;
+            )?
+            .with_default_archive_dir(dir.join("archive"))
+            .with_event_sink(sink);
             app.manage(core);
             Ok(())
         })
@@ -41,7 +44,38 @@ pub fn run() {
             commands::save_api_token,
             commands::clear_api_token,
             commands::refresh_account_state,
-            commands::update_settings
+            commands::update_settings,
+            commands::estimate_cost,
+            commands::estimate_xy_cost,
+            commands::enqueue_generation,
+            commands::enqueue_xy_sweep,
+            commands::list_queue,
+            commands::pause_queue,
+            commands::resume_queue,
+            commands::cancel_queue_item,
+            commands::retry_queue_item,
+            commands::remove_queue_item,
+            commands::clear_finished_queue,
+            commands::prepare_vibe_from_image,
+            commands::import_vibe_file,
+            commands::export_vibe_bundle,
+            commands::reverse_import_image,
+            commands::list_archived_images,
+            commands::read_archived_image_data_url,
+            commands::toggle_archived_star,
+            commands::delete_archived_image,
+            commands::reindex_archive,
+            commands::list_snippets,
+            commands::upsert_snippet,
+            commands::delete_snippet,
+            commands::list_character_cards,
+            commands::upsert_character_card,
+            commands::delete_character_card,
+            commands::list_wildcards,
+            commands::upsert_wildcard,
+            commands::delete_wildcard,
+            commands::suggest_tags,
+            commands::adjust_tag_weight,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run NAI Local Studio");
