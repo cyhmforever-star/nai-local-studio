@@ -1,0 +1,184 @@
+import { act, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
+import { emit } from '@tauri-apps/api/event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import App from '../App'
+import { createPreviewIpc, createStudioIpc } from '../lib/ipc'
+import type { AccountState, StudioSettings } from '../types/domain'
+
+const opus: AccountState = {
+  tier: 3, active: true, isOpus: true, expiresAt: 4102444800, accountType: 0,
+  perks: {
+    maxPriorityActions: null, startPriority: null, contextTokens: 28672,
+    unlimitedMaxPriority: true, moduleTrainingSteps: null,
+  },
+  fixedTrainingStepsLeft: 920,
+  purchasedTrainingSteps: 145,
+  anlasBalance: 1065,
+  usageBattery: {
+    available: true, percent: 72, purchasedPercent: 0, timeUntilNextPercent: 90,
+    remaining: null, capacity: null,
+  },
+}
+
+async function openSettings(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole('button', { name: '令牌与设置' }))
+  return within(screen.getByRole('dialog'))
+}
+
+afterEach(() => {
+  clearMocks()
+  window.localStorage.clear()
+  window.sessionStorage.clear()
+})
+
+describe('Token Vault and account state', () => {
+  it('sends a masked password input only to save_api_token and refreshes the live subscription', async () => {
+    const user = userEvent.setup()
+    const initial = await createPreviewIpc().getBootstrapState()
+    const calls = vi.fn((command: string) => {
+      switch (command) {
+        case 'get_bootstrap_state': return initial
+        case 'save_api_token': return { hasToken: true, maskedToken: 'pst-••••' }
+        case 'refresh_account_state': return opus
+        case 'clear_api_token': return initial.token
+        default: throw Error('unexpected command')
+      }
+    })
+    mockIPC(calls, { shouldMockEvents: true })
+    const client = createStudioIpc()
+    expect(client.preview).toBe(false)
+    const { unmount } = render(<App client={client} />)
+    const modal = await openSettings(user)
+    const password = modal.getByLabelText('NovelAI API 令牌')
+    expect(password).toHaveAttribute('type', 'password')
+    const secret = 'pst-local-fixture-only'
+    await user.type(password, secret)
+    await user.click(modal.getByRole('button', { name: '保存令牌' }))
+    expect(calls).toHaveBeenCalledWith('save_api_token', { token: secret })
+    expect(calls).toHaveBeenCalledWith('refresh_account_state', expect.anything())
+    expect(password).toHaveValue('')
+    expect(document.body.innerHTML).not.toContain(secret)
+    expect(localStorage).toHaveLength(0)
+    expect(sessionStorage).toHaveLength(0)
+    expect(modal.getByText(/pst-••••/)).toBeVisible()
+    expect(screen.getByText('Opus')).toBeVisible()
+    expect(screen.getByTitle('订阅 920 + 购买 145')).toHaveTextContent('1,065 Anlas')
+    expect(screen.getByLabelText('V5 Usage Battery · 72%')).toBeVisible()
+    await user.type(password, 'pst-replacement')
+    await user.click(modal.getByRole('button', { name: '更新令牌' }))
+    expect(calls).toHaveBeenCalledWith('save_api_token', { token: 'pst-replacement' })
+    expect(password).toHaveValue('')
+    await user.click(modal.getByRole('button', { name: '刷新订阅' }))
+    expect(calls.mock.calls.filter(([cmd]) => cmd === 'refresh_account_state')).toHaveLength(3)
+
+    await act(async () => {
+      await emit('AccountUpdated', {
+        ...opus, isOpus: false, tier: 2,
+        usageBattery: { ...opus.usageBattery, percent: 0, available: false },
+      })
+    })
+    expect(screen.queryByText('Opus')).not.toBeInTheDocument()
+    expect(screen.getByText('Tier 2')).toBeVisible()
+    expect(screen.getByLabelText('V5 Usage Battery · 0%')).toBeVisible()
+    await user.click(modal.getByRole('button', { name: '清除令牌' }))
+    await user.click(modal.getByRole('button', { name: '确认清除' }))
+    expect(screen.getByText('未连接')).toBeVisible()
+    expect(screen.queryByText(/pst-••••/)).not.toBeInTheDocument()
+    expect(screen.queryByText('1,065')).not.toBeInTheDocument()
+    unmount()
+    await Promise.resolve()
+  })
+
+  it('refreshes a saved desktop credential on launch, then discards stale data on failure', async () => {
+    const user = userEvent.setup()
+    const memory = createPreviewIpc(opus)
+    await memory.saveApiToken('pst-example')
+    const client = { ...memory, preview: false }
+    const refresh = vi.spyOn(client, 'refreshAccountState')
+    render(<App client={client} />)
+    expect(await screen.findByText('Opus')).toBeVisible()
+    expect(refresh).toHaveBeenCalledOnce()
+    refresh.mockRejectedValueOnce({ code: 'Unauthorized', message: 'pst-never-echo' })
+    const modal = await openSettings(user)
+    await user.click(modal.getByRole('button', { name: '刷新订阅' }))
+    expect(modal.getByRole('alert')).toHaveTextContent('拒绝了此令牌')
+    expect(document.body).not.toHaveTextContent('pst-never-echo')
+    expect(screen.queryByText('Opus')).not.toBeInTheDocument()
+    expect(screen.getByText('未连接')).toBeVisible()
+  })
+
+  it('keeps standalone preview ephemeral and never fabricates a live balance', async () => {
+    const user = userEvent.setup()
+    const client = createStudioIpc()
+    expect(client.preview).toBe(true)
+    render(<App client={client} />)
+    const modal = await openSettings(user)
+    const password = modal.getByLabelText('NovelAI API 令牌')
+    await user.type(password, 'invalid')
+    await user.click(modal.getByRole('button', { name: '保存令牌' }))
+    expect(modal.getByRole('alert')).toHaveTextContent('pst-')
+    expect(password).toHaveValue('')
+    await user.type(password, 'pst-test-preview')
+    await user.click(modal.getByRole('button', { name: '保存令牌' }))
+    expect(modal.getByText(/已模拟保存/)).toBeVisible()
+    expect(JSON.stringify(await client.getBootstrapState())).not.toContain('pst-test-preview')
+    await user.click(modal.getByRole('button', { name: '测试连接' }))
+    expect(modal.getByRole('alert')).toHaveTextContent('浏览器预览无法验证订阅')
+    expect(screen.getByText('未连接')).toBeVisible()
+    expect((await createPreviewIpc().getBootstrapState()).token.hasToken).toBe(false)
+  })
+})
+
+describe('Studio settings', () => {
+  it('persists the guardrail toggle across remounts without losing the selected directory', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc()
+    const first = render(<App client={client} />)
+    const modal = await openSettings(user)
+    await user.type(modal.getByLabelText('PNG 归档目录'), '/Pictures/作品')
+    await user.click(modal.getByRole('button', { name: '保存目录' }))
+    await user.click(modal.getByRole('button', { name: '完成' }))
+    const guard = screen.getByRole('switch', { name: 'Anlas Guardrail' })
+    expect(guard).toBeChecked()
+    await user.click(guard)
+    expect(guard).not.toBeChecked()
+    first.unmount()
+    render(<App client={client} />)
+    expect(await screen.findByRole('switch')).not.toBeChecked()
+    expect(screen.getByText('/Pictures/作品')).toBeVisible()
+    expect((await client.getBootstrapState()).settings.anlasGuardrailEnabled).toBe(false)
+    await user.click(screen.getByRole('button', { name: '图库' }))
+    expect(screen.getByRole('heading', { name: '本地图库' })).toBeVisible()
+  })
+
+  it('leaves the guardrail enabled when the settings write fails', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc()
+    vi.spyOn(client, 'updateSettings').mockRejectedValueOnce({ code: 'Database' })
+    render(<App client={client} />)
+    const guard = await screen.findByRole('switch')
+    await user.click(guard)
+    expect(screen.getByRole('alert')).toHaveTextContent('无法读写本地设置')
+    expect(guard).toBeChecked()
+  })
+
+  it('uses the native directory picker, ignores cancel, and persists a complete typed settings row', async () => {
+    const user = userEvent.setup()
+    const client = { ...createPreviewIpc(), preview: false }
+    vi.spyOn(client, 'chooseArchiveDirectory').mockResolvedValueOnce(null).mockResolvedValueOnce('/Pictures/PNG')
+    const update = vi.spyOn(client, 'updateSettings')
+    render(<App client={client} />)
+    const choose = await screen.findByRole('button', { name: '选择目录' })
+    await user.click(choose)
+    expect(update).not.toHaveBeenCalled()
+    await user.click(choose)
+    const settings: StudioSettings = {
+      archiveDir: '/Pictures/PNG', anlasGuardrailEnabled: true, defaultModel: 'nai-diffusion-5-full',
+      streamPreviews: true, requestIntervalMs: 1500,
+    }
+    await waitFor(() => expect(update).toHaveBeenCalledWith(settings))
+    expect(screen.getByTitle('PNG 归档目录 · /Pictures/PNG')).toBeVisible()
+  })
+})
