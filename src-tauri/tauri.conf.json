@@ -18,16 +18,20 @@
         "height": 920,
         "minWidth": 920,
         "minHeight": 620,
-        "resizable": true
+        "resizable": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'"
+      "csp": "default-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["app", "dmg", "nsis", "msi"],
+    "category": "GraphicsAndDesign",
+    "shortDescription": "Native desktop studio for NovelAI V5 & V4.5 image generation",
+    "longDescription": "Cross-platform Tauri v2 desktop client achieving 1:1 NovelAI V5 and V4.5 generation parity with Anlas Guardrail, Generation Queue, Modular Preset Library, Bilingual Tag Autocomplete, Open PNG Archive, and XY Matrix Sweep.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

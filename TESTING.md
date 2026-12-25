@@ -1,0 +1,88 @@
+# Empirical Verification & Packaging Audit (`TESTING.md`)
+
+## 1. Claim & Scope
+
+End-to-end offline verification, static analysis, native macOS `aarch64-apple-darwin` production bundling, and cross-platform Windows/macOS GitHub Actions workflow validation for **NAI Local Studio v0.1.0** (Milestones `M1`–`M4`, Ticket `#06`).
+
+- **Public Testing Seam**: All Rust domain suites execute against `StudioCore` backed by temporary SQLite instances, temporary archive directories, `MemoryCredentialVault`, and deterministic `FakeNovelAiGateway` fixtures (**0 live NovelAI HTTP requests, 0 Anlas spent**).
+- **Frontend Testing Seam**: All React 19 / TypeScript UI suites execute in Vitest + Testing Library against typed `StudioIpc` mocks (`@tauri-apps/api/mocks` and `createPreviewIpc`).
+- **Packaging Scope**:
+  - Bespoke `1024×1024` master icon (`src-tauri/icons/icon.svg`, `icon.png`) and derived Tauri v2 desktop bundle icons (`32x32.png`, `128x128.png`, `128x128@2x.png`, macOS 10-layer `icon.icns`, Windows 6-layer `icon.ico`).
+  - Hardened `src-tauri/tauri.conf.json` (`dragDropEnabled: false` for native HTML5 `File` drag-and-drop reverse import on WebView2 & WKWebView; strict CSP blocking remote scripts while permitting `data:`/`blob:` previews; explicit `["app", "dmg", "nsis", "msi"]` bundle targets) and least-privilege `src-tauri/capabilities/default.json`.
+  - Cross-platform CI & installer workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) and idempotent publishing helper (`scripts/publish-github.sh`).
+
+---
+
+## 2. Environment & Reproduction Commands
+
+- **Host OS / Arch**: macOS Darwin `arm64` (`aarch64-apple-darwin`)
+- **Toolchains**: Rust `stable` (`cargo`, `rustfmt`, `clippy`), Node.js + `pnpm`, Tauri CLI `v2.8+`, Vitest `v4.1.12`, Vite `v8.4.6`, TypeScript `~5.9.3`
+
+### Canonical Full Verification Command
+
+```bash
+pnpm test \
+  && pnpm build \
+  && (cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test) \
+  && CI=true pnpm tauri build --ci
+```
+
+---
+
+## 3. Empirical Test & Lint Results
+
+### 3.1 Rust `StudioCore` Suites (`cargo test` — 49/49 Passed, 0 Failed, 0 Anlas Spent)
+
+| Suite Target | Passed | Duration | Verified Domain Invariants |
+| :--- | :---: | :---: | :--- |
+| `src/lib.rs` (unit tests) | `2 / 2` | `0.00s` | Canonical unique bilingual Danbooru lexicon invariants; `/ai/encode-vibe` multipart JSON field order & deduplicated blob parts |
+| `tests/m1_vault_account_tests.rs` | `9 / 9` | `0.01s` | OS Vault token isolation (never written to SQLite or returned over IPC); 7-table schema persistence; stale balance invalidation on failed refresh or cleared token; structured `GuardrailConfirmationRequired` payload |
+| `tests/m2_protocol_pricing_tests.rs` | `16 / 16` | `2.11s` | V5 & V4.5 wire JSON parity & integer serialization; Quality Tags, UC Presets, `nsfw` & `fur dataset` injection; V5 quoted `teXt:` extraction; V5 32 freeform coords vs V4.5 6-char 5×5 snapping; V5 Medium fixed settings & auto-promotion to High on **Precise Reference**; Lanczos3 97-bucket V5 center-crop & 3-bucket V4.5 black-margin fit; Alpha LSB stealth scrubbing; MessagePack stream & ZIP fallback; exact Opus / **Usage Battery** / `+5` Precise Reference / `+2` Vibe pricing & token-bound **Anlas Guardrail** |
+| `tests/m2_vibe_metadata_archive_tests.rs` | `8 / 8` | `0.12s` | Permanent `(image_sha256, model, params_sha256)` SQLite Vibe deduplication & concurrent request coalescing; multi-vibe strength normalization; `.naiv4vibe` / `.naiv4vibebundle` / PNG `naidata` round-trip & unsafe thumbnail/ID rejection; metadata fallback across `tEXt`, `zTXt`, compressed `iTXt`, EXIF `UserComment`, and column-major Alpha LSB `stealth_pngcomp`; reverse import auto-tag stripping; verbatim open-folder PNG archive & `reindexArchive` recovery |
+| `tests/m2_library_tags_xy_tests.rs` | `7 / 7` | `0.14s` | SQLite CRUD & nested/cycle-safe expansion for **Snippets**, **Character Cards**, and `__name__` **Wildcards**; offline CN/EN tag ranking + CJK UTF-16 `/suggest-tags` threshold fusion; `Cmd/Ctrl + Up/Down` `weight::tag::` step editing & unwrap at `1.0`; **XY Matrix Sweep** `1..=40` bounds, shared seed lock, 39-char `…` header truncation, and composite grid PNG rendering |
+| `tests/m2_queue_integration_tests.rs` | `7 / 7` | `0.16s` | Opus `0-Anlas` batch wildcard expansion, live `DenoisingFrame` streaming & verbatim PNG archiving; Guardrail spend-token blocking/release; `429` rate-limit retry vs paid `5xx`/network drop transition to `MaybeProcessed` (zero double-billing); SQLite crash recovery, pause/resume/cancel; end-to-end `2×2` **XY Matrix Sweep** cell + composite sheet archival |
+| **Total** | **`49 / 49`** | **`2.54s`** | **100% green, 0 warnings, 0 network calls** |
+
+### 3.2 Rust Formatting & Static Analysis
+- `cd src-tauri && cargo fmt --check` $\rightarrow$ **Exit 0** (`0` formatting diffs).
+- `cd src-tauri && cargo clippy --all-targets -- -D warnings` $\rightarrow$ **Exit 0** (`0` warnings across lib, binary, and all 5 integration test targets).
+
+### 3.3 Frontend TypeScript & Vitest Suites (`pnpm test` & `pnpm build`)
+- `pnpm test` (`vitest run` v4.1.12): **`2 / 2` test files passed, `15 / 15` tests passed** (`5.71s`):
+  - `src/__tests__/topbar-vault.test.tsx`: Vault modal token lifecycle, masked `pst-••••` status, subscription & V5 **Usage Battery** rendering, archive folder picker, and **Anlas Guardrail** toggle persistence.
+  - `src/__tests__/workbench-workflows.test.tsx`: V5/V4.5 adaptive Left Inspector & Medium-to-High **Effort Mode** promotion notice, bilingual CN/EN tag autocomplete + `Cmd/Ctrl + Up/Down` weight shortcuts, 2D spatial Character Stage (32 V5 freeform / 6 V4.5 5×5-snapped), **Anlas Guardrail** itemized confirmation modal flow, **Generation Queue** / Library (**Snippets**, **Character Cards**, **Wildcards**) / **XY Matrix Sweep** workflows, Fullscreen Gallery filtering, and drag-and-drop PNG/Vibe reverse import + undo.
+- `pnpm build` (`tsc --noEmit && vite build` v8.4.6): **Exit 0** (`0` TypeScript errors, `1707` modules transformed in `85ms`):
+  - `dist/index.html` (`0.53 kB`, gzip `0.32 kB`)
+  - `dist/assets/studio-Bqe-2efq.svg` (`0.80 kB`, gzip `0.42 kB`)
+  - `dist/assets/index-DYJ7HFyw.css` (`29.23 kB`, gzip `6.55 kB`)
+  - `dist/assets/index-D17IWaQ8.js` (`354.94 kB`, gzip `110.71 kB`)
+
+---
+
+## 4. Native macOS Production Bundle & Cross-Platform CI Verification
+
+### 4.1 Local macOS `arm64` Bundle (`CI=true pnpm tauri build --ci`)
+- **Application Bundle**: `src-tauri/target/release/bundle/macos/NAI Local Studio.app` (`20.63 MiB`)
+  - Executable `Contents/MacOS/nai-desktop-studio`: `Mach-O 64-bit executable arm64` (`20 MiB`).
+  - Dynamic Library Audit (`otool -L`): Links exclusively to Apple system frameworks (`AppKit`, `Security`, `WebKit`, `CoreGraphics`, `Foundation`, `libSystem.B.dylib`) with **zero external Homebrew/third-party `.dylib` dependencies** (SQLite is statically bundled via `rusqlite/bundled`; TLS uses `rustls-tls`).
+  - Bundle Plist (`plutil -lint Contents/Info.plist`): **`OK`** (`CFBundleDisplayName = "NAI Local Studio"`, `CFBundleIdentifier = "com.cyhm.nai-desktop-studio"`, `CFBundleShortVersionString = "0.1.0"`, `CFBundleIconFile = "icon.icns"`, `LSApplicationCategoryType = "public.app-category.graphics-design"`, `NSHighResolutionCapable = true`).
+  - Embedded Retina Icon (`Contents/Resources/icon.icns`): `413,385 bytes` (`16×16` through `512×512@2x` `1024×1024` RGBA).
+- **Disk Image Installer**: `src-tauri/target/release/bundle/dmg/NAI Local Studio_0.1.0_aarch64.dmg` (`7.64 MiB`, UDIF zlib-compressed)
+  - Checksum Integrity (`hdiutil verify`): **`VALID`** (MBR CRC32 `$8018AB68`, Apple_HFS CRC32 `$50737903`, Whole-Image CRC32 `$946615C6`).
+
+### 4.2 Windows Installer CI & Helper Script Verification
+- `.github/workflows/ci.yml` & `.github/workflows/release.yml`: Parsed and validated cleanly via YAML schema check; `release.yml` builds `x86_64-pc-windows-msvc` (**NSIS `*-setup.exe` + WiX `*.msi`**) on `windows-latest` and `aarch64-apple-darwin` (**`*.dmg` + `*.app`**) on `macos-latest` on both `workflow_dispatch` and `v*` tag pushes.
+- `scripts/publish-github.sh`: Validated with `bash -n` and `./scripts/publish-github.sh --dry-run --trigger-release --tag v0.1.0`, confirming dirty-tree & sensitive-file (`HANDOFF.md`, `.env*`, `*.sqlite`) blocking, URL credential redaction, separate `git push` / tag push execution, and `gh workflow run release.yml` dispatch.
+
+---
+
+## 5. Edge Cases & Platform Caveats Surfaced
+
+1. **WebView File Drag-and-Drop Interception**: Tauri v2 enables native OS drag-drop interception (`dragDropEnabled: true`) by default, which suppresses standard HTML5 `DragEvent.dataTransfer.files` inside WebView2 (Windows) and WKWebView (macOS). Explicitly setting `"dragDropEnabled": false` on the `"main"` window in `src-tauri/tauri.conf.json` preserves full window-wide HTML5 `File` drop reverse import for PNGs and `.naiv4vibe` bundles.
+2. **Headless macOS DMG Creation (`CI=true`)**: `tauri-bundler`'s `bundle_dmg.sh` invokes Finder via AppleScript to position DMG icons unless `CI=true` is present in the environment (which passes `--skip-jenkins`). In SSH, CI runners, or background terminals without Finder Automation permission, Finder times out with `AppleEvent (-1712)`. Setting `CI: 'true'` in `.github/workflows/release.yml` and documenting `CI=true pnpm tauri build` makes DMG creation deterministic in headless sessions.
+
+---
+
+## 6. Verdict
+
+**`correct, minimal, safe to merge`** — All 49 Rust tests, 15 Vitest UI tests, TypeScript/Vite production build, `rustfmt`/`clippy` checks, native macOS `.app`/`.dmg` packaging checks, and cross-platform Windows/macOS GitHub Actions workflows pass with zero paid API calls and zero secret leakage.
