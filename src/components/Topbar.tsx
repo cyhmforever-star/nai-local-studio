@@ -1,5 +1,14 @@
+import { type ChangeEvent } from 'react'
 import {
-  Coins, Crown, FolderOpen, Images, PanelsTopLeft, Settings2, ShieldCheck,
+  Coins,
+  Crown,
+  FileUp,
+  FolderOpen,
+  Images,
+  ListOrdered,
+  PanelsTopLeft,
+  Settings2,
+  ShieldCheck,
 } from 'lucide-react'
 import logo from '../studio.svg'
 import type { BootstrapState, UsageBatteryState } from '../types/domain'
@@ -11,9 +20,12 @@ interface Props {
   busy: boolean
   refreshing: boolean
   view: View
+  activeQueueCount?: number
   onView: (view: View) => void
   onSettings: () => void
   onToggleGuardrail: () => void
+  onOpenQueue?: () => void
+  onReverseImportFile?: (file: File) => void
 }
 
 function Battery({ usage }: { usage?: UsageBatteryState }) {
@@ -39,13 +51,33 @@ function Battery({ usage }: { usage?: UsageBatteryState }) {
   )
 }
 
-export function Topbar({ state, busy, refreshing, view, onView, onSettings, onToggleGuardrail }: Props) {
+export function Topbar({
+  state,
+  busy,
+  refreshing,
+  view,
+  activeQueueCount = 0,
+  onView,
+  onSettings,
+  onToggleGuardrail,
+  onOpenQueue,
+  onReverseImportFile,
+}: Props) {
   const { account, settings } = state
   const guarded = settings.anlasGuardrailEnabled
   const breakdown = account
     ? `订阅 ${account.fixedTrainingStepsLeft} + 购买 ${account.purchasedTrainingSteps}`
     : '连接后显示 Anlas 余额'
   const archive = settings.archiveDir || '未选择'
+
+  function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (file && onReverseImportFile) {
+      onReverseImportFile(file)
+    }
+  }
+
   return (
     <header className="topbar">
       <div className="brand">
@@ -61,6 +93,16 @@ export function Topbar({ state, busy, refreshing, view, onView, onSettings, onTo
         </button>
       </nav>
       <div className="meters" aria-live="polite">
+        {activeQueueCount > 0 && (
+          <button
+            type="button"
+            className="queue-meter-pill"
+            onClick={onOpenQueue}
+            title="查看生成队列任务"
+          >
+            <ListOrdered /> 队列 <b>{activeQueueCount}</b>
+          </button>
+        )}
         <span className={`connection ${account ? 'online' : ''}`}>
           <span className="dot" /> {refreshing ? '连接中' : account ? '已连接' : '未连接'}
         </span>
@@ -72,6 +114,18 @@ export function Topbar({ state, busy, refreshing, view, onView, onSettings, onTo
         <Battery usage={account?.usageBattery} />
       </div>
       <div className="actions">
+        {onReverseImportFile && (
+          <label className="import-trigger-btn" title="导入 PNG 原图或 .naiv4vibe 逆向解析配方">
+            <FileUp />
+            <span>导入图片 / Vibe 逆向解析</span>
+            <input
+              type="file"
+              aria-label="导入图片 / Vibe 逆向解析"
+              accept=".png,.webp,.naiv4vibe,.naiv4vibebundle,image/png,image/webp,application/json"
+              onChange={handleFileChange}
+            />
+          </label>
+        )}
         <button type="button" className="guardrail" role="switch" aria-label="Anlas Guardrail"
           aria-checked={guarded} disabled={busy} onClick={onToggleGuardrail}
           title={guarded ? '付费前需要确认' : '支出保护已关闭'}>

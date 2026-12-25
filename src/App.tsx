@@ -1,37 +1,143 @@
-import { useEffect, useState } from 'react'
-import { ArrowRight, FolderOpen, KeyRound, Monitor, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
+import { FileUp, Monitor } from 'lucide-react'
+import {
+  CenterStage,
+  type ReverseImportNotice,
+  type ReverseImportSelection,
+} from './components/CenterStage'
+import { GalleryView } from './components/GalleryView'
+import { GuardrailModal } from './components/GuardrailModal'
+import { LeftInspector } from './components/LeftInspector'
+import { RightInspector, type RightTab } from './components/RightInspector'
 import { Topbar, type View } from './components/Topbar'
 import { VaultModal } from './components/VaultModal'
-import { errorMessage, ipc, type StudioIpc } from './lib/ipc'
-import type { BootstrapState, StudioSettings } from './types/domain'
+import { XySweepModal } from './components/XySweepModal'
+import {
+  errorMessage,
+  ipc,
+  type ArchiveQueryParams,
+  type StudioIpc,
+} from './lib/ipc'
+import {
+  createDefaultRecipe,
+  estimateBatchCostLocal,
+  fileToBase64,
+  isV5Model,
+} from './lib/recipe'
+import type {
+  ArchivedImage,
+  BootstrapState,
+  CharacterCard,
+  CharacterPrompt,
+  CostEstimate,
+  DenoisingFrame,
+  GenerationRecipe,
+  QueueItem,
+  Snippet,
+  StudioError,
+  StudioSettings,
+  Wildcard,
+  XySweepSpec,
+} from './types/domain'
 
 type Operation = 'token' | 'refresh' | 'settings'
+
+interface PendingGuardrailAction {
+  estimate: CostEstimate
+  title: string
+  executeWithToken: (allowPaidSpendToken: string | null) => Promise<void>
+}
 
 export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [state, setState] = useState<BootstrapState | null>(null)
   const [view, setView] = useState<View>('workbench')
   const [modal, setModal] = useState(false)
+  const [xyModalOpen, setXyModalOpen] = useState(false)
+  const [rightTab, setRightTab] = useState<RightTab>('prompts')
   const [operation, setOperation] = useState<Operation | null>(null)
+  const [actionBusy, setActionBusy] = useState(false)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
+
+  // Workbench recipe & live studio state
+  const [recipe, setRecipe] = useState<GenerationRecipe>(() => createDefaultRecipe())
+  const [batchCount, setBatchCount] = useState(1)
+  const [costEstimate, setCostEstimate] = useState<CostEstimate>(() =>
+    estimateBatchCostLocal([createDefaultRecipe()], null),
+  )
+  const [queue, setQueue] = useState<QueueItem[]>([])
+  const [liveFrame, setLiveFrame] = useState<DenoisingFrame | null>(null)
+  const [snippets, setSnippets] = useState<Snippet[]>([])
+  const [characterCards, setCharacterCards] = useState<CharacterCard[]>([])
+  const [wildcards, setWildcards] = useState<Wildcard[]>([])
+  const [archivedImages, setArchivedImages] = useState<ArchivedImage[]>([])
+  const [imageUrls, setImageUrls] = useState<Record<string, string>>({})
+  const [activeImageId, setActiveImageId] = useState<string | null>(null)
+  const [importNotice, setImportNotice] = useState<ReverseImportNotice | null>(null)
+  const [pendingGuardrail, setPendingGuardrail] = useState<PendingGuardrailAction | null>(null)
+  const [dragOverlay, setDragOverlay] = useState(false)
+
+  const dragDepthRef = useRef(0)
+  const promptInserterRef = useRef<((token: string) => void) | null>(null)
+  const importBackupRef = useRef<{
+    before: GenerationRecipe
+    imported: GenerationRecipe
+  } | null>(null)
 
   function patch(changes: Partial<BootstrapState>) {
     setState((current) => current && { ...current, ...changes })
   }
 
+  const ensureImageUrl = useCallback((id: string) => {
+    void client
+      .readArchivedImageDataUrl(id)
+      .then((dataUrl) => {
+        setImageUrls((prev) => (prev[id] ? prev : { ...prev, [id]: dataUrl }))
+      })
+      .catch(() => {})
+  }, [client])
+
+  // Primary bootstrap + live event subscriptions
   useEffect(() => {
     let active = true
-    const listening = client.listen('AccountUpdated', (account) => {
-      if (active) patch({ account })
-    }).catch(() => {
-      if (active) setError('无法监听账户变化，请手动刷新订阅。')
-    })
+    const unlisteners: Promise<(() => void) | undefined>[] = [
+      client.listen('AccountUpdated', (account) => {
+        if (active) patch({ account })
+      }).catch(() => {
+        if (active) setError('无法监听账户变化，请手动刷新订阅。')
+        return undefined
+      }),
+      client.listen('DenoisingFrame', (frame) => {
+        if (active) setLiveFrame(frame)
+      }).catch(() => undefined),
+      client.listen('QueueUpdated', (items) => {
+        if (!active) return
+        setQueue(items)
+        const anyRunning = items.some((i) => i.status === 'Running')
+        if (!anyRunning) {
+          setLiveFrame(null)
+        }
+      }).catch(() => undefined),
+      client.listen('ArchiveIndexed', (img) => {
+        if (!active) return
+        setArchivedImages((prev) => [img, ...prev.filter((x) => x.id !== img.id)])
+        setActiveImageId(img.id)
+        setLiveFrame(null)
+        ensureImageUrl(img.id)
+      }).catch(() => undefined),
+    ]
+
     async function load() {
       setError('')
       try {
         const initial = await client.getBootstrapState()
         if (!active) return
         setState(initial)
+        setRecipe((prev) =>
+          prev.prompt || prev.characters.length > 0
+            ? prev
+            : createDefaultRecipe(initial.settings.defaultModel),
+        )
         if (initial.token.hasToken && !initial.account && !client.preview) {
           setOperation('refresh')
           const account = await client.refreshAccountState()
@@ -42,13 +148,52 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       } finally {
         if (active) setOperation(null)
       }
+
+      // Non-blocking hydration of local SQLite collections
+      void client.listQueue().then((items) => { if (active) setQueue(items) }).catch(() => {})
+      void client.listSnippets().then((items) => { if (active) setSnippets(items) }).catch(() => {})
+      void client.listCharacterCards().then((items) => { if (active) setCharacterCards(items) }).catch(() => {})
+      void client.listWildcards().then((items) => { if (active) setWildcards(items) }).catch(() => {})
+      void client.listArchivedImages({ limit: 50, offset: 0 }).then((items) => {
+        if (!active) return
+        setArchivedImages(items)
+        if (items[0]) {
+          setActiveImageId((curr) => curr ?? items[0].id)
+          ensureImageUrl(items[0].id)
+        }
+      }).catch(() => {})
     }
+
     void load()
     return () => {
       active = false
-      void listening.then((stop) => stop?.())
+      for (const p of unlisteners) {
+        void p.then((stop) => stop?.())
+      }
     }
-  }, [client, attempt])
+  }, [client, attempt, ensureImageUrl])
+
+  // Real-time Anlas preflight estimate
+  useEffect(() => {
+    if (!state) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void client
+        .estimateCost(recipe)
+        .then((est) => {
+          if (!cancelled) setCostEstimate(est)
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setCostEstimate(estimateBatchCostLocal([recipe], state.account))
+          }
+        })
+    }, 25)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [client, recipe, state])
 
   async function run(kind: Operation, task: () => Promise<void>) {
     if (operation) return
@@ -100,6 +245,342 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     })
   }
 
+  // Guardrail-aware command executor
+  async function executeGuardedAction(
+    title: string,
+    fn: (allowPaidSpendToken: string | null) => Promise<void>,
+    allowPaidSpendToken: string | null = null,
+  ) {
+    setError('')
+    setActionBusy(true)
+    try {
+      await fn(allowPaidSpendToken)
+      setPendingGuardrail(null)
+    } catch (err) {
+      const studioErr = err as StudioError | null
+      if (studioErr?.code === 'GuardrailConfirmationRequired' && studioErr.data) {
+        setPendingGuardrail({
+          estimate: studioErr.data,
+          title,
+          executeWithToken: (confirmedToken) => executeGuardedAction(title, fn, confirmedToken),
+        })
+      } else {
+        setError(errorMessage(err))
+      }
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  function handleEnqueueGeneration() {
+    const snapRecipe = structuredClone(recipe)
+    const count = batchCount
+    void executeGuardedAction(
+      `生成队列 (${count} 次运行)`,
+      async (token) => {
+        const items = await client.enqueueGeneration(snapRecipe, count, token)
+        setQueue((prev) => {
+          const ids = new Set(items.map((i) => i.id))
+          return [...prev.filter((p) => !ids.has(p.id)), ...items]
+        })
+      },
+    )
+  }
+
+  function handleSubmitXySweep(spec: XySweepSpec) {
+    const cols = spec.x.values.length
+    const rows = spec.y ? spec.y.values.length : 1
+    void executeGuardedAction(
+      `XY 变量矩阵 (${cols}×${rows} = ${cols * rows} 格)`,
+      async (token) => {
+        await client.enqueueXySweep(spec, token)
+        setXyModalOpen(false)
+        setRightTab('queue')
+      },
+    )
+  }
+
+  function handleResumeQueue() {
+    void executeGuardedAction('恢复暂停的生成队列', async (token) => {
+      const next = await client.resumeQueue(token)
+      setQueue(next)
+    })
+  }
+
+  function handleRetryQueueItem(id: string) {
+    void executeGuardedAction('重试生成队列任务', async (token) => {
+      const next = await client.retryQueueItem(id, token)
+      setQueue(next)
+    })
+  }
+
+  // Reverse import & Vibe import (used by both OS Drag & Drop and File Input button)
+  async function handleIncomingImportFile(file: File) {
+    setError('')
+    try {
+      const base64 = await fileToBase64(file)
+      const lower = file.name.toLowerCase()
+      if (lower.endsWith('.naiv4vibe') || lower.endsWith('.naiv4vibebundle')) {
+        const importedVibes = await client.importVibeFile(base64, file.name)
+        setRecipe((prev) => ({
+          ...prev,
+          vibes: [...prev.vibes, ...importedVibes].slice(0, 16),
+        }))
+        setView('workbench')
+        setImportNotice({
+          title: `已导入 ${importedVibes.length} 个 Vibe 并挂载至当前配方`,
+          source: file.name,
+          warnings: [],
+        })
+      } else {
+        const result = await client.reverseImportImage(base64)
+        const selection: ReverseImportSelection = {
+          prompts: true,
+          characters: true,
+          settings: true,
+          seed: true,
+          vibes: true,
+        }
+        importBackupRef.current = {
+          before: structuredClone(recipe),
+          imported: structuredClone(result.recipe),
+        }
+        setRecipe(result.recipe)
+        setView('workbench')
+        setImportNotice({
+          title: '已从图片元数据完整还原生成配方',
+          source: result.source || 'PNG Comment',
+          warnings: result.warnings,
+          selection,
+        })
+      }
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+
+  function handleToggleImportSelection(field: keyof ReverseImportSelection) {
+    const snap = importBackupRef.current
+    if (!snap || !importNotice?.selection) return
+    const nextSel: ReverseImportSelection = {
+      ...importNotice.selection,
+      [field]: !importNotice.selection[field],
+    }
+    setImportNotice({ ...importNotice, selection: nextSel })
+    const { before, imported } = snap
+    setRecipe({
+      ...(nextSel.settings ? imported : before),
+      prompt: nextSel.prompts ? imported.prompt : before.prompt,
+      negativePrompt: nextSel.prompts ? imported.negativePrompt : before.negativePrompt,
+      characters: nextSel.characters ? imported.characters : before.characters,
+      useCoords: nextSel.characters ? imported.useCoords : before.useCoords,
+      seed: nextSel.seed ? imported.seed : before.seed,
+      vibes: nextSel.vibes ? imported.vibes : before.vibes,
+      preciseReferences: before.preciseReferences,
+      snippetIds: before.snippetIds,
+    })
+  }
+
+  function handleWindowDragEnter(e: DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragDepthRef.current += 1
+    setDragOverlay(true)
+  }
+
+  function handleWindowDragOver(e: DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+  }
+
+  function handleWindowDragLeave(e: DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragOverlay(false)
+  }
+
+  function handleWindowDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault()
+    dragDepthRef.current = 0
+    setDragOverlay(false)
+    const file = e.dataTransfer?.files?.[0]
+    if (file) {
+      void handleIncomingImportFile(file)
+    }
+  }
+
+  // Modular Library & Vibe handlers
+  async function handlePrepareVibeFromImage(file: File) {
+    setError('')
+    try {
+      const base64 = await fileToBase64(file)
+      const infoDefault = recipe.model === 'nai-diffusion-4-5-curated' ? 1.0 : 0.7
+      const item = await client.prepareVibeFromImage(
+        base64,
+        file.name.replace(/\.[^.]+$/, ''),
+        infoDefault,
+        0.6,
+      )
+      setRecipe((prev) => ({
+        ...prev,
+        vibes: [...prev.vibes, item].slice(0, 16),
+      }))
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+
+  async function handleExportVibes() {
+    setError('')
+    try {
+      const json = await client.exportVibeBundle(recipe.vibes, recipe.vibes.length > 1)
+      const ext = recipe.vibes.length > 1 ? 'naiv4vibebundle' : 'naiv4vibe'
+      const date = new Date().toISOString().slice(0, 10)
+      const blob = new Blob([json], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${date}.${ext}`
+      if (/jsdom/i.test(navigator.userAgent)) {
+        link.onclick = (e) => e.preventDefault()
+      }
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+
+  function handleInsertPromptToken(tokenText: string) {
+    if (promptInserterRef.current) {
+      promptInserterRef.current(tokenText)
+      return
+    }
+    setRecipe((prev) => ({
+      ...prev,
+      prompt: prev.prompt.trim()
+        ? `${prev.prompt.trim().replace(/,\s*$/, '')}, ${tokenText}, `
+        : `${tokenText}, `,
+    }))
+  }
+
+  async function handleUpsertSnippet(snippet: Snippet) {
+    const saved = await client.upsertSnippet(snippet)
+    setSnippets((prev) => [...prev.filter((s) => s.id !== saved.id), saved])
+  }
+
+  async function handleDeleteSnippet(id: string) {
+    await client.deleteSnippet(id)
+    setSnippets((prev) => prev.filter((s) => s.id !== id))
+    setRecipe((prev) => ({
+      ...prev,
+      snippetIds: prev.snippetIds.filter((s) => s !== id),
+    }))
+  }
+
+  function handleApplyCharacterCard(card: CharacterCard) {
+    setRecipe((prev) => {
+      const maxChars = isV5Model(prev.model) ? 32 : 6
+      const nextCharacters =
+        prev.characters.length < maxChars
+          ? [...prev.characters, structuredClone(card.character)]
+          : prev.characters
+      const nextRefs = [...prev.preciseReferences, ...structuredClone(card.preciseReferences)].slice(0, 16)
+      const existingVibeIds = new Set(prev.vibes.map((v) => v.id))
+      const addedVibes = structuredClone(card.vibes).filter((v) => !existingVibeIds.has(v.id))
+      return {
+        ...prev,
+        useCoords: true,
+        characters: nextCharacters,
+        preciseReferences: nextRefs,
+        vibes: [...prev.vibes, ...addedVibes].slice(0, 16),
+      }
+    })
+    setRightTab('prompts')
+  }
+
+  async function handleUpsertCharacterCard(card: CharacterCard) {
+    const saved = await client.upsertCharacterCard(card)
+    setCharacterCards((prev) => [...prev.filter((c) => c.id !== saved.id), saved])
+  }
+
+  async function handleSaveCharacterFromStage(name: string, character: CharacterPrompt) {
+    await handleUpsertCharacterCard({
+      id: '',
+      name,
+      character: structuredClone(character),
+      preciseReferences: structuredClone(recipe.preciseReferences.filter((r) => r.enabled)),
+      vibes: structuredClone(recipe.vibes.filter((v) => v.enabled)),
+    })
+  }
+
+  async function handleDeleteCharacterCard(id: string) {
+    await client.deleteCharacterCard(id)
+    setCharacterCards((prev) => prev.filter((c) => c.id !== id))
+  }
+
+  async function handleUpsertWildcard(wildcard: Wildcard) {
+    const saved = await client.upsertWildcard(wildcard)
+    setWildcards((prev) => [...prev.filter((w) => w.id !== saved.id), saved])
+  }
+
+  async function handleDeleteWildcard(id: string) {
+    await client.deleteWildcard(id)
+    setWildcards((prev) => prev.filter((w) => w.id !== id))
+  }
+
+  // Gallery & Archive handlers
+  const handleQueryArchive = useCallback(async (params: ArchiveQueryParams) => {
+    try {
+      const list = await client.listArchivedImages(params)
+      setArchivedImages(list)
+    } catch {
+      // Ignore unmocked background query errors
+    }
+  }, [client])
+
+  async function handleToggleStar(img: ArchivedImage) {
+    try {
+      const updated = await client.toggleArchivedStar(img.id, !img.starred)
+      setArchivedImages((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+
+  async function handleDeleteArchivedImage(id: string, deleteFile: boolean) {
+    try {
+      await client.deleteArchivedImage(id, deleteFile)
+      setArchivedImages((prev) => prev.filter((item) => item.id !== id))
+      if (activeImageId === id) setActiveImageId(null)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+
+  async function handleReindexArchive() {
+    try {
+      await client.reindexArchive()
+      const list = await client.listArchivedImages({ limit: 100, offset: 0 })
+      setArchivedImages(list)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+
+  function handleRestoreImageRecipe(img: ArchivedImage) {
+    setRecipe(structuredClone(img.recipe))
+    setActiveImageId(img.id)
+    ensureImageUrl(img.id)
+    setView('workbench')
+    setImportNotice({
+      title: `已从归档作品 (Seed ${img.seed}) 回填完整配方`,
+      source: '本地 PNG 归档库',
+      warnings: [],
+    })
+  }
+
   if (!state) {
     return (
       <main className="loading">
@@ -114,79 +595,212 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
 
   const { account, token, settings } = state
-  const busy = operation !== null
+  const busy = operation !== null || actionBusy
   const showSettings = () => setModal(true)
   const refreshAccount = () => void run('refresh', refresh)
-  const gallery = view === 'gallery'
-  let accountSummary = '添加持久 API 令牌，查看你的订阅、Anlas 余额与 V5 可用电量。'
-  if (account) {
-    const tier = account.isOpus ? 'Opus' : `Tier ${account.tier}`
-    accountSummary = `${tier} · 当前余额 ${account.anlasBalance.toLocaleString('en-US')} Anlas`
-  } else if (token.hasToken) {
-    accountSummary = client.preview
-      ? '已模拟保存。请在桌面应用中验证订阅和可用余额。'
-      : '令牌已保存。验证连接以更新订阅和可用余额。'
-  }
+
+  const activeQueueCount = queue.filter((q) =>
+    ['Running', 'Pending', 'Paused', 'MaybeProcessed'].includes(q.status),
+  ).length
+  const runningCount = queue.filter((q) => q.status === 'Running').length
+  const activeImage =
+    archivedImages.find((img) => img.id === activeImageId) ?? archivedImages[0] ?? null
+  const activeImageUrl = activeImage ? imageUrls[activeImage.id] ?? null : null
 
   return (
-    <div className="studio">
-      <Topbar state={state} busy={busy} refreshing={operation === 'refresh'}
-        view={view} onView={setView} onSettings={showSettings}
+    <div
+      className="studio"
+      onDragEnter={handleWindowDragEnter}
+      onDragOver={handleWindowDragOver}
+      onDragLeave={handleWindowDragLeave}
+      onDrop={handleWindowDrop}
+    >
+      <Topbar
+        state={state}
+        busy={busy}
+        refreshing={operation === 'refresh'}
+        view={view}
+        activeQueueCount={activeQueueCount}
+        onView={setView}
+        onSettings={showSettings}
+        onOpenQueue={() => {
+          setView('workbench')
+          setRightTab('queue')
+        }}
+        onReverseImportFile={(file) => void handleIncomingImportFile(file)}
         onToggleGuardrail={() => void run('settings', () =>
           update({ ...settings, anlasGuardrailEnabled: !settings.anlasGuardrailEnabled }),
-        )} />
-      <main>
-        <div className="workspace">
-          <section className="welcome">
-            <div className="scene">
-              {gallery ? (
-                <>
-                  <h1>本地图库</h1>
-                  <p>{settings.archiveDir ? '图库索引尚未启用。可在归档目录中浏览 PNG 原图。'
-                    : '先选择本地文件夹，作为 PNG 原图的归档位置。'}</p>
-                  <button type="button" className="primary" onClick={() => directory()} disabled={busy}>
-                    <FolderOpen />{settings.archiveDir ? '更改归档目录' : '选择归档目录'}
-                  </button>
-                </>
-              ) : (
-                <>
-                  <h1>{account ? '已连接 NovelAI' : '连接 NovelAI'}</h1>
-                  <p>{accountSummary}</p>
-                  {account ? (
-                    <button type="button" className="primary" onClick={refreshAccount} disabled={busy}>
-                      <RefreshCw /> 刷新账户
-                    </button>
-                  ) : (
-                    <button type="button" className="primary" onClick={showSettings}>
-                      <KeyRound />{token.hasToken ? '管理令牌' : '添加 API 令牌'}
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-            <div className="archive-summary">
-              <span className="folder-tile"><FolderOpen /></span>
-              <div>
-                <h2>PNG 归档目录</h2>
-                <p title={settings.archiveDir}>{settings.archiveDir || '尚未选择本地文件夹'}</p>
-              </div>
-              <button type="button" className="text-button" onClick={gallery ? showSettings : () => directory()} disabled={busy}>
-                {gallery ? '打开设置' : settings.archiveDir ? '更改目录' : '选择目录'} <ArrowRight />
-              </button>
-            </div>
-          </section>
-          {error && !modal && <p className="message" role="alert">{error}</p>}
+        )}
+      />
+
+      {error && !modal && (
+        <div className="global-alert-strip">
+          <p className="message" role="alert">{error}</p>
         </div>
-      </main>
+      )}
+
+      {view === 'workbench' ? (
+        <main className="workbench-shell">
+          <LeftInspector
+            recipe={recipe}
+            settings={settings}
+            busy={busy}
+            snippets={snippets}
+            characterCards={characterCards}
+            wildcards={wildcards}
+            onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
+            onPrepareVibeFromImage={handlePrepareVibeFromImage}
+            onImportVibeFile={handleIncomingImportFile}
+            onExportVibes={handleExportVibes}
+            onChooseDirectory={() => directory()}
+            onInsertPromptToken={handleInsertPromptToken}
+            onUpsertSnippet={handleUpsertSnippet}
+            onDeleteSnippet={handleDeleteSnippet}
+            onApplyCharacterCard={handleApplyCharacterCard}
+            onUpsertCharacterCard={handleUpsertCharacterCard}
+            onDeleteCharacterCard={handleDeleteCharacterCard}
+            onUpsertWildcard={handleUpsertWildcard}
+            onDeleteWildcard={handleDeleteWildcard}
+          />
+
+          <CenterStage
+            recipe={recipe}
+            account={account}
+            token={token}
+            previewMode={client.preview}
+            busy={busy}
+            runningCount={runningCount}
+            liveFrame={liveFrame}
+            activeImage={activeImage}
+            activeImageUrl={activeImageUrl}
+            recentImages={archivedImages}
+            imageUrls={imageUrls}
+            costEstimate={costEstimate}
+            batchCount={batchCount}
+            importNotice={importNotice}
+            onToggleImportSelection={handleToggleImportSelection}
+            onDismissImportNotice={() => setImportNotice(null)}
+            onSelectRecentImage={(img) => {
+              setActiveImageId(img.id)
+              ensureImageUrl(img.id)
+            }}
+            onToggleStar={(img) => void handleToggleStar(img)}
+            onLockSeed={(seed) => setRecipe((prev) => ({ ...prev, seed }))}
+            onSetAsImg2Img={(dataUrl) =>
+              setRecipe((prev) => ({
+                ...prev,
+                img2img: {
+                  imageBase64: dataUrl,
+                  strength: prev.img2img?.strength ?? 0.65,
+                  noise: prev.img2img?.noise ?? 0.0,
+                },
+              }))
+            }
+            onLoadRecipeFromImage={handleRestoreImageRecipe}
+            onChangeBatchCount={setBatchCount}
+            onEnqueueGeneration={handleEnqueueGeneration}
+            onOpenXyModal={() => setXyModalOpen(true)}
+            onOpenSettings={showSettings}
+            onRefreshAccount={refreshAccount}
+          />
+
+          <RightInspector
+            tab={rightTab}
+            onTabChange={setRightTab}
+            recipe={recipe}
+            snippets={snippets}
+            queue={queue}
+            client={client}
+            onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
+            onSaveCharacterAsCard={handleSaveCharacterFromStage}
+            onRegisterInserter={(fn) => { promptInserterRef.current = fn }}
+            onPauseQueue={() => {
+              void client.pauseQueue().then(setQueue).catch((err) => setError(errorMessage(err)))
+            }}
+            onResumeQueue={handleResumeQueue}
+            onCancelQueueItem={(id) => {
+              void client.cancelQueueItem(id).then(setQueue).catch((err) => setError(errorMessage(err)))
+            }}
+            onRetryQueueItem={handleRetryQueueItem}
+            onRemoveQueueItem={(id) => {
+              void client.removeQueueItem(id).then(setQueue).catch((err) => setError(errorMessage(err)))
+            }}
+            onClearFinishedQueue={() => {
+              void client.clearFinishedQueue().then(setQueue).catch((err) => setError(errorMessage(err)))
+            }}
+            onRefreshAccount={refreshAccount}
+            onOpenXyModal={() => setXyModalOpen(true)}
+          />
+        </main>
+      ) : (
+        <main className="gallery-shell">
+          <GalleryView
+            client={client}
+            settings={settings}
+            busy={busy}
+            images={archivedImages}
+            imageUrls={imageUrls}
+            onEnsureImageUrl={ensureImageUrl}
+            onQueryArchive={handleQueryArchive}
+            onReindexArchive={handleReindexArchive}
+            onToggleStar={handleToggleStar}
+            onDeleteImage={handleDeleteArchivedImage}
+            onRestoreToWorkbench={handleRestoreImageRecipe}
+            onChooseDirectory={() => directory()}
+          />
+        </main>
+      )}
+
+      {dragOverlay && (
+        <div className="global-drop-overlay" role="region" aria-label="拖放逆向解析浮层">
+          <div className="drop-overlay-card">
+            <FileUp />
+            <h2>释放文件以逆向导入配方或 Vibe</h2>
+            <p>支持 NovelAI PNG / WebP（tEXt · iTXt · EXIF · Alpha Stealth LSB）及 .naiv4vibe / .naiv4vibebundle</p>
+          </div>
+        </div>
+      )}
+
       {client.preview && (
         <footer className="preview-note">
           <Monitor /> 浏览器预览 · 设置仅在当前页面生效，请勿输入真实令牌
         </footer>
       )}
+
       {modal && (
-        <VaultModal state={state} preview={client.preview} busy={busy} error={error}
-          onClose={() => { setModal(false); setError('') }} onSave={saveToken}
-          onClear={clearToken} onRefresh={refreshAccount} onDirectory={directory} />
+        <VaultModal
+          state={state}
+          preview={client.preview}
+          busy={busy}
+          error={error}
+          onClose={() => { setModal(false); setError('') }}
+          onSave={saveToken}
+          onClear={clearToken}
+          onRefresh={refreshAccount}
+          onDirectory={directory}
+        />
+      )}
+
+      {xyModalOpen && (
+        <XySweepModal
+          recipe={recipe}
+          snippets={snippets}
+          client={client}
+          busy={busy}
+          onSubmitSweep={handleSubmitXySweep}
+          onClose={() => setXyModalOpen(false)}
+        />
+      )}
+
+      {pendingGuardrail && (
+        <GuardrailModal
+          estimate={pendingGuardrail.estimate}
+          actionTitle={pendingGuardrail.title}
+          account={account}
+          busy={busy}
+          onConfirm={(confirmedToken) => void pendingGuardrail.executeWithToken(confirmedToken)}
+          onCancel={() => setPendingGuardrail(null)}
+        />
       )}
     </div>
   )

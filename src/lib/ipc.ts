@@ -6,7 +6,9 @@ import type {
   ArchivedImage,
   BootstrapState,
   CharacterCard,
+  CharacterPrompt,
   CostEstimate,
+  EffortMode,
   GenerationRecipe,
   ModelId,
   QueueItem,
@@ -22,6 +24,13 @@ import type {
   Wildcard,
   XySweepSpec,
 } from '../types/domain'
+import {
+  adjustTagWeightPure,
+  createDefaultRecipe,
+  estimateBatchCostLocal,
+  expandXyRecipesLocal,
+  isV5Model,
+} from './recipe'
 
 export interface ArchiveQueryParams {
   searchQuery?: string | null
@@ -178,60 +187,318 @@ const desktop: StudioIpc = {
   ),
 }
 
+// Canonical underscore Danbooru tags matching src-tauri/src/data/tags.rs
 const PREVIEW_TAGS: TagSuggestion[] = [
-  { tag: '1girl', aliases: ['女孩', '少女', '单人女孩'], count: 6_500_000, confidence: 1 },
-  { tag: 'solo', aliases: ['单人'], count: 5_400_000, confidence: 1 },
-  { tag: 'silver hair', aliases: ['银发', '白发'], count: 1_100_000, confidence: 1 },
-  { tag: 'long hair', aliases: ['长发'], count: 4_300_000, confidence: 1 },
-  { tag: 'blue eyes', aliases: ['蓝眼', '蓝色眼睛'], count: 2_200_000, confidence: 1 },
-  { tag: 'school uniform', aliases: ['校服', '制服'], count: 1_500_000, confidence: 1 },
-  { tag: 'night sky', aliases: ['夜空'], count: 420_000, confidence: 1 },
-  { tag: 'starry sky', aliases: ['星空'], count: 390_000, confidence: 1 },
+  { tag: '1girl', aliases: ['一名女孩', '女孩', '少女', '单女'], count: 8_832_318, confidence: 1 },
+  { tag: 'solo', aliases: ['单人', '独自'], count: 7_402_996, confidence: 1 },
+  { tag: 'long_hair', aliases: ['长发'], count: 5_120_400, confidence: 1 },
+  { tag: 'looking_at_viewer', aliases: ['看向观众', '直视镜头'], count: 4_820_100, confidence: 1 },
+  { tag: 'smile', aliases: ['微笑', '笑容'], count: 4_210_900, confidence: 1 },
+  { tag: 'short_hair', aliases: ['短发'], count: 3_180_500, confidence: 1 },
+  { tag: 'blue_eyes', aliases: ['蓝眼', '蓝色眼睛', '蓝瞳'], count: 2_650_000, confidence: 1 },
+  { tag: '1boy', aliases: ['一名男孩', '男孩', '少年', '单男'], count: 2_255_454, confidence: 1 },
+  { tag: 'red_eyes', aliases: ['红眼', '红瞳', '赤瞳'], count: 1_980_200, confidence: 1 },
+  { tag: 'white_hair', aliases: ['白发', '白色头发'], count: 1_640_800, confidence: 1 },
+  { tag: 'school_uniform', aliases: ['校服', '制服'], count: 1_520_000, confidence: 1 },
+  { tag: 'silver_hair', aliases: ['银发', '银色头发'], count: 1_180_000, confidence: 1 },
+  { tag: 'depth_of_field', aliases: ['景深', '背景虚化'], count: 940_300, confidence: 1 },
+  { tag: 'backlighting', aliases: ['逆光', '背光'], count: 685_400, confidence: 1 },
+  { tag: 'night_sky', aliases: ['夜空'], count: 420_000, confidence: 1 },
+  { tag: 'starry_sky', aliases: ['星空', '繁星'], count: 390_000, confidence: 1 },
+  { tag: 'cherry_blossoms', aliases: ['樱花'], count: 365_000, confidence: 1 },
+  { tag: 'moonlight', aliases: ['月光'], count: 280_000, confidence: 1 },
 ]
+
+// Minimal valid 1x1 dark ink PNG for preview & tests
+export const PREVIEW_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAfbLI3wAAAABJRU5ErkJggg=='
 
 function previewId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`
 }
 
-function previewAdjustTagWeight(
-  prompt: string,
-  selectionStart: number,
-  selectionEnd: number,
-  delta: number,
-): TagWeightAdjustment {
-  const start = Math.max(0, Math.min(selectionStart, prompt.length))
-  const end = Math.max(start, Math.min(selectionEnd, prompt.length))
-  let spanStart = start
-  let spanEnd = end
-  if (spanStart === spanEnd) {
-    while (spanStart > 0 && prompt[spanStart - 1] !== ',' && prompt[spanStart - 1] !== '\n') {
-      spanStart -= 1
+function decodeBase64Bytes(input: string): Uint8Array {
+  const payload = input.startsWith('data:')
+    ? input.split(';base64,')[1] ?? ''
+    : input
+  const clean = payload.replace(/\s+/g, '')
+  if (!clean) throw { code: 'Validation', data: 'Invalid base64 payload' } satisfies StudioError
+  try {
+    const binary = atob(clean)
+    const out = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      out[i] = binary.charCodeAt(i)
     }
-    while (spanEnd < prompt.length && prompt[spanEnd] !== ',' && prompt[spanEnd] !== '\n') {
-      spanEnd += 1
-    }
+    return out
+  } catch {
+    throw { code: 'Validation', data: 'Invalid base64 payload' } satisfies StudioError
   }
-  const raw = prompt.slice(spanStart, spanEnd)
-  const lead = raw.length - raw.trimStart().length
-  const trail = raw.length - raw.trimEnd().length
-  const targetStart = spanStart + lead
-  const targetEnd = Math.max(targetStart, spanEnd - trail)
-  const target = prompt.slice(targetStart, targetEnd)
-  if (!target) return { prompt, selectionStart: start, selectionEnd: end }
+}
 
-  const weighted = /^(-?\d+(?:\.\d+)?)::(.+)::$/.exec(target)
-  const current = weighted ? Number.parseFloat(weighted[1]) : 1.0
-  const inner = weighted ? weighted[2] : target
-  const next = Math.round(Math.max(0.05, Math.min(3.0, current + delta)) * 100) / 100
-  const formatted = Math.abs(next - 1.0) < 0.001
-    ? inner
-    : `${Number(next.toFixed(2))}::${inner}::`
-  const updated = prompt.slice(0, targetStart) + formatted + prompt.slice(targetEnd)
-  return {
-    prompt: updated,
-    selectionStart: targetStart,
-    selectionEnd: targetStart + formatted.length,
+function extractPngTextChunks(bytes: Uint8Array): { chunks: Record<string, string>; kind: string } | null {
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10]
+  if (bytes.length < 8 || sig.some((b, idx) => bytes[idx] !== b)) return null
+  const chunks: Record<string, string> = {}
+  const decoder = new TextDecoder('utf-8', { fatal: false })
+  let offset = 8
+  while (offset + 8 <= bytes.length) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 4)
+    const length = view.getUint32(0, false)
+    const type = String.fromCharCode(
+      bytes[offset + 4],
+      bytes[offset + 5],
+      bytes[offset + 6],
+      bytes[offset + 7],
+    )
+    const dataStart = offset + 8
+    const dataEnd = dataStart + length
+    if (dataEnd > bytes.length) break
+    const chunkData = bytes.subarray(dataStart, dataEnd)
+    if (type === 'tEXt') {
+      const nul = chunkData.indexOf(0)
+      if (nul > 0) {
+        const key = decoder.decode(chunkData.subarray(0, nul))
+        const val = decoder.decode(chunkData.subarray(nul + 1))
+        chunks[key] = val
+      }
+    } else if (type === 'iTXt') {
+      const nul = chunkData.indexOf(0)
+      if (nul > 0 && nul + 3 <= chunkData.length) {
+        const key = decoder.decode(chunkData.subarray(0, nul))
+        let cursor = nul + 3 // skip nul + compressionFlag + compressionMethod
+        while (cursor < chunkData.length && chunkData[cursor] !== 0) cursor += 1
+        cursor += 1
+        while (cursor < chunkData.length && chunkData[cursor] !== 0) cursor += 1
+        cursor += 1
+        if (cursor <= chunkData.length) {
+          chunks[key] = decoder.decode(chunkData.subarray(cursor))
+        }
+      }
+    } else if (type === 'IEND') {
+      break
+    }
+    offset = dataEnd + 4
   }
+  return { chunks, kind: 'PNG Comment' }
+}
+
+function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
+  const bytes = decodeBase64Bytes(bytesBase64)
+  const pngParsed = extractPngTextChunks(bytes)
+  const textDecoder = new TextDecoder('utf-8', { fatal: false })
+  let sourceLabel = 'PNG Comment'
+  let commentObj: Record<string, unknown> | null = null
+  let naidataRaw: string | undefined
+
+  if (pngParsed && pngParsed.chunks.Comment) {
+    try {
+      commentObj = JSON.parse(pngParsed.chunks.Comment) as Record<string, unknown>
+      sourceLabel = pngParsed.chunks.Source
+        ? `PNG Comment (${pngParsed.chunks.Source})`
+        : 'PNG Comment'
+      naidataRaw = pngParsed.chunks.naidata
+    } catch {
+      throw { code: 'NoMetadata', data: 'Invalid generation settings in Comment' } satisfies StudioError
+    }
+  } else {
+    const asText = textDecoder.decode(bytes).trim()
+    if (asText.startsWith('{')) {
+      try {
+        const raw = JSON.parse(asText) as Record<string, unknown>
+        if (typeof raw.Comment === 'string') {
+          commentObj = JSON.parse(raw.Comment) as Record<string, unknown>
+          sourceLabel = typeof raw.__source === 'string'
+            ? raw.__source
+            : typeof raw.Source === 'string'
+              ? `PNG Comment (${raw.Source})`
+              : 'PNG Comment'
+          if (typeof raw.naidata === 'string') naidataRaw = raw.naidata
+        } else if ('prompt' in raw || 'v4_prompt' in raw || 'steps' in raw || 'seed' in raw) {
+          commentObj = raw
+          sourceLabel = typeof raw.__source === 'string' ? raw.__source : 'Alpha LSB Stealth'
+        }
+      } catch {
+        // fallthrough to NoMetadata
+      }
+    }
+  }
+
+  if (!commentObj) {
+    throw { code: 'NoMetadata', data: 'Missing Comment' } satisfies StudioError
+  }
+
+  const warnings: string[] = []
+  const rawModel = String(commentObj.model ?? commentObj.model_name ?? '')
+  let model: ModelId = 'nai-diffusion-5-full'
+  if (rawModel.includes('4-5-curated') || rawModel.includes('4.5-curated')) {
+    model = 'nai-diffusion-4-5-curated'
+  } else if (rawModel.includes('4-5') || rawModel.includes('4.5') || Array.isArray(commentObj.reference_image_multiple)) {
+    model = 'nai-diffusion-4-5-full'
+  } else if (rawModel.includes('5-curated')) {
+    model = 'nai-diffusion-5-curated'
+  } else if (rawModel.includes('medium') || sourceLabel.includes('93F4BD30')) {
+    model = 'nai-diffusion-5-full-medium'
+  }
+
+  const effort: EffortMode = model === 'nai-diffusion-5-full-medium' ? 'medium' : 'high'
+  const recipe = createDefaultRecipe(model)
+  recipe.effort = effort
+
+  const v4Prompt = commentObj.v4_prompt as {
+    caption?: { base_caption?: string; char_captions?: { char_caption?: string; centers?: { x: number; y: number }[] }[] }
+    use_coords?: boolean
+  } | undefined
+  const v4Neg = commentObj.v4_negative_prompt as {
+    caption?: { base_caption?: string; char_captions?: { char_caption?: string }[] }
+  } | undefined
+
+  const basePrompt = typeof v4Prompt?.caption?.base_caption === 'string'
+    ? v4Prompt.caption.base_caption
+    : typeof commentObj.prompt === 'string'
+      ? commentObj.prompt
+      : ''
+  recipe.prompt = basePrompt
+    .replace(/,\s*very aesthetic,\s*(?:masterpiece|amazing quality),\s*no text(?:,\s*-0\.8::feet::,\s*rating:general)?/gi, '')
+    .trim()
+  recipe.negativePrompt = typeof v4Neg?.caption?.base_caption === 'string'
+    ? v4Neg.caption.base_caption
+    : typeof commentObj.uc === 'string'
+      ? commentObj.uc
+      : typeof commentObj.negative_prompt === 'string'
+        ? commentObj.negative_prompt
+        : ''
+
+  if (typeof commentObj.width === 'number' && commentObj.width > 0) recipe.width = commentObj.width
+  if (typeof commentObj.height === 'number' && commentObj.height > 0) recipe.height = commentObj.height
+  if (typeof commentObj.steps === 'number' && commentObj.steps >= 1 && commentObj.steps <= 50) {
+    recipe.steps = commentObj.steps
+  }
+  if (typeof commentObj.scale === 'number' && commentObj.scale >= 0) recipe.scale = commentObj.scale
+  if (typeof commentObj.cfg_rescale === 'number') recipe.cfgRescale = commentObj.cfg_rescale
+  if (typeof commentObj.sampler === 'string') recipe.sampler = commentObj.sampler
+  if (typeof commentObj.noise_schedule === 'string') recipe.noiseSchedule = commentObj.noise_schedule
+  if (typeof commentObj.seed === 'number') recipe.seed = commentObj.seed
+  if (typeof v4Prompt?.use_coords === 'boolean') recipe.useCoords = v4Prompt.use_coords
+  else if (typeof commentObj.use_coords === 'boolean') recipe.useCoords = commentObj.use_coords
+
+  const charPrompts = Array.isArray(commentObj.characterPrompts)
+    ? (commentObj.characterPrompts as {
+        prompt?: string
+        uc?: string
+        center?: { x: number; y: number }
+        enabled?: boolean
+      }[])
+    : []
+  if (charPrompts.length > 0) {
+    recipe.characters = charPrompts.map((c): CharacterPrompt => ({
+      prompt: String(c.prompt ?? ''),
+      uc: String(c.uc ?? ''),
+      position: c.center && typeof c.center.x === 'number' && typeof c.center.y === 'number'
+        ? { x: c.center.x, y: c.center.y }
+        : { x: 0.5, y: 0.5 },
+      enabled: c.enabled !== false,
+    }))
+  } else if (Array.isArray(v4Prompt?.caption?.char_captions)) {
+    const negChars = v4Neg?.caption?.char_captions ?? []
+    recipe.characters = v4Prompt.caption.char_captions.map((c, idx): CharacterPrompt => ({
+      prompt: String(c.char_caption ?? ''),
+      uc: String(negChars[idx]?.char_caption ?? ''),
+      position: c.centers?.[0] ?? { x: 0.5, y: 0.5 },
+      enabled: true,
+    }))
+  }
+
+  if (naidataRaw) {
+    try {
+      const parsedVibes = parseVibeBytes(decodeBase64Bytes(naidataRaw), 'embedded.naiv4vibebundle')
+      recipe.vibes = parsedVibes
+    } catch {
+      warnings.push('Embedded naidata Vibe chunk could not be decoded')
+    }
+  }
+
+  return { recipe, source: sourceLabel, warnings }
+}
+
+function parseVibeBytes(bytes: Uint8Array, fileName: string): VibeItem[] {
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim()
+  let parsed: Record<string, unknown>
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>
+  } catch {
+    throw { code: 'Validation', data: 'Invalid .naiv4vibe JSON format' } satisfies StudioError
+  }
+  const rawList = Array.isArray(parsed.vibes) ? parsed.vibes : [parsed]
+  if (rawList.length === 0) {
+    throw { code: 'Validation', data: 'Vibe bundle contains no vibes' } satisfies StudioError
+  }
+  const stem = fileName.replace(/\.(naiv4vibebundle|naiv4vibe|json)$/i, '').trim() || 'Imported Vibe'
+  return rawList.map((entry, idx) => {
+    const obj = entry as Record<string, unknown>
+    const importInfo = (obj.importInfo ?? {}) as Record<string, unknown>
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id : previewId('vibe')
+    const rawEncodings = obj.encodings as Record<string, Record<string, { encoding?: string }>> | undefined
+    const encodings: VibeItem['encodings'] = []
+    if (rawEncodings && typeof rawEncodings === 'object') {
+      for (const [modelKey, variants] of Object.entries(rawEncodings)) {
+        const mappedModel: ModelId = modelKey.includes('curated')
+          ? 'nai-diffusion-4-5-curated'
+          : 'nai-diffusion-4-5-full'
+        if (variants && typeof variants === 'object') {
+          for (const [pSha, payload] of Object.entries(variants)) {
+            if (typeof payload?.encoding === 'string') {
+              encodings.push({
+                model: mappedModel,
+                paramsSha256: pSha,
+                encoding: payload.encoding,
+              })
+            }
+          }
+        }
+      }
+    }
+    const thumb = typeof obj.thumbnail === 'string' && obj.thumbnail.startsWith('data:')
+      ? obj.thumbnail
+      : `data:image/png;base64,${PREVIEW_PNG_BASE64}`
+    return {
+      id,
+      name: typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim()
+        : rawList.length === 1
+          ? stem
+          : `${stem} ${idx + 1}`,
+      imageBase64: typeof obj.image === 'string' ? obj.image : null,
+      thumbnail: thumb,
+      informationExtracted: typeof importInfo.information_extracted === 'number'
+        ? importInfo.information_extracted
+        : 0.7,
+      strength: typeof importInfo.strength === 'number' ? importInfo.strength : 0.6,
+      mask: typeof importInfo.mask === 'string' ? importInfo.mask : null,
+      encodings,
+      enabled: true,
+    }
+  })
+}
+
+function extractPromptTags(recipe: GenerationRecipe): string[] {
+  const segments = [
+    recipe.prompt,
+    ...recipe.characters.filter((c) => c.enabled).map((c) => c.prompt),
+  ]
+  const seen = new Set<string>()
+  for (const seg of segments) {
+    for (const part of seg.split(',')) {
+      const cleaned = part
+        .trim()
+        .replace(/^[-+]?\d+(?:\.\d+)?::/, '')
+        .replace(/::$/, '')
+        .replace(/[{}[\]]/g, '')
+        .trim()
+        .toLowerCase()
+      if (cleaned) seen.add(cleaned)
+    }
+  }
+  return Array.from(seen)
 }
 
 // Preview sessions keep only the presence flag. Never retain or send a token,
@@ -246,8 +513,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     requestIntervalMs: 1500,
   }
   let hasToken = false
-  let account: AccountState | null = null
+  let account: AccountState | null = subscription ?? null
   let queue: QueueItem[] = []
+  let queuePaused = false
+  let workerRunning = false
   let snippets: Snippet[] = []
   let characterCards: CharacterCard[] = []
   let wildcards: Wildcard[] = []
@@ -263,17 +532,145 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     emit('AccountUpdated', value)
   }
 
-  function estimatePreview(count: number, hasPaidOption: boolean): CostEstimate {
-    const opusFree = Boolean(account?.isOpus) && !hasPaidOption
-    const perImage = opusFree ? 0 : 5
-    const total = perImage * count
-    return {
-      totalAnlas: total,
-      lineItems: total === 0
-        ? [{ label: 'Opus Free', quantity: count, unitAnlas: 0, totalAnlas: 0 }]
-        : [{ label: 'Generation', quantity: count, unitAnlas: perImage, totalAnlas: total }],
-      allowPaidSpendToken: total > 0 ? `preview-confirm-${total}-${count}` : null,
+  function effectiveAccount(): AccountState | null {
+    return account
+  }
+
+  function verifyGuardrail(estimate: CostEstimate, token?: string | null) {
+    if (
+      settings.anlasGuardrailEnabled
+      && estimate.totalAnlas > 0
+      && (!token || token !== estimate.allowPaidSpendToken)
+    ) {
+      emit('GuardrailConfirmationRequired', estimate)
+      throw { code: 'GuardrailConfirmationRequired', data: estimate } satisfies StudioError
     }
+  }
+
+  function expandPromptPreview(recipe: GenerationRecipe): string {
+    const activeSnippets = snippets
+      .filter((s) => recipe.snippetIds.includes(s.id))
+      .map((s) => s.text.trim())
+      .filter(Boolean)
+    let text = [...activeSnippets, recipe.prompt.trim()].filter(Boolean).join(', ')
+    for (const w of wildcards) {
+      if (w.entries.length > 0) {
+        const pattern = new RegExp(`__${w.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}__`, 'g')
+        text = text.replace(pattern, w.entries[0])
+      }
+    }
+    text = text.replace(/\|\|([^|]+)(?:\|[^|]+)*\|\|/g, '$1')
+    return text
+  }
+
+  function runPreviewWorker() {
+    if (workerRunning || queuePaused) return
+    const nextIdx = queue.findIndex((item) => item.status === 'Pending')
+    if (nextIdx === -1) return
+    workerRunning = true
+
+    setTimeout(() => {
+      if (queuePaused) {
+        workerRunning = false
+        return
+      }
+      const idx = queue.findIndex((item) => item.status === 'Pending')
+      if (idx === -1) {
+        workerRunning = false
+        return
+      }
+      const runningItem = queue[idx]
+      const seed = runningItem.recipe.seed ?? (100000 + Math.floor(Math.random() * 899999))
+      const resolvedPrompt = expandPromptPreview(runningItem.recipe)
+      const resolved = {
+        prompt: resolvedPrompt,
+        negativePrompt: runningItem.recipe.negativePrompt,
+        seed,
+        characters: runningItem.recipe.characters,
+      }
+      queue = queue.map((item, i) => (
+        i === idx ? { ...item, status: 'Running', resolved } : item
+      ))
+      emit('QueueUpdated', [...queue])
+
+      const totalSteps = runningItem.recipe.model === 'nai-diffusion-5-full-medium'
+        || (runningItem.recipe.model === 'nai-diffusion-5-full' && runningItem.recipe.effort === 'medium' && !runningItem.recipe.preciseReferences.some((r) => r.enabled))
+        ? 14
+        : runningItem.recipe.steps
+      emit('DenoisingFrame', {
+        step: Math.max(1, Math.floor(totalSteps / 2)),
+        totalSteps,
+        imageBase64: PREVIEW_PNG_BASE64,
+      })
+
+      setTimeout(() => {
+        const current = queue.find((item) => item.id === runningItem.id)
+        if (!current || current.status === 'Cancelled') {
+          workerRunning = false
+          runPreviewWorker()
+          return
+        }
+        emit('DenoisingFrame', {
+          step: totalSteps,
+          totalSteps,
+          imageBase64: PREVIEW_PNG_BASE64,
+        })
+        const archId = previewId('img')
+        const dataUrl = `data:image/png;base64,${PREVIEW_PNG_BASE64}`
+        const record: ArchivedImage = {
+          id: archId,
+          path: `${settings.archiveDir || '/Preview/Archive'}/${archId}.png`,
+          model: runningItem.recipe.model,
+          modelHash: isV5Model(runningItem.recipe.model) ? '657484A5' : '4BDE2A90',
+          seed,
+          width: runningItem.recipe.width,
+          height: runningItem.recipe.height,
+          tags: extractPromptTags({ ...runningItem.recipe, prompt: resolvedPrompt }),
+          starred: false,
+          recipe: structuredClone(runningItem.recipe),
+          resolved,
+          createdAt: Math.floor(Date.now() / 1000),
+        }
+        archived = [record, ...archived]
+        archivedDataUrls.set(archId, dataUrl)
+        emit('ArchiveIndexed', record)
+
+        queue = queue.map((item) => (
+          item.id === runningItem.id
+            ? { ...item, status: 'Completed', archivedImageIds: [archId] }
+            : item
+        ))
+
+        if (runningItem.sweepId) {
+          const sweepItems = queue.filter((q) => q.sweepId === runningItem.sweepId)
+          if (sweepItems.length > 0 && sweepItems.every((q) => q.status === 'Completed')) {
+            const gridId = previewId('xygrid')
+            const gridPrompt = resolvedPrompt ? `xy-grid, ${resolvedPrompt}` : 'xy-grid'
+            const gridRecord: ArchivedImage = {
+              id: gridId,
+              path: `${settings.archiveDir || '/Preview/Archive'}/${gridId}_xy_grid.png`,
+              model: runningItem.recipe.model,
+              modelHash: null,
+              seed,
+              width: runningItem.recipe.width * 2,
+              height: runningItem.recipe.height * 2,
+              tags: ['xy-grid', ...record.tags],
+              starred: false,
+              recipe: structuredClone(runningItem.recipe),
+              resolved: { ...resolved, prompt: gridPrompt },
+              createdAt: Math.floor(Date.now() / 1000),
+            }
+            archived = [gridRecord, ...archived]
+            archivedDataUrls.set(gridId, dataUrl)
+            emit('ArchiveIndexed', gridRecord)
+          }
+        }
+
+        emit('QueueUpdated', [...queue])
+        workerRunning = false
+        runPreviewWorker()
+      }, 30)
+    }, 5)
   }
 
   return {
@@ -304,48 +701,30 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return { ...settings }
     },
     async chooseArchiveDirectory() {
-      // The browser preview offers a text field instead of a native picker.
       return null
     },
     async estimateCost(recipe) {
-      const hasPaid = recipe.width * recipe.height > 1024 * 1024
-        || recipe.steps > 28
-        || recipe.nSamples > 1
-        || recipe.preciseReferences.some((r) => r.enabled)
-      return estimatePreview(1, hasPaid)
+      return estimateBatchCostLocal([recipe], effectiveAccount())
     },
     async estimateXyCost(spec) {
-      const cells = spec.x.values.length * (spec.y ? spec.y.values.length : 1)
-      const hasPaid = spec.recipe.width * spec.recipe.height > 1024 * 1024 || spec.recipe.steps > 28
-      return estimatePreview(cells, hasPaid)
+      const cells = expandXyRecipesLocal(spec)
+      return estimateBatchCostLocal(cells, effectiveAccount())
     },
     async enqueueGeneration(recipe, count, allowPaidSpendToken = null) {
       if (count < 1 || count > 100) {
         throw { code: 'Validation', data: 'Batch size must be between 1 and 100' } satisfies StudioError
       }
-      const estimate = await this.estimateCost(recipe)
-      const total = estimate.totalAnlas * count
-      const batchEst: CostEstimate = {
-        totalAnlas: total,
-        lineItems: total === 0
-          ? [{ label: 'Opus Free', quantity: count, unitAnlas: 0, totalAnlas: 0 }]
-          : [{ label: 'Generation', quantity: count, unitAnlas: estimate.totalAnlas, totalAnlas: total }],
-        allowPaidSpendToken: total > 0 ? `preview-confirm-${total}-${count}` : null,
-      }
-      if (
-        settings.anlasGuardrailEnabled
-        && batchEst.totalAnlas > 0
-        && allowPaidSpendToken !== batchEst.allowPaidSpendToken
-      ) {
-        emit('GuardrailConfirmationRequired', batchEst)
-        throw { code: 'GuardrailConfirmationRequired', data: batchEst } satisfies StudioError
-      }
-      const created: QueueItem[] = Array.from({ length: count }, () => ({
+      const recipes = Array.from({ length: count }, () => structuredClone(recipe))
+      const batchEst = estimateBatchCostLocal(recipes, effectiveAccount())
+      verifyGuardrail(batchEst, allowPaidSpendToken)
+      const perUnit = Math.floor(batchEst.totalAnlas / count)
+      const initialStatus = queuePaused ? 'Paused' : 'Pending'
+      const created: QueueItem[] = recipes.map((r) => ({
         id: previewId('q'),
-        recipe: structuredClone(recipe),
+        recipe: r,
         resolved: null,
-        status: 'Paused',
-        estimatedAnlas: estimate.totalAnlas,
+        status: initialStatus,
+        estimatedAnlas: perUnit,
         error: null,
         sweepId: null,
         archivedImageIds: [],
@@ -353,26 +732,21 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       }))
       queue = [...queue, ...created]
       emit('QueueUpdated', [...queue])
+      runPreviewWorker()
       return created
     },
     async enqueueXySweep(spec, allowPaidSpendToken = null) {
-      const estimate = await this.estimateXyCost(spec)
-      if (
-        settings.anlasGuardrailEnabled
-        && estimate.totalAnlas > 0
-        && allowPaidSpendToken !== estimate.allowPaidSpendToken
-      ) {
-        emit('GuardrailConfirmationRequired', estimate)
-        throw { code: 'GuardrailConfirmationRequired', data: estimate } satisfies StudioError
-      }
+      const cells = expandXyRecipesLocal(spec)
+      const estimate = estimateBatchCostLocal(cells, effectiveAccount())
+      verifyGuardrail(estimate, allowPaidSpendToken)
       const sweepId = previewId('xy')
-      const count = spec.x.values.length * (spec.y ? spec.y.values.length : 1)
-      const created: QueueItem[] = Array.from({ length: count }, () => ({
+      const initialStatus = queuePaused ? 'Paused' : 'Pending'
+      const created: QueueItem[] = cells.map((cellRecipe) => ({
         id: previewId('q'),
-        recipe: structuredClone(spec.recipe),
+        recipe: cellRecipe,
         resolved: null,
-        status: 'Paused',
-        estimatedAnlas: Math.floor(estimate.totalAnlas / Math.max(1, count)),
+        status: initialStatus,
+        estimatedAnlas: Math.floor(estimate.totalAnlas / Math.max(1, cells.length)),
         error: null,
         sweepId,
         archivedImageIds: [],
@@ -380,19 +754,30 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       }))
       queue = [...queue, ...created]
       emit('QueueUpdated', [...queue])
+      runPreviewWorker()
       return created
     },
     async listQueue() {
       return [...queue]
     },
     async pauseQueue() {
+      queuePaused = true
       queue = queue.map((item) => (item.status === 'Pending' ? { ...item, status: 'Paused' } : item))
       emit('QueueUpdated', [...queue])
       return [...queue]
     },
-    async resumeQueue() {
+    async resumeQueue(allowPaidSpendToken = null) {
+      const runnable = queue
+        .filter((item) => item.status === 'Paused' || item.status === 'Pending')
+        .map((item) => item.recipe)
+      if (runnable.length > 0) {
+        const est = estimateBatchCostLocal(runnable, effectiveAccount())
+        verifyGuardrail(est, allowPaidSpendToken)
+      }
+      queuePaused = false
       queue = queue.map((item) => (item.status === 'Paused' ? { ...item, status: 'Pending' } : item))
       emit('QueueUpdated', [...queue])
+      runPreviewWorker()
       return [...queue]
     },
     async cancelQueueItem(id) {
@@ -402,11 +787,17 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       emit('QueueUpdated', [...queue])
       return [...queue]
     },
-    async retryQueueItem(id) {
-      const found = queue.some((item) => item.id === id)
-      if (!found) throw { code: 'NotFound', data: 'Queue item' } satisfies StudioError
-      queue = queue.map((item) => (item.id === id ? { ...item, status: 'Pending', error: null } : item))
+    async retryQueueItem(id, allowPaidSpendToken = null) {
+      const target = queue.find((item) => item.id === id)
+      if (!target) throw { code: 'NotFound', data: 'Queue item' } satisfies StudioError
+      const est = estimateBatchCostLocal([target.recipe], effectiveAccount())
+      verifyGuardrail(est, allowPaidSpendToken)
+      const nextStatus = queuePaused ? 'Paused' : 'Pending'
+      queue = queue.map((item) => (
+        item.id === id ? { ...item, status: nextStatus, error: null, estimatedAnlas: est.totalAnlas } : item
+      ))
       emit('QueueUpdated', [...queue])
+      runPreviewWorker()
       return [...queue]
     },
     async removeQueueItem(id) {
@@ -437,14 +828,24 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         enabled: true,
       }
     },
-    async importVibeFile() {
-      throw { code: 'PreviewOnly' } satisfies StudioError
+    async importVibeFile(bytesBase64, fileName) {
+      const bytes = decodeBase64Bytes(bytesBase64)
+      return parseVibeBytes(bytes, fileName)
     },
     async exportVibeBundle(vibes, asBundle) {
-      return JSON.stringify(asBundle ? { identifier: 'novelai-vibe-transfer-bundle', vibes } : vibes[0])
+      if (vibes.length === 0) {
+        throw { code: 'Validation', data: 'At least one Vibe is required to export' } satisfies StudioError
+      }
+      return JSON.stringify(
+        asBundle || vibes.length > 1
+          ? { identifier: 'novelai-vibe-transfer-bundle', version: 1, vibes }
+          : vibes[0],
+        null,
+        2,
+      )
     },
-    async reverseImportImage() {
-      throw { code: 'PreviewOnly' } satisfies StudioError
+    async reverseImportImage(bytesBase64) {
+      return parseReverseImportPayload(bytesBase64)
     },
     async listArchivedImages(params = {}) {
       let items = [...archived]
@@ -456,7 +857,12 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       }
       if (params.searchQuery?.trim()) {
         const needle = params.searchQuery.trim().toLowerCase()
-        items = items.filter((img) => img.resolved.prompt.toLowerCase().includes(needle))
+        items = items.filter((img) => (
+          img.resolved.prompt.toLowerCase().includes(needle)
+          || img.recipe.prompt.toLowerCase().includes(needle)
+          || img.tags.some((t) => t.toLowerCase().includes(needle))
+          || String(img.seed).includes(needle)
+        ))
       }
       const offset = params.offset ?? 0
       const limit = params.limit ?? 50
@@ -506,7 +912,14 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return [...wildcards]
     },
     async upsertWildcard(wildcard) {
-      const saved = { ...wildcard, id: wildcard.id.trim() || previewId('wild') }
+      const normalizedName = wildcard.name.trim().replace(/^__+/, '').replace(/__+$/, '').trim()
+      const cleanedEntries = wildcard.entries.map((e) => e.trim()).filter(Boolean)
+      const saved = {
+        ...wildcard,
+        id: wildcard.id.trim() || previewId('wild'),
+        name: normalizedName,
+        entries: cleanedEntries,
+      }
       wildcards = [...wildcards.filter((w) => w.id !== saved.id), saved]
       return saved
     },
@@ -514,15 +927,22 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       wildcards = wildcards.filter((w) => w.id !== id)
     },
     async suggestTags(query) {
-      const q = query.trim().toLowerCase()
-      if (!q) return PREVIEW_TAGS.slice(0, 8)
-      return PREVIEW_TAGS.filter((item) => (
-        item.tag.toLowerCase().includes(q)
-        || item.aliases.some((alias) => alias.toLowerCase().includes(q))
-      ))
+      const q = query.trim().toLowerCase().replace(/\s+/g, '_')
+      const rawQ = query.trim().toLowerCase()
+      if (!rawQ) return PREVIEW_TAGS.slice(0, 8)
+      const scored = PREVIEW_TAGS.map((item) => {
+        let conf = 0
+        if (item.tag === q || item.aliases.some((a) => a.toLowerCase() === rawQ)) conf = 1.0
+        else if (item.tag.startsWith(q) || item.aliases.some((a) => a.toLowerCase().startsWith(rawQ))) conf = 0.9
+        else if (item.tag.includes(`_${q}`)) conf = 0.75
+        else if (item.tag.includes(q) || item.aliases.some((a) => a.toLowerCase().includes(rawQ))) conf = 0.5
+        return { ...item, confidence: conf }
+      }).filter((item) => item.confidence > 0)
+      scored.sort((a, b) => b.confidence - a.confidence || b.count - a.count || a.tag.localeCompare(b.tag))
+      return scored
     },
     async adjustTagWeight(prompt, selectionStart, selectionEnd, delta) {
-      return previewAdjustTagWeight(prompt, selectionStart, selectionEnd, delta)
+      return adjustTagWeightPure(prompt, selectionStart, selectionEnd, delta)
     },
     async listen(event, handler) {
       const receive = (e: Event) => handler((e as CustomEvent).detail)

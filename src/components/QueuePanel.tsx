@@ -1,0 +1,204 @@
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Grid,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  XCircle,
+} from 'lucide-react'
+import type { QueueItem, QueueStatus } from '../types/domain'
+import { modelDisplayName } from '../lib/recipe'
+
+interface QueuePanelProps {
+  queue: QueueItem[]
+  onPauseQueue: () => void
+  onResumeQueue: () => void
+  onCancelItem: (id: string) => void
+  onRetryItem: (id: string) => void
+  onRemoveItem: (id: string) => void
+  onClearFinished: () => void
+  onRefreshAccount: () => void
+  onOpenXyModal: () => void
+}
+
+function statusMeta(status: QueueStatus): { label: string; tone: string } {
+  switch (status) {
+    case 'Running':
+      return { label: '生成中', tone: 'gold' }
+    case 'Pending':
+      return { label: '排队中', tone: 'neutral' }
+    case 'Paused':
+      return { label: '已暂停', tone: 'muted' }
+    case 'Completed':
+      return { label: '已完成', tone: 'mint' }
+    case 'Failed':
+      return { label: '失败', tone: 'danger' }
+    case 'Cancelled':
+      return { label: '已取消', tone: 'muted' }
+    case 'MaybeProcessed':
+      return { label: '疑似已扣费', tone: 'amber' }
+  }
+}
+
+export function QueuePanel({
+  queue,
+  onPauseQueue,
+  onResumeQueue,
+  onCancelItem,
+  onRetryItem,
+  onRemoveItem,
+  onClearFinished,
+  onRefreshAccount,
+  onOpenXyModal,
+}: QueuePanelProps) {
+  const hasPaused = queue.some((q) => q.status === 'Paused')
+  const hasPending = queue.some((q) => q.status === 'Pending')
+  const hasFinished = queue.some((q) =>
+    ['Completed', 'Failed', 'Cancelled'].includes(q.status),
+  )
+
+  return (
+    <section className="panel-section queue-panel" aria-label="生成队列管理">
+      <div className="section-header">
+        <h3>生成队列 ({queue.length})</h3>
+        <button type="button" className="chip-btn" onClick={onOpenXyModal}>
+          <Grid /> 新建 XY 矩阵
+        </button>
+      </div>
+
+      <div className="queue-controls-bar">
+        <button
+          type="button"
+          className="outline sm"
+          disabled={!hasPending}
+          onClick={onPauseQueue}
+        >
+          <Pause /> 暂停队列
+        </button>
+        <button
+          type="button"
+          className="outline sm"
+          disabled={!hasPaused}
+          onClick={onResumeQueue}
+        >
+          <Play /> 继续队列
+        </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          disabled={!hasFinished}
+          onClick={onClearFinished}
+        >
+          <Trash2 /> 清理已完成
+        </button>
+      </div>
+
+      {queue.length === 0 ? (
+        <p className="empty-hint">
+          队列空闲。点击下方「生成 / 加入队列」或启动「XY 变量矩阵」可顺序执行后台批量任务。
+        </p>
+      ) : (
+        <ul className="queue-list">
+          {queue.map((item) => {
+            const meta = statusMeta(item.status)
+            return (
+              <li
+                key={item.id}
+                className={`queue-item-card status-${item.status.toLowerCase()}`}
+              >
+                <div className="queue-item-top">
+                  <span className={`status-tag ${meta.tone}`}>
+                    {item.status === 'Running' && <Loader2 className="spin" />}
+                    {item.status === 'Completed' && <CheckCircle2 />}
+                    {item.status === 'Pending' && <Clock />}
+                    {item.status === 'Failed' && <XCircle />}
+                    {item.status === 'MaybeProcessed' && <AlertTriangle />}
+                    {meta.label}
+                  </span>
+
+                  <span className="meta-pill">
+                    {modelDisplayName(item.recipe.model, item.recipe.effort)}
+                  </span>
+                  {item.sweepId && <span className="meta-pill">XY 矩阵</span>}
+                  <span className="mono-readout queue-cost">
+                    {item.estimatedAnlas} Anlas
+                  </span>
+                </div>
+
+                <p className="queue-prompt-excerpt">
+                  {item.resolved?.prompt || item.recipe.prompt || '(仅质量词 / 空白提示词)'}
+                </p>
+
+                {item.status === 'MaybeProcessed' && (
+                  <div className="inline-banner amber" role="alert">
+                    <AlertTriangle />
+                    <div className="maybe-processed-body">
+                      <strong>连接中断前可能已扣费，已禁止自动重试</strong>
+                      {item.error && <p>{item.error}</p>}
+                      <div className="maybe-actions">
+                        <button
+                          type="button"
+                          className="chip-btn"
+                          onClick={onRefreshAccount}
+                        >
+                          <RefreshCw /> 核对账户余额
+                        </button>
+                        <button
+                          type="button"
+                          className="chip-btn active"
+                          onClick={() => onRetryItem(item.id)}
+                        >
+                          <RotateCcw /> 确认手动重试
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {item.status === 'Failed' && item.error && (
+                  <p className="queue-error-text">{item.error}</p>
+                )}
+
+                <div className="queue-item-actions">
+                  {(item.status === 'Pending' || item.status === 'Running' || item.status === 'Paused') && (
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => onCancelItem(item.id)}
+                    >
+                      取消
+                    </button>
+                  )}
+                  {(item.status === 'Failed' || item.status === 'Cancelled') && (
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => onRetryItem(item.id)}
+                    >
+                      <RotateCcw /> 重试
+                    </button>
+                  )}
+                  {item.status !== 'Running' && (
+                    <button
+                      type="button"
+                      className="icon-btn-sm danger-icon"
+                      aria-label={`移除队列项 ${item.id}`}
+                      onClick={() => onRemoveItem(item.id)}
+                    >
+                      <Trash2 />
+                    </button>
+                  )}
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+}
