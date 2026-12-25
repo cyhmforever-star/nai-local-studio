@@ -1,0 +1,115 @@
+# NAI Local Desktop Studio Specification
+
+## Problem Statement
+
+NovelAI's official web generator (`novelai.net/image`) delivers distinctive V5 and V4.5 anime and furry image generation through rich client-side preprocessing—automatic Quality Tags, Undesired Content presets, multi-character spatial prompting, Precise References, Vibe Transfer encodings, live MessagePack denoising previews, and embedded PNG metadata. However, working inside the official browser tab limits power users in four ways:
+
+1. Ephemeral browser storage risks losing history and forces manual file management instead of archiving every image directly into an open local folder ready for external asset managers.
+2. There is no background **Generation Queue** or **Anlas Guardrail** to run unattended batches or **XY Matrix Sweeps** without risking accidental Anlas expenditure when parameters step outside Opus free limits.
+3. Reusable **Snippets**, **Character Cards** (bundling character tags, undesired content, spatial placement, and bound references), **Wildcards**, and bilingual Chinese-to-Danbooru tag lookup with keyboard weight shortcuts are absent.
+4. Legacy model controls and built-in raster painting/inpainting canvases clutter the workspace for creators who exclusively use V5 and V4.5 pure generation and reference-conditioning workflows.
+
+## Solution
+
+Build a cross-platform native desktop application (macOS local build + Windows cloud CI installer) powered by Tauri v2 that achieves **1:1 wire-protocol and output parity** with NovelAI's official V5 and V4.5 generator whenever given a NovelAI Persistent API Token, while stripping out legacy models, drawing/inpainting canvases, and post-processing tools in favor of five integrated local productivity workflows:
+
+1. **Official V5 & V4.5 Parity Engine**: Identical prompt assembly, Quality Tags, Undesired Content presets, inline `||a|b||` randomizers, multi-character coordinates (up to 32 free positions on V5; 5x5 grid up to 6 on V4.5), Txt2Img, upload-only Img2Img, **Precise Reference** (including V5 Outfit and automatic Medium-to-High **Effort Mode** elevation), **Vibe** encoding with permanent local SHA-256 deduplication and `.naiv4vibe` / `.naiv4vibebundle` interoperability, and live MessagePack denoising previews.
+2. **Generation Queue & Anlas Guardrail**: Sequential background batch execution with rate-limit backoff, exact per-run and whole-batch Anlas preflight calculation (accounting for Opus tier, V5 **Usage Battery**, resolution, steps, Precise References, and uncached/excess Vibes), and mandatory confirmation whenever the **Anlas Guardrail** is active and estimated spend exceeds 0 Anlas.
+3. **Modular Preset & Wildcard Library**: Local CRUD and one-click composition for **Snippets**, **Character Cards**, and `__name__` **Wildcards**.
+4. **Bilingual Tag Autocomplete & Weight Shortcuts**: Instant offline Chinese/English Danbooru tag completion fused with NovelAI's live `/suggest-tags` endpoint, plus keyboard shortcuts (`Cmd/Ctrl + Up/Down`) to adjust `weight::tag::` numeric weights.
+5. **Local PNG Archive, Reverse Metadata Import & XY Matrix Sweep**: Open-directory lossless PNG persistence preserving official text chunks, `naidata`, and stealth metadata alongside a fast local search index, drag-and-drop PNG recipe restoration, and seed-locked 1D/2D **XY Matrix Sweeps** producing labeled comparison sheets.
+
+## User Stories
+
+1. **Credential & Account Status**: As a creator, I want to enter my NovelAI Persistent API Token (`pst-...`) once and store it in my OS credential vault, so that the studio displays my live Anlas balance, Opus subscription status, and V5 **Usage Battery** without exposing my token in plaintext config files.
+2. **1:1 V5 & V4.5 Generation**: As a creator, I want to generate images on V5 (`V5 Full` High/Medium **Effort Mode**, `V5 Curated`) and V4.5 (`V4.5 Full`, `V4.5 Curated`) with identical Quality Tags, Undesired Content presets, furry mode, V5 transparent background, V5 automatic quoted `teXt:` extraction, and sampling defaults as the official web client, so that the same **Generation Recipe** and seed produce the same visual result.
+3. **Live Denoising Preview**: As a creator, I want to watch live intermediate denoising frames via NovelAI's MessagePack stream (automatically falling back to ZIP generation if streaming fails), so that I get immediate visual feedback during each run.
+4. **Multi-Character Spatial Prompting**: As a creator, I want to add up to 32 **Character Prompts** with free 2D drag-and-drop coordinates (or AI-decided placement) on V5, and up to 6 **Character Prompts** snapped to the official 5x5 grid on V4.5, so that multi-character scenes avoid attribute leakage.
+5. **Upload-Only Img2Img**: As a creator, I want to drop an existing base image into the recipe and control Strength and Noise (with automatic official Lanczos3 resizing and `extra_noise_seed`), so that I can run image-to-image variations without opening a painting canvas.
+6. **Precise Reference Conditioning**: As a creator, I want to attach up to 16 **Precise References** (Character, Style, Character & Style, plus V5 Outfit and same-outfit preference, or V4.5 fidelity slider) preprocessed to official aspect-ratio buckets, with V5 Medium **Effort Mode** automatically elevating to High when a reference is active, so that character identity, style, and costume match official fidelity.
+7. **Vibe Transfer & Zero-Rebill Caching**: As a creator on V4.5, I want to attach up to 16 **Vibes** from images, `.naiv4vibe`, `.naiv4vibebundle`, or PNG `naidata` chunks, automatically caching `/ai/encode-vibe` outputs locally by SHA-256 hash and supporting strength normalization and export, so that I never pay the 2-Anlas encoding fee twice for the same source parameters.
+8. **Bilingual Tag Autocomplete & Weight Editing**: As a creator, I want to type either Chinese tag aliases or English/Japanese fragments and pick from ranked Danbooru + official NovelAI tag suggestions, and adjust selected tag numeric weights (`1.2::tag::`) with `Cmd/Ctrl + Up/Down`, so that prompting is fast and accurate.
+9. **Snippets, Character Cards & Wildcards**: As a creator, I want to save reusable artist/style **Snippets**, **Character Cards** (carrying prompt, undesired content, default position, and bound **Precise References** or **Vibes**), and `__name__` **Wildcards** alongside inline `||a|b||` randomizers, so that I can assemble complex scenes in seconds.
+10. **Generation Queue & Batch Runner**: As a creator, I want to enqueue N runs of a recipe or queue multiple distinct **Generation Recipes** in the background, pause/resume/cancel pending items, and rely on safe rate-limit backoff that never resends a potentially billed request on ambiguous 5xx drops, so that I can run unattended sessions safely.
+11. **Anlas Guardrail**: As a creator, I want to see the exact estimated Anlas cost before submitting any single run, queued batch, uncached Vibe encoding, or **XY Matrix Sweep**, and when **Anlas Guardrail** is enabled, have any submission costing `> 0 Anlas` pause with an itemized breakdown modal requiring explicit confirmation, so that I never accidentally spend paid Anlas.
+12. **Open Local Archive & Searchable Gallery**: As a creator, I want every generated image saved automatically as a standard lossless PNG (preserving all NovelAI metadata chunks) in my chosen local folder while indexed locally by tags, model, seed, recipe, and star rating, so that I can search instantly in the fullscreen gallery or browse raw files in Finder, Explorer, or Eagle.
+13. **Drag-and-Drop Metadata Reverse Import**: As a creator, I want to drag any NovelAI PNG (whether carrying `Comment` tEXt/iTXt/zTXt, `naidata` vibes, EXIF `UserComment`, or alpha-channel `stealth_pngcomp` / `stealth_pnginfo`) onto the window and choose whether to import prompts, **Character Prompts**, settings, seed, or embedded **Vibes**, so that any NovelAI artwork restores cleanly into an editable **Generation Recipe**.
+14. **XY Matrix Sweep**: As a creator, I want to lock a base seed and vary 1 or 2 parameters (up to 40 cells across **Snippets**, samplers, guidance scale, steps, **Effort Mode**, or reference/vibe strength) to generate both individual **Archived Images** and an automatically composed, labeled comparison grid PNG, so that I can evaluate artist mixes and parameters systematically.
+15. **Three-Pane Workbench & Cross-Platform Delivery**: As a creator using both macOS and Windows, I want a three-pane dark desktop studio (left parameters/references, center prompt + 2D character stage + live viewport, right collapsible queue/library/XY drawer, plus one-click fullscreen gallery) packaged natively for macOS locally and Windows via cloud CI.
+
+## Implementation Decisions (Module Interfaces, Contracts, Invariants)
+
+### 1. Hexagonal `StudioCore` Boundary & `NovelAiGateway` Contract
+- The UI communicates exclusively with a stateful Rust domain facade (`StudioCore`) through typed commands and event streams (`DenoisingFrame`, `QueueUpdated`, `AccountUpdated`, `GuardrailConfirmationRequired`, `ArchiveIndexed`).
+- All network I/O to NovelAI is isolated behind the `NovelAiGateway` trait exposing four operations:
+  - `fetch_account_state(token) -> AccountState` (`GET /user/subscription`: subscription tier, expiry, Anlas balance, V5 **Usage Battery** status).
+  - `generate_image(token, request, stream_pref, on_preview) -> GeneratedArtifact` (`POST /ai/generate-image-stream` with `stream: "msgpack"`, falling back to `POST /ai/generate-image` ZIP unpacking).
+  - `encode_vibe(token, model, image_bytes, info_extracted, optional_imported_mask) -> EncodedVibePayload` (`POST /ai/encode-vibe` multipart).
+  - `suggest_tags(token, model, furry_mode, query) -> Vec<TagSuggestion>` (`GET /ai/generate-image/suggest-tags`).
+
+### 2. Model Matrix & Dynamic Capability Invariants
+- Supported models are strictly the modern V5 and V4.5 families (`params_version: 4`):
+  - `nai-diffusion-5-full` (High **Effort Mode**: default CFG 7, 23 steps, Qwen3.5 1471-token budget, up to 32 characters freely placed, transparent background option, automatic quoted `teXt:` extraction, up to 16 **Precise References** including Outfit & same-outfit preference).
+  - `nai-diffusion-5-full-medium` (Medium **Effort Mode**: fixed 14 steps, Euler Ancestral, Heavy UC preset, no custom negative prompt, no CFG rescale; **Invariant**: whenever one or more **Precise References** are active, execution automatically promotes to `nai-diffusion-5-full` High **Effort Mode** and prices accordingly).
+  - `nai-diffusion-5-curated` (703-token budget, V5 capabilities without `nsfw` negative injection).
+  - `nai-diffusion-4-5-full` and `nai-diffusion-4-5-curated` (default CFG 5, 23 steps, T5 512-token budget, up to 6 characters snapped to 5x5 grid in `char_captions` while retaining original coordinates in `characterPrompts`, selectable noise schedule, Variety+, up to 16 **Vibes** OR up to 16 **Precise References** with fidelity slider and without Outfit type).
+- **Mutual-Exclusion Invariant**: Following official parity, **Vibes** are only sent and billed on V4.5 when no **Precise References** are active; switching to V5 hides/suspends **Vibes** without destroying stored recipe state if the user switches back.
+- Whole-number parameters in JSON requests must serialize without trailing `.0` decimals, matching `JSON.stringify`.
+
+### 3. Prompt Resolution & Conditioning Preprocessing Contract
+- **Expansion Order**:
+  1. Resolve local `__name__` **Wildcards** and inserted **Snippets** into a concrete string per queued run.
+  2. Resolve inline `||opt1|opt2||` randomizer groups uniformly at random per run (recording both authored recipe prompt and drawn actual prompt).
+  3. Apply V5 transparent background prefix (`transparent background, ` + `tag_hint_transparent_background`) when enabled.
+  4. Append model-specific Quality Tags to the first segment (before any case-insensitive `text:` marker):
+     - V5 Standard: `very aesthetic, masterpiece, no text`; V5 Light: `very aesthetic, amazing quality, no text`
+     - V4.5 Full: `very aesthetic, masterpiece, no text`
+     - V4.5 Curated: `very aesthetic, masterpiece, no text, -0.8::feet::, rating:general`
+  5. Prepend `fur dataset, ` when Furry Mode is active unless already starting with `fur dataset` or `background dataset`.
+  6. Compute Negative Prompt: prepend the selected model's UC Preset to the first segment, and for non-Curated models with a UC preset enabled, prepend `nsfw, ` when the lowercased positive prompt (before `teXt:`) does not contain `nsfw` (unless verbatim negative mode is toggled).
+  7. On V5, if the base prompt contains no explicit `text:` marker, extract quoted text from base and character prompts into a trailing `teXt: ...` block following official reading-order rules.
+  8. Across **Character Prompts**, if any character prompt contains `1girl` or `1boy`, normalize the first occurrence in each character prompt to `girl` / `boy`.
+- **Image Resizing & Reference Bucketing**:
+  - Dimensions clamp to `64px` multiples within `3,145,728` maximum pixel area.
+  - Img2Img base images resize via Lanczos3 (blending alpha onto white for models/modes without transparency), setting `color_correct: false` and `extra_noise_seed = seed - 1`.
+  - Alpha LSB stealth cleanup (`254 -> 255`, `1 -> 0` when `stealth_pngcomp` is detected within `16,777,216` px) runs before reference or base-image resizing.
+  - V4.5 **Precise References** fit via Lanczos3 onto centered black-background canvases of `1024x1536`, `1536x1024`, or `1472x1472` (closest aspect ratio).
+  - V5 **Precise References** cover-resize via Lanczos3 and center-crop into the closest in log-aspect-ratio among NovelAI's 97 official 1-MP size buckets (`256x4096` through `4096x256`), preserving transparency.
+- **Vibe Cache & Bundle Contract**:
+  - Every `/ai/encode-vibe` result is cached permanently in the local relational store keyed by `(image_sha256, model, sorted_encoding_params_sha256)`.
+  - When `normalize_reference_strength_multiple` is enabled (default) with multiple Vibes whose absolute strengths sum above `1.0`, scale them proportionally so absolute strengths sum to `1.0`.
+  - `.naiv4vibe`, `.naiv4vibebundle`, and PNG `naidata` uncompressed `iTXt` chunks validate 64-hex SHA-256 IDs, data-URL thumbnails, and field ordering on export.
+
+### 4. Anlas Pricing & Guardrail Invariants
+- Base per-image generation cost:
+  `ceil((2.951823174884865e-6 * pixels + 5.753298233447344e-7 * pixels * effective_steps) * v5_multiplier)`
+  where `effective_steps = 23.0 / 1.75` for V5 Medium and `steps` otherwise, and `v5_multiplier = 1.5` for V5 models (`1.0` for V4.5). Multiply by `strength` for Img2Img, `ceil`, clamp minimum to `2` (reject `> 140`).
+- **Opus Free Window**: Base generation cost becomes `0` when the account holds unexpired Opus (`tier >= 3` or privileged account type), `n_samples == 1`, `pixels <= 1,048,576`, `steps <= 28`, and (for V5) the V5 **Usage Battery** has remaining free quota.
+- **Reference Surcharges** (always added, even when base image is Opus-free):
+  - `+ 5 Anlas` per active **Precise Reference** per generated image.
+  - When no **Precise References** are active on V4.5: `+ 2 Anlas` per active **Vibe** beyond 4 per image, plus `+ 2 Anlas` one-time cost for each uncached **Vibe** requiring `/ai/encode-vibe`.
+- **Guardrail Enforcement**: Before enqueuing a run, batch, or **XY Matrix Sweep**, `StudioCore` computes an itemized `CostEstimate` across all runs and uncached Vibe encodings. If **Anlas Guardrail** is enabled and `total_anlas > 0`, `StudioCore` refuses immediate execution and returns `GuardrailConfirmationRequired(CostEstimate)`; execution proceeds only when resubmitted with an explicit `allow_paid_spend_token` matching that estimate.
+- **Retry Safety Invariant**: `429 Too Many Requests` backs off and retries safely. Paid (`estimated_anlas > 0`) requests that fail after transmission due to dropped connections or `5xx` errors are **never** automatically resent and instead mark the queue item `MaybeProcessed` so users are never double-charged.
+
+### 5. Archive, Reverse Import & XY Matrix Sweep Contracts
+- **Open Archive Persistence**: Generated PNG bytes from NovelAI are written verbatim (preserving original `Comment` / `Description` / `Software` / stealth LSB bits, and optionally injecting `naidata` when exporting vibe-Bearing PNGs) into the user-configured output directory using sanitized filename templates, while indexing recipe JSON, resolved tags, model hash/slug, seed, star flag, and file path in SQLite.
+- **Metadata Extraction Fallback Chain**: Drag-and-drop import inspects (1) PNG `Comment` (`tEXt`, `iTXt`, `zTXt`), (2) WebP/EXIF `UserComment`, and (3) column-major alpha-channel LSB `stealth_pngcomp` (gzip) / `stealth_pnginfo`, plus `naidata` vibe bundles; it strips auto-injected Quality Tags, UC Presets, `fur dataset, `, and `teXt:` blocks back into clean user-editable **Generation Recipe** fields.
+- **XY Matrix Sweep**: Accepts a base **Generation Recipe** (drawing and locking one shared random seed if seed is unset) plus X-axis and optional Y-axis parameter lists (`1..=40` total cells, rejecting duplicate parameters across axes). Each cell runs sequentially through the **Generation Queue**; upon completion, a composite comparison PNG is rendered with crisp column/row headers (truncated cleanly at 39 chars + `…`) and archived alongside the cell images.
+
+## Testing Decisions (Agreed Public Seams)
+
+- **Primary Public Seam**: `StudioCore` initialized with an in-memory/temp-dir SQLite store, temp archive directory, mock credential store, and an injectable `FakeNovelAiGateway` (recording outbound JSON/multipart wire payloads and replaying deterministic MessagePack stream chunks, ZIP responses, `/encode-vibe` vectors, `/user/subscription` tiers, and `/suggest-tags` payloads).
+- **Zero-Anlas End-to-End Coverage**:
+  1. **Wire Parity Suite**: Asserts exact JSON payload structure, integer serialization, Quality Tag & UC Preset injection, V5 `teXt:` extraction, multi-character `1girl -> girl` normalization, V4.5 5x5 snapping vs V5 32-char free coordinates, V5 Medium-to-High promotion on Precise Reference, and 97-bucket / 3-bucket image dimensions.
+  2. **Pricing & Guardrail Suite**: Verifies exact Anlas calculations across Opus/non-Opus, V5 Usage Battery depleted vs available, Img2Img strength scaling, Precise Reference `+5` surcharges, Vibe `>4` & uncached `+2` surcharges, Guardrail blocking & confirmation token release, and non-retry of `5xx` paid requests.
+  3. **Metadata Round-Trip Suite**: Verifies reading and reconstructing recipes from `tEXt`, `iTXt` (`naidata`), `zTXt`, and `stealth_pngcomp` PNG fixtures.
+  4. **Queue & XY Matrix Suite**: Verifies batch expansion, `__wildcard__` and `||a|b||` resolution, Vibe SHA-256 cache hits on repeat runs, and XY composite PNG dimensions and headers.
+  5. **UI State & Shortcut Suite**: Frontend Vitest suite verifying bilingual tag autocomplete ranking, `Cmd/Ctrl + Up/Down` `weight::tag::` editing, model-driven control visibility, and Guardrail modal flows against a typed `StudioCore` IPC mock.
+
+## Out of Scope
+
+- Legacy NovelAI models (`Anime V3`, `Furry V3`, `V4.0`, `V2`, `V1`), V3 Prompt Mixing (`cat|frog` vector averaging), and SMEA / DYN toggles.
+- Built-in raster drawing/editing canvas (`Paint New Image` / `Edit Image` pen, bucket, lasso, layers).
+- Inpaint masking UI, mask feathering/compositing, Focus crop, and `-inpainting` model endpoints.
+- Post-processing endpoints and buttons: **Enhance**, standalone **4x Upscale** (`/ai/upscale`), **Director Tools** (`/ai/augment-image`: Remove BG, Line Art, Sketch, Colorize, Emotion, Declutter), and browser pixel-snapping.
+- NovelAI text/story generation (`/oa/v1`, `/ai/generate`) and TTS (`/ai/generate-voice`).

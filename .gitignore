@@ -1,0 +1,22 @@
+# Build artifacts
+node_modules/
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Local runtime / secrets
+.env
+.env.*
+*.local
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

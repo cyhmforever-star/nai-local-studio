@@ -1,0 +1,66 @@
+# NAI Local Desktop Client Glossary
+
+A native desktop studio for NovelAI V5 and V4.5 image generation that pairs 1:1 official generation fidelity with local batch, preset, and archive workflows.
+
+## Language
+
+**Generation Recipe**:
+A user-authored specification for producing images—comprising the target model, effort mode, resolution, sampling parameters, base prompt, undesired content, preset toggles, character prompts, Precise References, and Vibes—prior to randomizer expansion or preset injection.
+_Avoid_: config, payload, request
+
+**Resolved Prompt**:
+The concrete prompt text, undesired content text, and fixed seed produced from a Generation Recipe for a single generation run after expanding randomizers/wildcards and applying official Quality Tags and Undesired Content presets.
+_Avoid_: compiled prompt, raw string
+
+**Character Prompt**:
+An isolated sub-prompt (with its own undesired content and optional spatial position or AI-decided placement) describing one individual character in a scene to minimize attribute leakage across characters.
+_Avoid_: regional prompt, layer
+
+**Precise Reference**:
+A conditioning image attached to a V5 or V4.5 Generation Recipe that locks Character appearance, visual Style, Character & Style together, or Outfit (with optional outfit preference and fidelity strength).
+_Avoid_: ControlNet, IP-Adapter, vibe
+
+**Vibe**:
+An extracted aesthetic and feature vector encoded from a reference image for V4.5 generation, parameterized by Information Extracted and Reference Strength and reusable without re-encoding.
+_Avoid_: style reference, LoRA
+
+**Effort Mode**:
+The V5 Full model switch between High (full capability and maximum fidelity) and Medium (distilled lower-cost generation with fixed 14-step Euler Ancestral settings, automatically superseded by High whenever Precise Reference is active).
+_Avoid_: quality tier, speed mode
+
+**Usage Battery**:
+NovelAI's replenishing Opus free-generation allowance for V5 models; once depleted, V5 runs are billed against paid Anlas according to the standard per-image formula.
+_Avoid_: free credits, trial quota
+
+**Anlas Guardrail**:
+A local policy that previews exact Anlas consumption (accounting for subscription tier, Opus free eligibility, resolution, steps, uncached Vibe encoding, multi-vibe count, and Precise Reference usage) and blocks or warns before paid Anlas are spent.
+_Avoid_: quota limiter
+
+**Snippet**:
+A named, reusable fragment of prompt tags (such as an artist mix or aesthetic Framing string) stored locally for one-click insertion or XY Matrix Sweep comparison.
+_Avoid_: template, macro
+
+**Character Card**:
+A reusable preset bundling a Character Prompt, character-specific undesired content, default spatial coordinates, and optional bound Precise References or Vibes.
+_Avoid_: persona, bot card
+
+**Wildcard**:
+A named local list of alternative prompt entries referenced via `__name__` placeholder syntax that resolves to one concrete entry per Resolved Prompt.
+_Avoid_: randomizer (reserved for NovelAI inline `||a|b||` syntax)
+
+**Generation Queue**:
+An ordered local backlog of pending runs (expanded from single batches, multi-recipe submissions, or XY Matrix Sweeps) executed sequentially with rate-limit pacing and Anlas Guardrail enforcement.
+_Avoid_: job pool, worker thread
+
+**XY Matrix Sweep**:
+A controlled experiment generated from a seed-locked base Generation Recipe by varying one or two parameters (such as Snippets, samplers, guidance, steps, Effort Mode, or reference strength) across a grid and composing a labeled comparison sheet.
+_Avoid_: batch run
+
+**Archived Image**:
+A locally persisted lossless PNG retaining NovelAI's embedded generation metadata (text chunks, `naidata` vibe bundle, and alpha-channel stealth metadata), indexed locally by tags, recipe fields, and star ratings.
+_Avoid_: cache file, export
+
+## Relationships
+
+- A **Generation Recipe** contains zero or many **Character Prompts** (optionally instantiated from **Character Cards**), **Snippets**, **Wildcards**, **Precise References**, and **Vibes**.
+- Submitting a **Generation Recipe** or **XY Matrix Sweep** enqueues one or many **Resolved Prompts** into the **Generation Queue**, each subject to the **Anlas Guardrail** and producing an **Archived Image**.
