@@ -550,6 +550,8 @@ export function priceBatchLocal(
     const unit = Math.max(2, Math.ceil(base * multiplier * strength))
     const opusFree = Boolean(
       account?.isOpus
+      && !account.stale
+      && recipe.nSamples === 1
       && (typeof account.accountType === 'string' || account.expiresAt === null || account.expiresAt > Date.now() / 1000)
       && pixels <= OPUS_FREE_MAX_PIXELS
       && eff.effectiveSteps <= OPUS_FREE_MAX_STEPS
@@ -562,7 +564,7 @@ export function priceBatchLocal(
     addItem('Precise Reference per image', eff.activeReferenceCount * recipe.nSamples, 5)
 
     const activeVibes = eff.vibesSuspended ? [] : recipe.vibes.filter((v) => v.enabled)
-    addItem('Vibe slots beyond four', Math.max(0, activeVibes.length - 4), 2)
+    addItem('Vibe slots beyond four', Math.max(0, activeVibes.length - 4) * recipe.nSamples, 2)
 
     let uncached = 0
     for (const vibe of activeVibes) {

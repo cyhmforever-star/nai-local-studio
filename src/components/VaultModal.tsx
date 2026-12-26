@@ -79,7 +79,7 @@ export function VaultModal({
                 <button type="button" className="outline" disabled={busy} onClick={onRefresh}>
                   <RefreshCw />{account ? '刷新订阅' : '测试连接'}
                 </button>
-                {account && <span className="saved"><Check /> 已连接</span>}
+                {account?.stale ? <span className="stale">余额待更新</span> : account && <span className="saved"><Check /> 已连接</span>}
                 <button type="button" className="danger" disabled={busy} onClick={() => setConfirmClear(true)}>
                   <Trash2 /> 清除令牌
                 </button>

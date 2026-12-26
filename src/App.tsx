@@ -258,9 +258,20 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   async function refresh() {
     setOperation('refresh')
-    patch({ account: null })
-    const account = await client.refreshAccountState()
-    patch({ account })
+    try {
+      patch({ account: await client.refreshAccountState() })
+    } catch (reason) {
+      const err = reason as StudioError | undefined
+      if (err?.code !== 'AccountChanged') {
+        const transient = err?.code === 'Network' || err?.code === 'RateLimited'
+          || (err?.code === 'HttpStatus' && (err.data === 408 || err.data === 429 || err.data >= 500))
+        setState((current) => current && {
+          ...current,
+          account: transient && current.account ? { ...current.account, stale: true } : null,
+        })
+      }
+      throw reason
+    }
   }
 
   function saveToken(value: string) {

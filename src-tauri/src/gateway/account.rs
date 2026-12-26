@@ -102,6 +102,7 @@ pub fn parse_subscription(body: &Value) -> StudioResult<AccountState> {
     // Cancellation disables renewal but leaves paid-through benefits intact.
     let unexpired = expires_at.map_or(wire.active, |end| end > Utc::now().timestamp());
     Ok(AccountState {
+        stale: false,
         tier: wire.tier,
         active: wire.active,
         expires_at,

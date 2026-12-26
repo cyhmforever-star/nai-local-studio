@@ -225,6 +225,9 @@ pub struct GeneratedArtifact {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountState {
+    /// The last known balance may be shown, but cannot grant a discount.
+    #[serde(default)]
+    pub stale: bool,
     pub tier: u32,
     pub active: bool,
     /// Unix seconds, independent of renewal status.

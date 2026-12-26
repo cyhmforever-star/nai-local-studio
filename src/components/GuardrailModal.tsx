@@ -30,7 +30,7 @@ export function GuardrailModal({
     }
   }, [])
 
-  const insufficient = account !== null && account.anlasBalance < estimate.totalAnlas
+  const insufficient = account !== null && !account.stale && account.anlasBalance < estimate.totalAnlas
 
   return (
     <dialog
@@ -62,7 +62,7 @@ export function GuardrailModal({
         </header>
 
         <p className="guardrail-lead">
-          操作 <b>{actionTitle}</b> 预计需要消耗付费 Anlas。请核对以下消费明细：
+          操作 <b>{actionTitle}</b> 预计消耗付费 Anlas。单次多图按全价预估，实际扣费以服务端为准。
         </p>
 
         <div className="cost-breakdown-table" role="region" aria-label="Anlas 消费明细">
@@ -84,10 +84,10 @@ export function GuardrailModal({
 
         <div className="balance-check-bar">
           <span>
-            当前账户余额：{' '}
+            {account?.stale ? '上次查询余额（已失效）：' : '当前账户余额：'}{' '}
             <b>{account ? `${account.anlasBalance.toLocaleString('en-US')} Anlas` : '未验证在线余额'}</b>
           </span>
-          {account && !insufficient && (
+          {account && !account.stale && !insufficient && (
             <span className="after-balance mono-readout">
               执行后预计剩余 {(account.anlasBalance - estimate.totalAnlas).toLocaleString('en-US')} Anlas
             </span>

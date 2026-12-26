@@ -202,10 +202,7 @@ impl Request<'_> {
     // An encoding or 429 backoff can outlive the subscription. Reuse the
     // pricing rule rather than maintaining another copy of eligibility here.
     fn check_discount(&self) -> Result<(), Failure> {
-        if self.discounted
-            && self.core.settings().anlas_guardrail_enabled
-            && self.core.quote(&[self.recipe])?.opus_discount == 0
-        {
+        if self.discounted && self.core.quote(&[self.recipe])?.opus_discount == 0 {
             return Err(Failure::pause("免费额度已变化，请重新确认费用后继续。"));
         }
         Ok(())
@@ -221,12 +218,16 @@ impl Request<'_> {
             self.check()?;
             match send().await {
                 Ok(result) => return Ok(result),
+                Err(StudioError::Unauthorized) => {
+                    self.core.reject_credential(self.scope);
+                    return Err(StudioError::Unauthorized.into());
+                }
                 Err(StudioError::RateLimited) if attempt < MAX_RATE_LIMIT_RETRIES => {
                     tokio::time::sleep(self.core.queue().retry_base_backoff() * (1_u32 << attempt))
                         .await;
                     attempt += 1;
                     self.check()?;
-                    if self.discounted && self.core.settings().anlas_guardrail_enabled {
+                    if self.discounted {
                         refresh_quota(self.core).await?;
                         self.check()?;
                         self.check_discount()?;
@@ -282,16 +283,12 @@ async fn execute(core: &StudioCore, item: &mut QueueItem, scope: Uuid) -> Result
     // Check the subscription only when a full-price request could exceed consent.
     let mut price = core.quote(&[&item.recipe])?;
     if price.estimate.total_anlas + price.opus_discount > item.estimated_anlas {
-        if core.settings().anlas_guardrail_enabled {
-            refresh_quota(core).await?;
-        } else {
-            core.refresh_account_state_best_effort().await;
-        }
+        refresh_quota(core).await?;
         request.check()?;
         price = core.quote(&[&item.recipe])?;
     }
     let actual = price.estimate.total_anlas;
-    if actual > item.estimated_anlas && core.settings().anlas_guardrail_enabled {
+    if actual > item.estimated_anlas {
         return Err(Failure::pause(format!(
             "预计费用已从 {} 增至 {actual} Anlas，请重新确认后继续。",
             item.estimated_anlas
@@ -319,7 +316,10 @@ async fn execute(core: &StudioCore, item: &mut QueueItem, scope: Uuid) -> Result
             .await?;
         encodings.push(encoded.encoding);
     }
-    if !encodings.is_empty() {
+    if request.discounted && !encodings.is_empty() {
+        request.check()?;
+        refresh_quota(core).await?;
+        request.check()?;
         request.check_discount()?;
     }
     let compiled = prepared.finish(encodings)?;

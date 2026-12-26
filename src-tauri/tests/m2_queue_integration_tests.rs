@@ -565,6 +565,36 @@ async fn depleted_battery_stops_the_next_free_request_and_resume_persists_new_pr
 }
 
 #[tokio::test]
+async fn disabled_confirmation_does_not_turn_an_unverified_discount_into_consent() {
+    for response in [Err(StudioError::Network), Ok(depleted_subscription())] {
+        let (core, gateway, _, _temp) = setup_studio().await;
+        let mut settings = core.settings();
+        settings.anlas_guardrail_enabled = false;
+        core.update_settings(settings).unwrap();
+        successful_image(&gateway);
+        gateway.set_subscription(response);
+        core.enqueue_generation(GenerationRecipe::default(), 1, None)
+            .unwrap();
+        core.wait_for_queue_idle().await;
+        assert_eq!(core.list_queue().unwrap()[0].status, QueueStatus::Paused);
+        assert!(!gateway
+            .calls()
+            .iter()
+            .any(|call| matches!(call, GatewayCall::GenerateImage { .. })));
+    }
+}
+
+#[tokio::test]
+async fn rejected_generation_invalidates_the_displayed_account() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    gateway.set_generation(Err(StudioError::Unauthorized));
+    core.enqueue_generation(GenerationRecipe::default(), 1, None)
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    assert!(core.account_state().is_none());
+}
+
+#[tokio::test]
 async fn unverifiable_free_quota_never_sends_a_generation() {
     let (core, gateway, _, _temp) = setup_studio().await;
     successful_image(&gateway);

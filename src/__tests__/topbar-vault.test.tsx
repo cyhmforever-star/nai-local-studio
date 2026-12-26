@@ -91,6 +91,24 @@ describe('Token Vault and account state', () => {
     await Promise.resolve()
   })
 
+  it('keeps the last balance visible during a refresh and marks a network failure as stale', async () => {
+    const user = userEvent.setup()
+    const memory = createPreviewIpc(opus)
+    await memory.saveApiToken('pst-example')
+    const client = { ...memory, preview: false }
+    render(<App client={client} />)
+    expect(await screen.findByText('1,065')).toBeVisible()
+    let reject!: (reason: unknown) => void
+    vi.spyOn(client, 'refreshAccountState').mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    const modal = await openSettings(user)
+    await user.click(modal.getByRole('button', { name: '刷新订阅' }))
+    expect(screen.getByText('1,065')).toBeVisible()
+    await act(async () => reject({ code: 'Network' }))
+    expect(screen.getByText('上次余额')).toBeVisible()
+    expect(screen.getByText('1,065')).toBeVisible()
+    expect(modal.queryByText('已连接')).not.toBeInTheDocument()
+  })
+
   it('refreshes a saved desktop credential on launch, then discards stale data on failure', async () => {
     const user = userEvent.setup()
     const memory = createPreviewIpc(opus)

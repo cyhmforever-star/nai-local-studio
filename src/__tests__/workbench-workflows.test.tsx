@@ -623,6 +623,20 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await waitFor(() => expect(screen.getByText('0 张 PNG')).toBeVisible())
   })
 
+  it('budgets all samples and excess Vibe slots per image, not per batch', async () => {
+    const client = createPreviewIpc(opusAccount)
+    const recipe = createDefaultRecipe('nai-diffusion-4-5-full')
+    Object.assign(recipe, { width: 832, height: 1216, steps: 28, nSamples: 2 })
+    const vibe = await client.prepareVibeFromImage(PREVIEW_PNG_BASE64, 'Ink', 1, 0.7)
+    recipe.vibes = Array.from({ length: 5 }, (_, i) => ({
+      ...vibe, id: `cached-${i}`,
+      encodings: [{ model: recipe.model, paramsSha256: 'a'.repeat(64), encoding: `vector-${i}` }],
+    }))
+    expect((await client.estimateCost(recipe)).totalAnlas).toBe(44)
+    recipe.nSamples = 1
+    expect((await client.estimateCost(recipe, 2)).totalAnlas).toBe(4)
+  })
+
   it('keeps the marginal price of each preview job instead of averaging a one-time encoding', async () => {
     const client = createPreviewIpc(opusAccount)
     await client.pauseQueue()

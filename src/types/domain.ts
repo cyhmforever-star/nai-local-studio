@@ -108,6 +108,7 @@ export interface GeneratedArtifact {
 export type AccountType = string | number
 
 export interface AccountState {
+  stale?: boolean
   tier: number
   active: boolean
   expiresAt: number | null

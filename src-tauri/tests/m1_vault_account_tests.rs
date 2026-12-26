@@ -214,6 +214,35 @@ async fn balances_tiers_and_usage_follow_the_subscription_response() {
 }
 
 #[tokio::test]
+async fn a_transient_refresh_failure_keeps_a_display_only_snapshot_until_unauthorized() {
+    let (core, _, gateway) = setup(StudioDb::in_memory().unwrap());
+    core.save_api_token("pst-example").unwrap();
+    gateway.set_subscription(Ok(subscription(3)));
+    let before = core.refresh_account_state().await.unwrap();
+    assert_eq!(
+        core.estimate_cost(&Default::default()).unwrap().total_anlas,
+        0
+    );
+    gateway.set_subscription(Err(StudioError::Network));
+    assert_eq!(
+        core.refresh_account_state().await,
+        Err(StudioError::Network)
+    );
+    let cached = core.get_bootstrap_state().unwrap().account.unwrap();
+    assert_eq!(cached.anlas_balance, before.anlas_balance);
+    assert_eq!(serde_json::to_value(cached).unwrap()["stale"], true);
+    assert!(core.estimate_cost(&Default::default()).unwrap().total_anlas > 0);
+    gateway.set_subscription(Ok(subscription(3)));
+    assert_eq!(core.refresh_account_state().await.unwrap(), before);
+    gateway.set_subscription(Err(StudioError::Unauthorized));
+    assert_eq!(
+        core.refresh_account_state().await,
+        Err(StudioError::Unauthorized)
+    );
+    assert!(core.account_state().is_none());
+}
+
+#[tokio::test]
 async fn failed_refresh_drops_stale_balance_and_never_assumes_free_usage() {
     let (core, _, gateway) = setup(StudioDb::in_memory().unwrap());
     core.save_api_token("pst-example").unwrap();
@@ -334,11 +363,15 @@ async fn clearing_a_token_invalidates_an_in_flight_response() {
         .unwrap(),
     );
     core.save_api_token("pst-example").unwrap();
+    gateway.finish.notify_one();
+    let initial = core.refresh_account_state().await.unwrap();
+    gateway.started.notified().await;
     let pending = tokio::spawn({
         let core = core.clone();
         async move { core.refresh_account_state().await }
     });
     gateway.started.notified().await;
+    assert_eq!(core.account_state(), Some(initial));
     core.clear_api_token().unwrap();
     gateway.finish.notify_one();
     assert_eq!(pending.await.unwrap(), Err(StudioError::AccountChanged));

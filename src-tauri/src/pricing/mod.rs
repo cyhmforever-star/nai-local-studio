@@ -1,5 +1,5 @@
-//! Side-effect-free generation preflight. A batch discounts one sample per
-//! eligible request, and pays once per distinct missing Vibe encoding.
+//! Conservative preflight: only single-image requests qualify for Opus.
+//! A batch pays once per distinct missing Vibe encoding, not once per image.
 use crate::{
     domain::{
         AccountState, AccountType, CostEstimate, CostLineItem, GenerationRecipe, ModelId, VibeItem,
@@ -38,7 +38,8 @@ fn per_sample(plan: &GenerationPlan<'_>, strength: f64) -> StudioResult<u64> {
 
 fn free_sample(plan: &GenerationPlan<'_>, account: Option<&AccountState>) -> bool {
     account.is_some_and(|a| {
-        a.is_opus
+        !a.stale
+            && a.is_opus
             && (matches!(a.account_type, Some(AccountType::Named(_)))
                 || a.expires_at
                     .is_none_or(|end| end > chrono::Utc::now().timestamp()))
@@ -119,7 +120,7 @@ pub(crate) fn price_batch(
         let plan = GenerationPlan::new(recipe)?;
         let strength = recipe.img2img.as_ref().map_or(1.0, |img| img.strength);
         let unit = per_sample(&plan, strength)?;
-        let discount = u32::from(free_sample(&plan, account));
+        let discount = u32::from(recipe.n_samples == 1 && free_sample(&plan, account));
         let paid = recipe.n_samples.saturating_sub(discount);
         opus_discount += u64::from(discount) * unit;
         add(&mut estimate, "Opus free generation", discount, 0);
@@ -138,7 +139,7 @@ pub(crate) fn price_batch(
         add(
             &mut estimate,
             "Vibe slots beyond four",
-            plan.vibes.len().saturating_sub(4) as u32,
+            plan.vibes.len().saturating_sub(4) as u32 * recipe.n_samples,
             2,
         );
 

@@ -206,6 +206,17 @@ impl StudioCore {
         self.inner.session.lock().credential_scope
     }
 
+    pub(crate) fn reject_credential(&self, scope: Uuid) {
+        let mut session = self.inner.session.lock();
+        if session.credential_scope != scope {
+            return;
+        }
+        session.revision += 1;
+        session.account = None;
+        drop(session);
+        self.event_sink().emit_account(self.account_state());
+    }
+
     /// Rust-only access for gateway operations. Never register this as an IPC command.
     pub(crate) fn require_token(&self) -> StudioResult<String> {
         let token = self
@@ -223,49 +234,38 @@ impl StudioCore {
         let (revision, token) = {
             let mut session = self.inner.session.lock();
             session.revision += 1;
-            session.account = None;
-            (session.revision, self.require_token()?)
+            (session.revision, self.require_token())
         };
-        let result = self.inner.gateway.fetch_account_state(&token).await;
-        let account = {
+        let result = match token {
+            Ok(token) => self.inner.gateway.fetch_account_state(&token).await,
+            Err(err) => Err(err),
+        };
+        {
             let mut session = self.inner.session.lock();
             if session.revision != revision {
                 return Err(StudioError::AccountChanged);
             }
-            match result {
-                Ok(account) => {
-                    session.account = Some(account.clone());
-                    Ok(account)
+            match &result {
+                Ok(account) => session.account = Some(account.clone()),
+                Err(
+                    StudioError::Network
+                    | StudioError::RateLimited
+                    | StudioError::HttpStatus(408 | 429 | 500..=599),
+                ) => {
+                    if let Some(previous) = &mut session.account {
+                        previous.stale = true;
+                    }
                 }
-                Err(err) => Err(err),
+                Err(_) => session.account = None,
             }
-        };
+        }
         self.event_sink().emit_account(self.account_state());
-        account
+        result
     }
 
-    /// Best-effort post-spend account refresh that preserves existing cached account
-    /// state if the poll fails transiently or when no subscription fixture is installed.
+    /// A post-spend refresh follows the same invalidation rules as a manual one.
     pub(crate) async fn refresh_account_state_best_effort(&self) {
-        let (revision, token) = {
-            let session = self.inner.session.lock();
-            let Ok(token) = self.require_token() else {
-                return;
-            };
-            (session.revision, token)
-        };
-        let Ok(account) = self.inner.gateway.fetch_account_state(&token).await else {
-            return;
-        };
-        let updated = {
-            let mut session = self.inner.session.lock();
-            if session.revision != revision {
-                return;
-            }
-            session.account = Some(account.clone());
-            account
-        };
-        self.event_sink().emit_account(Some(updated));
+        let _ = self.refresh_account_state().await;
     }
 
     pub fn account_state(&self) -> Option<AccountState> {

@@ -103,8 +103,9 @@ export function Topbar({
             <ListOrdered /> 队列 <b>{activeQueueCount}</b>
           </button>
         )}
-        <span className={`connection ${account ? 'online' : ''}`}>
-          <span className="dot" /> {refreshing ? '连接中' : account ? '已连接' : '未连接'}
+        <span className={`connection ${account?.stale ? 'stale' : account ? 'online' : ''}`}
+          title={account?.stale ? '订阅刷新失败。余额与电量来自上次查询，暂不计入免费优惠。' : undefined}>
+          <span className="dot" /> {refreshing ? '连接中' : account?.stale ? '上次余额' : account ? '已连接' : '未连接'}
         </span>
         {account?.isOpus && <span className="opus"><Crown /> Opus</span>}
         {account && !account.isOpus && <span className="tier">Tier {account.tier}</span>}

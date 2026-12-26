@@ -1144,7 +1144,7 @@ async fn http_transport_streams_msgpack_and_falls_back_to_zip_on_404() {
 // ============================================================================
 
 #[test]
-fn pricing_matches_official_per_sample_opus_usage_battery_and_surcharge_formulas() {
+fn pricing_applies_opus_usage_battery_and_conservative_surcharges() {
     // 1. Non-Opus / Missing account base pricing across V4.5, V5 High, V5 Medium, Img2Img, and >140 limit.
     let v45_std = GenerationRecipe {
         model: ModelId::V45Full,
@@ -1261,7 +1261,7 @@ fn pricing_matches_official_per_sample_opus_usage_battery_and_surcharge_formulas
         30
     );
 
-    // Stepping outside 1,048,576 px or 28 steps forfeits Opus free discount; n_samples = 4 discounts 1 sample.
+    // A multi-image request, unlike a batch of single-image requests, is not free.
     let over_steps = GenerationRecipe {
         steps: 29,
         ..v45_std.clone()
@@ -1276,12 +1276,12 @@ fn pricing_matches_official_per_sample_opus_usage_battery_and_surcharge_formulas
         n_samples: 4,
         ..v45_std.clone()
     };
-    // 4 samples @ 20 Anlas with 1 Opus free discount = 60 Anlas.
+    // Budget for every image in the request.
     assert_eq!(
         estimate_recipe_cost(&multi_samples, Some(&opus_account(Some(true))))
             .unwrap()
             .total_anlas,
-        60
+        80
     );
 
     // 3. Auto-promotion + Precise Reference surcharge (+5 Anlas per enabled ref * n_samples).
@@ -1303,16 +1303,16 @@ fn pricing_matches_official_per_sample_opus_usage_battery_and_surcharge_formulas
             .collect(),
         ..Default::default()
     };
-    // With V5 battery available: 1st sample free, 2nd sample 30 Anlas + (2 active refs * 2 samples * 5) = 50 Anlas.
+    // Even with V5 battery available, budget for both samples and four references.
     let est_prom_avail =
         estimate_recipe_cost(&promoted_paid, Some(&opus_account(Some(true)))).unwrap();
-    assert_eq!(est_prom_avail.total_anlas, 50);
+    assert_eq!(est_prom_avail.total_anlas, 80);
     // With V5 battery depleted: 2 samples * 30 + 20 = 80 Anlas.
     let est_prom_depl =
         estimate_recipe_cost(&promoted_paid, Some(&opus_account(Some(false)))).unwrap();
     assert_eq!(est_prom_depl.total_anlas, 80);
 
-    // 4. V4.5 Vibe surcharges (>4 slots = +2 each per request, uncached = +2 one-time deduplicated across batch).
+    // 4. V4.5 Vibe surcharges (>4 slots = +2 each per image, uncached = +2 one-time deduplicated across batch).
     let shared_uncached = make_vibe("shared", Some("raw-b64-shared".into()), 0.7, 0.4, None);
     let cached_vibe = make_vibe(
         "cached-inline",
@@ -1353,6 +1353,37 @@ fn pricing_matches_official_per_sample_opus_usage_battery_and_surcharge_formulas
             .sum::<u64>(),
         batch_est.total_anlas
     );
+}
+
+#[test]
+fn multi_image_quote_is_not_a_batch_of_opus_single_image_requests() {
+    let account = opus_account(None);
+    let mut recipe = GenerationRecipe {
+        model: ModelId::V45Full,
+        width: 832,
+        height: 1216,
+        steps: 28,
+        n_samples: 2,
+        vibes: (0..5)
+            .map(|i| {
+                make_vibe(
+                    &format!("v{i}"),
+                    None,
+                    0.7,
+                    0.4,
+                    Some((ModelId::V45Full, "vec")),
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let pair = estimate_recipe_cost(&recipe, Some(&account)).unwrap();
+    assert_eq!(pair.total_anlas, 44); // 20×2 base + 2×2 excess Vibe slots
+    assert_eq!(pair.line_items.len(), 2);
+    assert!(pair.line_items.iter().all(|line| line.quantity == 2));
+    recipe.n_samples = 1;
+    let batch = estimate_batch_cost(&[recipe.clone(), recipe], Some(&account)).unwrap();
+    assert_eq!(batch.total_anlas, 4);
 }
 
 #[test]

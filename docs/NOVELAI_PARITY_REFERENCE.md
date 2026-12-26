@@ -93,6 +93,8 @@ Quality tags are added to the prompt first, then the Enhance hint and the furry 
 
 ## Pricing
 
+**Studio guardrail (0.2.0):** The observations below are not a billing contract. To avoid a low quote where multi-image behavior is ambiguous, Studio follows `SPEC.md`: only a single-sample request qualifies for Opus; excess Vibes are budgeted per image. A batch of two independent one-image requests is not one two-image request. For V4.5 Opus, 832×1216, 28 steps and five cached Vibes, budget **44** for one pair (2 × (20 + 2)), versus **4** for two eligible single-image requests (2 × (0 + 2)). Exact charges are determined by the service.
+
 | Item | Rule |
 |---|---|
 | Generation | Per image `ceil(2.951823174884865e-6 × pixels + 5.753298233447344e-7 × pixels × steps)`. Medium always uses 23 steps divided by 1.75, without rounding; V5 models multiply by 1.5. The result is multiplied by strength, rounded up, and at least 2. Images above 140 are not allowed. |
