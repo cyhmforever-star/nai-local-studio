@@ -49,7 +49,8 @@ interface CenterStageProps {
   activeImageUrl: string | null
   recentImages: ArchivedImage[]
   imageUrls: Record<string, string>
-  costEstimate: CostEstimate
+  costEstimate: CostEstimate | null
+  estimateError: string
   batchCount: number
   importNotice: ReverseImportNotice | null
   onToggleImportSelection?: (field: keyof ReverseImportSelection) => void
@@ -79,6 +80,7 @@ export function CenterStage({
   recentImages,
   imageUrls,
   costEstimate,
+  estimateError,
   batchCount,
   importNotice,
   onToggleImportSelection,
@@ -95,14 +97,9 @@ export function CenterStage({
   onRefreshAccount,
 }: CenterStageProps) {
   const eff = computeEffectiveState(recipe)
-  const batchTotalAnlas = costEstimate.lineItems.length > 0
-    ? costEstimate.lineItems.reduce(
-      (sum, item) =>
-        sum + (item.label === 'New Vibe encodings' ? item.totalAnlas : item.totalAnlas * batchCount),
-      0,
-    )
-    : costEstimate.totalAnlas * batchCount
-  const lineItemTooltip = costEstimate.lineItems
+  const archived = activeImage && computeEffectiveState(activeImage.recipe)
+  const batchTotalAnlas = costEstimate?.totalAnlas
+  const lineItemTooltip = costEstimate?.lineItems
     .map((item) => `${item.label}: ${item.quantity} × ${item.unitAnlas} = ${item.totalAnlas} Anlas`)
     .join(' | ')
 
@@ -196,8 +193,8 @@ export function CenterStage({
                 <span className="meta-pill">{modelDisplayName(activeImage.model)}</span>
                 <span className="meta-pill mono-token">Seed {activeImage.seed}</span>
                 <span className="meta-pill mono-token">{activeImage.width}×{activeImage.height}</span>
-                <span className="meta-pill mono-token">{activeImage.recipe.steps} steps</span>
-                <span className="meta-pill mono-token">{activeImage.recipe.sampler}</span>
+                <span className="meta-pill mono-token">{archived?.effectiveSteps} steps</span>
+                <span className="meta-pill mono-token">{archived?.effectiveSampler}</span>
               </div>
 
               <div className="artwork-quick-actions">
@@ -243,7 +240,7 @@ export function CenterStage({
             >
               <div className="empty-stage-content">
                 <span className="frame-spec-pill mono-token">
-                  {modelDisplayName(eff.effectiveModel, recipe.effort)} · {recipe.width} × {recipe.height} · {eff.effectiveSteps} Steps
+                  {modelDisplayName(eff.effectiveModel)} · {recipe.width} × {recipe.height} · {eff.effectiveSteps} Steps
                 </span>
                 <h2>{account ? '工作台已就绪' : '连接 NovelAI 开始创作'}</h2>
                 <p>
@@ -307,11 +304,13 @@ export function CenterStage({
       <div className="generation-action-bar" aria-label="生成触发栏">
         <div
           className={`cost-badge ${batchTotalAnlas === 0 ? 'free' : 'paid'}`}
-          title={lineItemTooltip || '当前配方实时 Anlas 预估'}
+          title={estimateError || lineItemTooltip || '当前配方实时 Anlas 预估'}
           aria-live="polite"
         >
           <Coins />
-          {batchTotalAnlas === 0 ? (
+          {batchTotalAnlas === undefined ? (
+            <span>{estimateError ? '预估失败' : '正在预估…'}</span>
+          ) : batchTotalAnlas === 0 ? (
             <span>0 Anlas · Opus 免费</span>
           ) : (
             <span>预计消耗 <b>{batchTotalAnlas}</b> Anlas</span>
@@ -343,6 +342,7 @@ export function CenterStage({
           <button
             type="button"
             className="primary generate-trigger"
+            disabled={busy || !costEstimate}
             onClick={onEnqueueGeneration}
           >
             <Play /> 生成 / 加入队列

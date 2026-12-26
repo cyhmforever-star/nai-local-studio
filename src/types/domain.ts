@@ -286,6 +286,7 @@ export type StudioError =
         | 'VaultUnavailable'
         | 'AccountChanged'
         | 'Database'
+        | 'DatabaseInUse'
         | 'InvalidArchiveDirectory'
         | 'Unauthorized'
         | 'Network'

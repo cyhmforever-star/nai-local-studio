@@ -512,15 +512,16 @@ export function parseXyValues(parameter: XyParameter, rawInput: string): string[
   return parts
 }
 
-// 1:1 local pricing mirror matching src-tauri/src/pricing/mod.rs
+// Standalone preview only. Desktop quotes and confirmations come from StudioCore.
 const AREA_COEFF = 2.951823174884865e-6
 const STEP_AREA_COEFF = 5.753298233447344e-7
 
-export function estimateBatchCostLocal(
+export function priceBatchLocal(
   recipes: GenerationRecipe[],
   account: AccountState | null,
-): CostEstimate {
+): { estimate: CostEstimate; perItem: number[] } {
   const lineItems: CostLineItem[] = []
+  const perItem: number[] = []
   let totalAnlas = 0
   const seenUncached = new Set<string>()
 
@@ -538,6 +539,7 @@ export function estimateBatchCostLocal(
   }
 
   for (const recipe of recipes) {
+    const before = totalAnlas
     const eff = computeEffectiveState(recipe)
     const pixels = recipe.width * recipe.height
     const strength = recipe.img2img ? recipe.img2img.strength : 1.0
@@ -548,6 +550,7 @@ export function estimateBatchCostLocal(
     const unit = Math.max(2, Math.ceil(base * multiplier * strength))
     const opusFree = Boolean(
       account?.isOpus
+      && (typeof account.accountType === 'string' || account.expiresAt === null || account.expiresAt > Date.now() / 1000)
       && pixels <= OPUS_FREE_MAX_PIXELS
       && eff.effectiveSteps <= OPUS_FREE_MAX_STEPS
       && (!eff.effectiveV5 || account.usageBattery.available === true),
@@ -567,21 +570,32 @@ export function estimateBatchCostLocal(
         (e) => e.model === eff.effectiveModel && e.encoding.trim().length > 0,
       )
       if (hasEncoding) continue
-      const key = `${vibe.id || vibe.imageBase64 || vibe.name}:${eff.effectiveModel}:${vibe.informationExtracted}`
+      const key = JSON.stringify([
+        vibe.imageBase64 || vibe.id, eff.effectiveModel, vibe.informationExtracted, vibe.mask,
+      ])
       if (seenUncached.has(key)) continue
       seenUncached.add(key)
       uncached += 1
     }
     addItem('New Vibe encodings', uncached, 2)
+    perItem.push(totalAnlas - before)
   }
 
-  return {
+  const estimate = {
     totalAnlas,
     lineItems,
     allowPaidSpendToken: totalAnlas > 0
       ? `preview-confirm-${totalAnlas}-${recipes.length}-${lineItems.map((l) => `${l.quantity}x${l.unitAnlas}`).join('_')}`
       : null,
   }
+  return { estimate, perItem }
+}
+
+export function estimateBatchCostLocal(
+  recipes: GenerationRecipe[],
+  account: AccountState | null,
+): CostEstimate {
+  return priceBatchLocal(recipes, account).estimate
 }
 
 export function estimateCostLocal(

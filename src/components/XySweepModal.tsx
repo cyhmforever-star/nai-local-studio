@@ -22,6 +22,7 @@ interface XySweepModalProps {
   snippets: Snippet[]
   client: StudioIpc
   busy: boolean
+  submissionError: string
   onSubmitSweep: (spec: XySweepSpec) => void
   onClose: () => void
 }
@@ -31,6 +32,7 @@ export function XySweepModal({
   snippets,
   client,
   busy,
+  submissionError,
   onSubmitSweep,
   onClose,
 }: XySweepModalProps) {
@@ -105,6 +107,7 @@ export function XySweepModal({
       return
     }
     let cancelled = false
+    setEstimate(null)
     setRemoteError('')
     void client
       .estimateXyCost(spec)
@@ -186,12 +189,15 @@ export function XySweepModal({
       ref={dialogRef}
       className="xy-dialog"
       aria-labelledby="xy-modal-heading"
-      onCancel={onClose}
+      onCancel={(e) => {
+        if (busy) e.preventDefault()
+        else onClose()
+      }}
       onClick={(e) => {
-        if (e.target === dialogRef.current) onClose()
+        if (!busy && e.target === dialogRef.current) onClose()
       }}
     >
-      <div className="modal-body">
+      <div className="modal-body xy-fields">
         <header>
           <h2 id="xy-modal-heading">
             <Grid /> XY 变量对照矩阵 (上限 40 格)
@@ -200,6 +206,7 @@ export function XySweepModal({
             type="button"
             className="icon-button"
             onClick={onClose}
+            disabled={busy}
             aria-label="关闭 XY 矩阵配置"
           >
             <X />
@@ -302,7 +309,9 @@ export function XySweepModal({
             </>
           )}
         </div>
+      </div>
 
+      <div className="modal-body xy-actions">
         {/* Live Grid Dimension & Cost Summary */}
         <div className="xy-summary-bar">
           <div className="xy-grid-stat">
@@ -323,21 +332,21 @@ export function XySweepModal({
           )}
         </div>
 
-        {activeError && (
+        {(activeError || submissionError) && (
           <div className="inline-banner danger" role="alert">
             <AlertTriangle />
-            <span>{activeError}</span>
+            <span>{activeError || submissionError}</span>
           </div>
         )}
 
         <footer className="guardrail-footer">
-          <button type="button" className="outline" onClick={onClose}>
+          <button type="button" className="outline" disabled={busy} onClick={onClose}>
             取消
           </button>
           <button
             type="button"
             className="primary"
-            disabled={busy || !spec || Boolean(activeError)}
+            disabled={busy || !spec || !estimate || Boolean(activeError)}
             onClick={() => spec && onSubmitSweep(spec)}
           >
             <Play /> 提交 XY 矩阵扫描 ({totalCells} 格)

@@ -12,7 +12,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import type { QueueItem, QueueStatus } from '../types/domain'
-import { modelDisplayName } from '../lib/recipe'
+import { computeEffectiveState, modelDisplayName } from '../lib/recipe'
 
 interface QueuePanelProps {
   queue: QueueItem[]
@@ -122,7 +122,7 @@ export function QueuePanel({
                   </span>
 
                   <span className="meta-pill">
-                    {modelDisplayName(item.recipe.model, item.recipe.effort)}
+                    {modelDisplayName(computeEffectiveState(item.recipe).effectiveModel)}
                   </span>
                   {item.sweepId && <span className="meta-pill">XY 矩阵</span>}
                   <span className="mono-readout queue-cost">
@@ -138,7 +138,7 @@ export function QueuePanel({
                   <div className="inline-banner amber" role="alert">
                     <AlertTriangle />
                     <div className="maybe-processed-body">
-                      <strong>连接中断前可能已扣费，已禁止自动重试</strong>
+                      <strong>请求可能已扣费，已禁止自动重试</strong>
                       {item.error && <p>{item.error}</p>}
                       <div className="maybe-actions">
                         <button
@@ -160,7 +160,7 @@ export function QueuePanel({
                   </div>
                 )}
 
-                {item.status === 'Failed' && item.error && (
+                {item.status !== 'MaybeProcessed' && item.error && (
                   <p className="queue-error-text">{item.error}</p>
                 )}
 

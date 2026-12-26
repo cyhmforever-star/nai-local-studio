@@ -9,8 +9,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { ArchiveQueryParams, StudioIpc } from '../lib/ipc'
-import { modelDisplayName } from '../lib/recipe'
+import { errorMessage, type StudioIpc } from '../lib/ipc'
+import { computeEffectiveState, modelDisplayName } from '../lib/recipe'
 import type { ArchivedImage, ModelId, StudioSettings } from '../types/domain'
 
 interface GalleryViewProps {
@@ -20,7 +20,8 @@ interface GalleryViewProps {
   images: ArchivedImage[]
   imageUrls: Record<string, string>
   onEnsureImageUrl: (id: string) => void
-  onQueryArchive: (params: ArchiveQueryParams) => Promise<void>
+  revision: number
+  onPageLoaded: (images: ArchivedImage[]) => void
   onReindexArchive: () => Promise<void>
   onToggleStar: (img: ArchivedImage) => Promise<void>
   onDeleteImage: (id: string, deleteFile: boolean) => Promise<void>
@@ -28,6 +29,7 @@ interface GalleryViewProps {
   onChooseDirectory: () => void
 }
 
+const PAGE_SIZE = 50
 const INITIAL_BATCH_SIZE = 24
 const PROGRESSIVE_BATCH_SIZE = 24
 
@@ -39,12 +41,14 @@ function isXyCompositeImage(img: ArchivedImage): boolean {
 }
 
 export function GalleryView({
+  client,
   settings,
   busy,
   images,
   imageUrls,
   onEnsureImageUrl,
-  onQueryArchive,
+  revision,
+  onPageLoaded,
   onReindexArchive,
   onToggleStar,
   onDeleteImage,
@@ -56,22 +60,54 @@ export function GalleryView({
   const [modelFilter, setModelFilter] = useState<ModelId | ''>('')
   const [starredOnly, setStarredOnly] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [confirmDeleteFile, setConfirmDeleteFile] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const [page, setPage] = useState(0)
+  const [loadedPage, setLoadedPage] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [queryError, setQueryError] = useState('')
   const gridRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    // Invalidate both the debounce timer and any IPC read already in flight.
+    let current = true
+    setLoading(true)
+    setQueryError('')
+    setDeleteTarget(null)
     const timer = window.setTimeout(() => {
-      void onQueryArchive({
+      void client.listArchivedImages({
         searchQuery: searchQuery.trim() || null,
         tag: selectedTag,
         model: modelFilter || null,
         starredOnly,
-        limit: 100,
-        offset: 0,
+        limit: PAGE_SIZE + 1,
+        offset: page * PAGE_SIZE,
+      }).then((rows) => {
+        if (!current) return
+        if (!rows.length && page > 0) {
+          setPage(page - 1)
+          return
+        }
+        setLoadedPage(page)
+        setHasMore(rows.length > PAGE_SIZE)
+        onPageLoaded(rows.slice(0, PAGE_SIZE))
+        setLoading(false)
+      }).catch((err) => {
+        if (!current) return
+        setQueryError(errorMessage(err))
+        setLoading(false)
+        onPageLoaded([])
       })
-    }, 60)
-    return () => window.clearTimeout(timer)
-  }, [searchQuery, selectedTag, modelFilter, starredOnly, onQueryArchive])
+    }, searchQuery ? 60 : 0)
+    return () => {
+      current = false
+      window.clearTimeout(timer)
+    }
+  }, [client, searchQuery, selectedTag, modelFilter, starredOnly, page, revision, onPageLoaded])
+
+  useEffect(() => {
+    if (gridRef.current) gridRef.current.scrollTop = 0
+  }, [loadedPage, searchQuery, selectedTag, modelFilter, starredOnly])
 
   // Progressive image hydration without depending on `imageUrls` (prevents O(N^2) re-trigger storm).
   useEffect(() => {
@@ -105,7 +141,7 @@ export function GalleryView({
       nodes.forEach((node) => observer?.observe(node))
     }
 
-    // Progressive background batching so items #25..#100 also hydrate cleanly without scroll dependency
+    // Continue hydrating the rest of this page without requiring a scroll.
     let cursor = initialCount
     const interval = window.setInterval(() => {
       const end = Math.min(images.length, cursor + PROGRESSIVE_BATCH_SIZE)
@@ -131,6 +167,7 @@ export function GalleryView({
 
   const inspectedId = inspected?.id ?? null
   useEffect(() => {
+    setDeleteTarget(null)
     if (inspectedId) {
       onEnsureImageUrl(inspectedId)
     }
@@ -188,14 +225,14 @@ export function GalleryView({
             aria-label="搜索归档图片"
             placeholder="搜索提示词、标签或 Seed…"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => { setPage(0); setSearchQuery(e.target.value) }}
           />
           {searchQuery && (
             <button
               type="button"
               className="icon-btn-sm"
               aria-label="清空搜索词"
-              onClick={() => setSearchQuery('')}
+              onClick={() => { setPage(0); setSearchQuery('') }}
             >
               <X />
             </button>
@@ -205,7 +242,7 @@ export function GalleryView({
         <select
           aria-label="按模型筛选图库"
           value={modelFilter}
-          onChange={(e) => setModelFilter(e.target.value as ModelId | '')}
+          onChange={(e) => { setPage(0); setModelFilter(e.target.value as ModelId | '') }}
         >
           <option value="">全部模型</option>
           <option value="nai-diffusion-5-full">V5 Full (High)</option>
@@ -219,19 +256,28 @@ export function GalleryView({
           type="button"
           className={`chip-btn ${starredOnly ? 'active' : ''}`}
           aria-pressed={starredOnly}
-          onClick={() => setStarredOnly((v) => !v)}
+          onClick={() => { setPage(0); setStarredOnly((v) => !v) }}
         >
           <Star /> 仅看收藏
         </button>
+        {(loadedPage > 0 || hasMore) && (
+          <nav className="gallery-toolbar-actions" aria-label="图库分页">
+            <button type="button" className="chip-btn" disabled={loading || loadedPage === 0}
+              onClick={() => setPage(loadedPage - 1)}>上一页</button>
+            <span className="mono-token">第 {loadedPage + 1} 页</span>
+            <button type="button" className="chip-btn" disabled={loading || !hasMore}
+              onClick={() => setPage(loadedPage + 1)}>下一页</button>
+          </nav>
+        )}
       </div>
 
-      {topTags.length > 0 && (
+      {(topTags.length > 0 || selectedTag) && (
         <div className="gallery-tag-chips" role="group" aria-label="热门标签筛选">
           {selectedTag && (
             <button
               type="button"
               className="chip-btn active"
-              onClick={() => setSelectedTag(null)}
+              onClick={() => { setPage(0); setSelectedTag(null) }}
             >
               标签: {selectedTag} <X />
             </button>
@@ -243,7 +289,7 @@ export function GalleryView({
                 key={tag}
                 type="button"
                 className="chip-btn"
-                onClick={() => setSelectedTag(tag)}
+                onClick={() => { setPage(0); setSelectedTag(tag) }}
               >
                 {tag}
               </button>
@@ -251,7 +297,11 @@ export function GalleryView({
         </div>
       )}
 
-      {images.length === 0 ? (
+      {queryError ? (
+        <div className="gallery-empty-state" role="alert">读取图库失败：{queryError}</div>
+      ) : loading && images.length === 0 ? (
+        <div className="gallery-empty-state" role="status">正在读取归档…</div>
+      ) : images.length === 0 ? (
         <div className="gallery-empty-state">
           <p>
             {settings.archiveDir
@@ -284,7 +334,7 @@ export function GalleryView({
                   className={`gallery-card ${active ? 'selected' : ''}`}
                   onClick={() => {
                     setSelectedId(item.id)
-                    setConfirmDeleteFile(false)
+                    setDeleteTarget(null)
                     onEnsureImageUrl(item.id)
                   }}
                 >
@@ -348,7 +398,7 @@ export function GalleryView({
               <div className="inspector-meta-grid">
                 <div>
                   <span className="muted-caption">模型</span>
-                  <strong>{modelDisplayName(inspected.model, inspected.recipe.effort)}</strong>
+                  <strong>{modelDisplayName(inspected.model)}</strong>
                 </div>
                 <div>
                   <span className="muted-caption">Seed</span>
@@ -361,7 +411,7 @@ export function GalleryView({
                 <div>
                   <span className="muted-caption">采样</span>
                   <strong className="mono-token">
-                    {inspected.recipe.steps} 步 · CFG {inspected.recipe.scale}
+                    {computeEffectiveState(inspected.recipe).effectiveSteps} 步 · CFG {inspected.recipe.scale}
                   </strong>
                 </div>
               </div>
@@ -410,11 +460,12 @@ export function GalleryView({
                   <Star /> {inspected.starred ? '取消收藏' : '加入收藏'}
                 </button>
 
-                {!confirmDeleteFile ? (
+                {deleteTarget !== inspected.id ? (
                   <button
                     type="button"
                     className="outline sm danger-text"
-                    onClick={() => setConfirmDeleteFile(true)}
+                    disabled={busy || loading}
+                    onClick={() => setDeleteTarget(inspected.id)}
                   >
                     <Trash2 /> 删除记录
                   </button>
@@ -423,9 +474,10 @@ export function GalleryView({
                     <button
                       type="button"
                       className="chip-btn"
+                      disabled={busy || loading}
                       onClick={() => {
-                        setConfirmDeleteFile(false)
-                        void onDeleteImage(inspected.id, false)
+                        setDeleteTarget(null)
+                        void onDeleteImage(deleteTarget, false)
                       }}
                     >
                       仅移出索引
@@ -433,12 +485,17 @@ export function GalleryView({
                     <button
                       type="button"
                       className="chip-btn danger-chip"
+                      disabled={busy || loading || !imageUrls[inspected.id]}
+                      title={imageUrls[inspected.id] ? undefined : '无法预览本地 PNG 时只能移出索引'}
                       onClick={() => {
-                        setConfirmDeleteFile(false)
-                        void onDeleteImage(inspected.id, true)
+                        setDeleteTarget(null)
+                        void onDeleteImage(deleteTarget, true)
                       }}
                     >
                       同时删除本地 PNG
+                    </button>
+                    <button type="button" className="chip-btn" onClick={() => setDeleteTarget(null)}>
+                      取消
                     </button>
                   </div>
                 )}

@@ -39,6 +39,26 @@ const opusAccount: AccountState = {
   },
 }
 
+function makeArchiveFixture(idx: number): ArchivedImage {
+  const r = createDefaultRecipe('nai-diffusion-5-full')
+  r.prompt = `tag_${idx}`
+  r.seed = 2000 + idx
+  return {
+    id: `arch-${idx}`,
+    path: `/tmp/archive/arch-${idx}.png`,
+    model: 'nai-diffusion-5-full',
+    modelHash: '657484A5',
+    seed: 2000 + idx,
+    width: 832,
+    height: 1216,
+    tags: [`tag_${idx}`],
+    starred: false,
+    recipe: r,
+    resolved: { prompt: r.prompt, negativePrompt: '', seed: 2000 + idx, characters: [] },
+    createdAt: 1700000000 + idx,
+  }
+}
+
 /** Build a genuine binary PNG file carrying a PNG `tEXt` chunk (`Comment` JSON + `Source`). */
 function buildPngWithTextChunks(chunks: Record<string, string>, fileName = 'sample.png'): File {
   const encoder = new TextEncoder()
@@ -254,11 +274,30 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     }
     render(<App client={maybeClient} />)
     await user.click(await screen.findByRole('tab', { name: /生成队列/ }))
-    expect(await screen.findByText('连接中断前可能已扣费，已禁止自动重试')).toBeVisible()
+    expect(await screen.findByText('请求可能已扣费，已禁止自动重试')).toBeVisible()
     await user.click(screen.getByRole('button', { name: /确认手动重试/ }))
     const retryDialog = await screen.findByRole('dialog')
     await user.click(within(retryDialog).getByRole('button', { name: /确认消耗 17 Anlas 并执行/ }))
     expect(maybeClient.retryQueueItem).toHaveBeenCalledWith('q-maybe-billed', 'retry-token-17')
+  })
+
+  it('discards a failed spend confirmation and shows the error inside the open XY editor', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc()
+    const submit = vi.spyOn(client, 'enqueueXySweep')
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('button', { name: /XY 变量矩阵/ }))
+    const editor = await screen.findByRole('dialog', { name: /XY 变量对照矩阵/ })
+    const scan = within(editor).getByRole('button', { name: /提交 XY 矩阵扫描/ })
+    await user.click(scan)
+    const confirm = await screen.findByRole('dialog', { name: /支出保护确认/ })
+    submit.mockRejectedValueOnce({ code: 'InvalidArchiveDirectory' })
+    await user.click(within(confirm).getByRole('button', { name: /确认消耗/ }))
+    expect(confirm).not.toBeInTheDocument()
+    expect(within(editor).getByRole('alert')).toHaveTextContent('请选择有效的本地文件夹')
+    await user.click(scan)
+    expect(submit.mock.calls[2][1]).toBeNull()
+    expect(await screen.findByRole('dialog', { name: /支出保护确认/ })).toBeVisible()
   })
 
   it('manages Modular Library, validates & runs XY Matrix Sweeps, reverse-imports PNG & Vibe files, and restores recipes from Gallery', async () => {
@@ -522,28 +561,130 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(await screen.findByText('蓝瞳少年')).toBeVisible()
   })
 
+  it('binds destructive gallery confirmation to one image and ignores out-of-order search results', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+    const first = makeArchiveFixture(1)
+    const second = makeArchiveFixture(2)
+    let resolveSlow!: (result: ArchivedImage[]) => void
+    const slow = new Promise<ArchivedImage[]>((resolve) => { resolveSlow = resolve })
+    const query = vi.spyOn(client, 'listArchivedImages').mockImplementation(async (params) => {
+      if (params?.searchQuery === 'slow') return slow
+      if (params?.searchQuery === 'new') return [second]
+      return [first, second]
+    })
+    const remove = vi.spyOn(client, 'deleteArchivedImage').mockResolvedValue(undefined)
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('button', { name: '图库' }))
+    await user.click(await screen.findByRole('button', { name: '删除记录' }))
+    expect(screen.getByRole('button', { name: '同时删除本地 PNG' })).toBeVisible()
+    const input = screen.getByLabelText('搜索归档图片')
+    fireEvent.change(input, { target: { value: 'slow' } })
+    await waitFor(() => expect(query).toHaveBeenCalledWith(expect.objectContaining({ searchQuery: 'slow' })))
+    fireEvent.change(input, { target: { value: 'new' } })
+    await waitFor(() => expect(screen.getByText('1 张 PNG')).toBeVisible())
+    expect(screen.queryByRole('button', { name: '同时删除本地 PNG' })).not.toBeInTheDocument()
+    await act(async () => resolveSlow([first]))
+    expect(screen.getByRole('listitem')).toHaveAttribute('data-image-id', second.id)
+    expect(remove).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '删除记录' }))
+    await user.click(screen.getByRole('button', { name: '仅移出索引' }))
+    expect(remove).toHaveBeenCalledWith(second.id, false)
+  })
+
+  it('pages beyond 100 images and keeps the starred filter after reindex and unstar', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+    const fixtures = Array.from({ length: 101 }, (_, idx) => makeArchiveFixture(idx))
+    fixtures[100].starred = true
+    vi.spyOn(client, 'listArchivedImages').mockImplementation(async (params = {}) => {
+      const rows = params.starredOnly ? fixtures.filter((img) => img.starred) : fixtures
+      const offset = params.offset ?? 0
+      return rows.slice(offset, offset + (params.limit ?? 50))
+    })
+    vi.spyOn(client, 'toggleArchivedStar').mockImplementation(async (id, starred) => {
+      const img = fixtures.find((image) => image.id === id)!
+      img.starred = starred
+      return { ...img }
+    })
+    const reindex = vi.spyOn(client, 'reindexArchive').mockResolvedValue(0)
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('button', { name: '图库' }))
+    await user.click(await screen.findByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(screen.getByText('第 2 页')).toBeVisible())
+    await user.click(await screen.findByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(screen.getByText('1 张 PNG')).toBeVisible())
+    expect(screen.getByRole('listitem')).toHaveAttribute('data-image-id', 'arch-100')
+    await user.click(screen.getByRole('button', { name: '仅看收藏' }))
+    await waitFor(() => expect(screen.queryByText('第 3 页')).not.toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: '重新扫描归档目录' }))
+    expect(reindex).toHaveBeenCalledOnce()
+    await user.click(await screen.findByRole('button', { name: '取消收藏' }))
+    await waitFor(() => expect(screen.getByText('0 张 PNG')).toBeVisible())
+  })
+
+  it('keeps the marginal price of each preview job instead of averaging a one-time encoding', async () => {
+    const client = createPreviewIpc(opusAccount)
+    await client.pauseQueue()
+    const recipe = createDefaultRecipe('nai-diffusion-4-5-full')
+    const vibe = await client.prepareVibeFromImage(PREVIEW_PNG_BASE64, 'Ink', 1, 0.7)
+    recipe.vibes = [vibe]
+    const quote = await client.estimateCost(recipe, 3)
+    expect(quote.totalAnlas).toBe(2)
+    const jobs = await client.enqueueGeneration(recipe, 3, quote.allowPaidSpendToken)
+    expect(jobs.map((job) => job.estimatedAnlas)).toEqual([2, 0, 0])
+    const samePixels = { ...vibe, id: 'also-ink' }
+    recipe.vibes = [vibe, samePixels]
+    expect((await client.estimateCost(recipe)).totalAnlas).toBe(2)
+    samePixels.mask = PREVIEW_PNG_BASE64
+    expect((await client.estimateCost(recipe)).totalAnlas).toBe(4)
+  })
+
+  it('does not roll back a live Running update when resume returns an older snapshot', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+    await client.pauseQueue()
+    const [paused] = await client.enqueueGeneration(createDefaultRecipe(), 1)
+    let publish: ((items: QueueItem[]) => void) | undefined
+    const listen = client.listen.bind(client)
+    vi.spyOn(client, 'listen').mockImplementation(async (event, handler) => {
+      if (event === 'QueueUpdated') publish = handler as (items: QueueItem[]) => void
+      return listen(event, handler)
+    })
+    vi.spyOn(client, 'resumeQueue').mockImplementationOnce(async () => {
+      publish?.([{ ...paused, status: 'Running' }])
+      return [{ ...paused, status: 'Pending' }]
+    })
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('tab', { name: /生成队列/ }))
+    expect(await screen.findByText('已暂停')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: /继续队列/ }))
+    expect(await screen.findByText('生成中')).toBeVisible()
+    expect(screen.queryByText('排队中')).toBeNull()
+  })
+
+  it('uses the native batch price verbatim and never substitutes a free estimate on failure', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+    const estimate = vi.spyOn(client, 'estimateCost').mockResolvedValue({
+      totalAnlas: 17,
+      lineItems: [{ label: 'Batch', quantity: 1, unitAnlas: 17, totalAnlas: 17 }],
+      allowPaidSpendToken: 'fixture-price',
+    })
+    render(<App client={client} />)
+    const count = await screen.findByLabelText('批量生成次数')
+    await user.selectOptions(count, '3')
+    await waitFor(() => expect(estimate).toHaveBeenCalledWith(expect.anything(), 3))
+    expect(await screen.findByTitle('Batch: 1 × 17 = 17 Anlas')).toHaveTextContent('预计消耗 17 Anlas')
+    estimate.mockRejectedValue({ code: 'Network' })
+    await user.selectOptions(count, '4')
+    expect(await screen.findByText('预估失败')).toBeVisible()
+    expect(screen.queryByText('0 Anlas · Opus 免费')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '生成 / 加入队列' })).toBeDisabled()
+  })
+
   it('deduplicates Gallery PNG reads to O(N), hydrates items >36, and isolates Gallery filters from Workbench recent images', async () => {
     const user = userEvent.setup()
-    const makeArchiveFixture = (idx: number): ArchivedImage => {
-      const r = createDefaultRecipe('nai-diffusion-5-full')
-      r.prompt = `tag_${idx}`
-      r.seed = 2000 + idx
-      return {
-        id: `arch-${idx}`,
-        path: `/tmp/archive/arch-${idx}.png`,
-        model: 'nai-diffusion-5-full',
-        modelHash: '657484A5',
-        seed: 2000 + idx,
-        width: 832,
-        height: 1216,
-        tags: [`tag_${idx}`],
-        starred: false,
-        recipe: r,
-        resolved: { prompt: r.prompt, negativePrompt: '', seed: 2000 + idx, characters: [] },
-        createdAt: 1700000000 + idx,
-      }
-    }
-
     const fixtures = Array.from({ length: 42 }, (_, i) => makeArchiveFixture(i))
     const readCounts = new Map<string, number>()
     const base = createPreviewIpc(opusAccount)

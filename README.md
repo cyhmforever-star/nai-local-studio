@@ -1,12 +1,18 @@
 # NAI Local Studio
 
-**NAI Local Studio** 是一款基于 **Tauri v2**（Rust 核心引擎 + React 19 / TypeScript 三栏暗色工作台）构建的跨平台原生桌面客户端，专为 **NovelAI Diffusion V5 与 V4.5** 纯生成与参考条件控制工作流打造。在提供 **1:1 官方请求协议与出图一致性（Wire-Protocol & Output Parity）** 的同时，内置 **Generation Queue**（生成队列）、**Anlas Guardrail**（Anlas 扣费护栏）、模块化 **Snippets / Character Cards / Wildcards** 预设库、中英双语 Danbooru 标签补全与权重快捷键、无锁定本地 **Archived Image** 无损 PNG 归档与逆向导入，以及 **XY Matrix Sweep**（XY 矩阵对比测绘）。
+**NAI Local Studio** 是一款基于 **Tauri v2**（Rust 核心引擎 + React 19 / TypeScript 三栏暗色工作台）构建的跨平台原生桌面客户端，专为 **NovelAI Diffusion V5 与 V4.5** 纯生成与参考条件控制工作流打造。以对齐官方请求协议为目标，内置 **Generation Queue**（生成队列）、**Anlas Guardrail**（Anlas 扣费护栏）、模块化 **Snippets / Character Cards / Wildcards** 预设库、中英双语 Danbooru 标签补全与权重快捷键、无锁定本地 **Archived Image** 无损 PNG 归档与逆向导入，以及 **XY Matrix Sweep**（XY 矩阵对比测绘）。
+
+## 首次升级前（SQLite v1 → v2）
+
+1. **退出所有旧版实例，再备份。** macOS 请复制整个 `~/Library/Application Support/com.cyhm.nai-desktop-studio/`（包含 `studio.sqlite` 与默认 `archive/`）；如另选过归档目录，也请单独备份该目录。回退旧版时应先退出应用，再从备份恢复配套数据，不要让新旧版本共用正在写入的数据库。
+2. **首次启动自动迁移索引，不重写 PNG。** 新版为 `archived_images` 增加可空的 `png_sha256`。旧记录首次成功读取尺寸匹配的 PNG 时才记录指纹；这只能校验之后的变化，不能鉴别升级前已被替换的同尺寸原图。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。
+3. **核对图库与任务。** 本地文件被替换、是符号链接或超过 128 MiB 时，图库会拒绝读取或删除该文件。先用 Finder 检查原件，必要时选「仅移出索引」再「重新扫描归档目录」。启动时未发送的任务暂停，曾在执行中的付费任务标为 `MaybeProcessed`；核对余额和已归档的 PNG 后再决定是否手动重试。
 
 ---
 
 ## 1. 系统架构（Hexagonal `StudioCore` 架构）
 
-所有提示词解析、分辨率与参考图 Lanczos3 分桶缩放、Anlas 精确计费、SHA-256 **Vibe** 永久去重缓存、MessagePack 实时去噪流解码、PNG 文本块与 Alpha LSB 隐写元数据解析、**Generation Queue** 调度以及 **XY Matrix Sweep** 拼图渲染全部封装在 Rust 后端的六边形核心边界 `StudioCore` 内；前端仅通过强类型 Tauri IPC 命令与事件流通信，不直接向 `novelai.net` 发起任何浏览器请求。
+所有提示词解析、分辨率与参考图 Lanczos3 分桶缩放、Anlas 批量费用预估、SHA-256 **Vibe** 永久去重缓存、MessagePack 实时去噪流解码、PNG 文本块与 Alpha LSB 隐写元数据解析、**Generation Queue** 调度以及 **XY Matrix Sweep** 拼图渲染全部封装在 Rust 后端的六边形核心边界 `StudioCore` 内；前端仅通过强类型 Tauri IPC 命令与事件流通信，不直接向 `novelai.net` 发起任何浏览器请求。
 
 ```mermaid
 flowchart LR
@@ -49,7 +55,7 @@ flowchart LR
 
 ---
 
-## 2. V5 与 V4.5 1:1 官方对齐能力矩阵
+## 2. V5 与 V4.5 本地协议支持矩阵
 
 仅聚焦现代 `params_version: 4` 模型族，剔除旧版 V1–V4.0、内置画板涂鸦/局部重绘与后处理冗余控件：
 
@@ -64,20 +70,21 @@ flowchart LR
 | **透明背景 (`transparent`)** | 支持（自动注入前缀与 `tag_hint`） | 支持 | 支持 | 不适用（Alpha 自动白底合成） | 不适用（Alpha 自动白底合成） |
 | **Precise Reference** | 最多 **16** 张（Character / Style / C&S / **Outfit** + 同装偏好，**97** 个 1MP 桶 Lanczos3 居中裁切） | 启用 **Precise Reference** 时**自动提升为 High Effort Mode** 并按 High 计费 | 最多 **16** 张（含 Outfit，**97** 桶） | 最多 **16** 张（Character / Style / C&S + Fidelity 滑条，**3** 个黑底画布桶） | 最多 **16** 张（不含 Outfit，**3** 桶） |
 | **Vibe Transfer** | 切至 V5 时自动挂起保留配方状态 | 切至 V5 时自动挂起保留配方状态 | 切至 V5 时自动挂起保留配方状态 | 最多 **16** 个（无 Precise Reference 时生效，SHA-256 永久缓存） | 最多 **16** 个（SHA-256 永久缓存） |
-| **Anlas 基础倍率与免费额度** | `1.5×` 倍率，优先消耗 Opus V5 **Usage Battery** | `1.5×` 倍率，`effective_steps = 23 / 1.75` | `1.5×` 倍率，优先消耗 V5 **Usage Battery** | `1.0×` 倍率（Opus `≤1048576 px` & `≤28 步` 免费） | `1.0×` 倍率（Opus 免费窗口内 `0 Anlas`） |
+| **Anlas 基础倍率与免费额度** | `1.5×` 倍率，优先消耗 Opus V5 **Usage Battery** | `1.5×` 倍率，按 23 步计算的整个基础费用除以 `1.75` | `1.5×` 倍率，优先消耗 V5 **Usage Battery** | `1.0×` 倍率（Opus `≤1048576 px` & `≤28 步` 免费） | `1.0×` 倍率（Opus 免费窗口内 `0 Anlas`） |
 
 ---
 
 ## 3. 五大本地生产力工作流
 
-1. **1:1 V5 & V4.5 协议对齐引擎**
-   - 完整复刻官方提示词展开顺序：本地 **Snippets** 与 `__name__` **Wildcards** $\rightarrow$ 行内 `||a|b||` 随机语法 $\rightarrow$ V5 透明背景提示 $\rightarrow$ 模型专属 Quality Tags $\rightarrow$ Furry Mode `fur dataset, ` 前缀 $\rightarrow$ UC Preset 与 `nsfw` 注入 $\rightarrow$ V5 双引号 `teXt:` 自动提取 $\rightarrow$ 多角色 `1girl` / `1boy` 归一化为 `girl` / `boy`。
-   - 原生支持 `/ai/generate-image-stream` MessagePack 实时去噪预览帧（`DenoisingFrame`），流式通道异常时自动回退至 `/ai/generate-image` ZIP 解包。
+1. **V5 & V4.5 请求构建**
+   - 本地提示词展开顺序：本地 **Snippets** 与 `__name__` **Wildcards** $\rightarrow$ 行内 `||a|b||` 随机语法 $\rightarrow$ V5 透明背景提示 $\rightarrow$ 模型专属 Quality Tags $\rightarrow$ Furry Mode `fur dataset, ` 前缀 $\rightarrow$ UC Preset 与 `nsfw` 注入 $\rightarrow$ V5 双引号 `teXt:` 自动提取 $\rightarrow$ 多角色 `1girl` / `1boy` 归一化为 `girl` / `boy`。
+   - `/ai/generate-image-stream` 支持 MessagePack 实时去噪预览帧（`DenoisingFrame`）。仅当流式接口明确返回 `404` / `405` 时切换到 `/ai/generate-image` ZIP；不会因响应中断而再次发起生成。
    - 上传式 Img2Img（Lanczos3 缩放、`color_correct: false`、`extra_noise_seed = seed - 1`）以及缩略预处理前的 Alpha LSB `stealth_pngcomp` 噪点清理（`254 -> 255`、`1 -> 0`）。
-2. **Generation Queue 与 Anlas Guardrail（零误扣护栏）**
-   - 提交单次运行、批量任务或 **XY Matrix Sweep** 前，离线精确核算每项费用（Opus 订阅等级与到期时间、V5 **Usage Battery** 余量、像素面积与步数、Img2Img `strength` 折算、每张激活 **Precise Reference** `+5 Anlas`、超出 4 个的激活 **Vibe** 每个 `+2 Anlas`、未命中本地缓存的 `/ai/encode-vibe` 编码每次 `+2 Anlas`）。
-   - 当 **Anlas Guardrail** 开启且预估总花费 `> 0 Anlas` 时，强制拦截并返回分项账单明细弹窗，仅在用户显式确认匹配的 `allowPaidSpendToken` 后放行。
-   - **防重复扣费重试策略**：遇到 `429 Too Many Requests` 自动退避重试；对于已发出的付费请求（`estimatedAnlas > 0`），若遭遇网络中断或 `5xx` 网关错误，**绝不自动重发**，而是将队列项标记为 `MaybeProcessed`，彻底杜绝双倍扣费风险。
+2. **Generation Queue 与 Anlas Guardrail（支出保护）**
+   - **预估并非账单**：Rust 按整批配方、账号权益与缓存状态计算总额和单项费用。每张激活的 **Precise Reference** `+5 Anlas`；超出 4 个的激活 **Vibe** 每个 `+2 Anlas`；同批相同来源、模型与参数的未缓存编码仅在首次使用时计入 `2 Anlas`。预估失败时不会显示免费；实际扣费以服务端为准。
+   - **确认范围**：开启支出保护后，正费用需显式确认。确认与当前凭据会话、配方顺序及账单明细绑定。提交失败后须重新发起；换令牌时暂停未发送的任务。恢复队列、手动重试会重新核价。
+   - **发送与暂停**：依赖免费优惠才能满足已确认金额时，发送前会复核权益。无法验证、费用上涨或自选归档目录不可写时暂停。`429` 有限退避重试；付费请求断网、`408`、`5xx` 或响应不完整时按 `MaybeProcessed` 处理，不自动重发。Vibe 编码结果不明或收到图片后归档失败时，暂停后续任务。
+   - **取消不是退款**：已发送的请求仍可能完成和扣费。若收到图片，工作室会尝试归档；重试前请先核对账户与文件。
 3. **模块化预设与通配符库（Snippets / Character Cards / Wildcards）**
    - 本地管理画师串/画风 **Snippets**、绑定角色提示词 + 专属负面词 + 默认 2D 舞台坐标 + 参考图/**Vibes** 的 **Character Cards**，以及每次入队独立抽样的 `__name__` **Wildcards**。
 4. **中英双语 Danbooru 标签自动补全与权重快捷键**
@@ -99,7 +106,7 @@ flowchart LR
    - 所有 **Archived Images** 均为标准无损 PNG 文件，可直接用 macOS Finder、Windows Explorer、Eagle、Pixcall 等外部资产管理工具浏览与备份；支持随时执行 `reindexArchive` 重新扫描同步。
 3. **内置 Bundled SQLite 索引与 Vibe SHA-256 永久缓存**
    - 基于 `rusqlite`（`bundled` 特性，无需系统预装 SQLite）维护 7 张核心表（`settings`、`vibe_cache`、`snippets`、`character_cards`、`wildcards`、`queue_items`、`archived_images`）。
-   - `/ai/encode-vibe` 结果以 `(image_sha256, model, sorted_encoding_params_sha256)` 为复合主键永久缓存，相同源图与提取参数绝不二次扣除 `2 Anlas` 编码费。
+   - `/ai/encode-vibe` 以源图内容、模型、编码参数为缓存键。命中本地有效结果时复用；清空缓存、更换模型或修改提取参数可能重新产生费用。
 4. **最小权限 Tauri v2 Capabilities 与严格 CSP**
    - `src-tauri/capabilities/default.json` 仅授予主窗口 `core:event:allow-listen`、`core:event:allow-unlisten` 与 `dialog:allow-open`，不暴露任意 Shell 或未授权文件系统写入接口。
    - `src-tauri/tauri.conf.json` 配置严格 CSP（`default-src 'self'; script-src 'self'; img-src 'self' data: blob:; object-src 'none'`），阻断任何远程脚本注入。

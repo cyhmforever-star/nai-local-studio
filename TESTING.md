@@ -1,5 +1,48 @@
 # Empirical Verification & Packaging Audit (`TESTING.md`)
 
+## Review verification — 2026-12-26, macOS arm64, bundle 0.1.0
+
+**86 passed, 0 failed.** These results supersede the original M1–M4 totals and bundle checksums below. This is a local build, not a published release. No production credentials, user database, live NovelAI requests or Anlas were used. No native app launch, Windows build, hosted CI run, live billing comparison or Apple notarization was performed.
+
+| Check | Observed | Coverage |
+| --- | ---: | --- |
+| Rust unit / account / library / protocol / queue / metadata | 2 + 9 + 7 + 16 + 23 + 8 = **65** | Temporary SQLite and PNG directories, fake gateways, held requests, v1 migration, exclusive database ownership, recovery, quota refresh after 429, credential rotation, uncertain Vibe charges, missing volumes, file replacement and effective model indexing |
+| Vitest / Testing Library | **21** in 2 files | Native batch quote display and failure, stale events, XY confirmation failure and resubmission, pagination, stale search and image-specific deletion |
+| Static checks | Passed | `rustfmt`, Clippy with warnings denied, TypeScript and Vite production build, `git diff --check` |
+| Chromium preview | Passed | Mock IPC only. At 920×620 and 1440×920: settings, batch of 8 (208 simulated Anlas), Esc, rejected 42-cell XY, nested confirmation cancellation preserving inputs, then one approved 2×2 sweep (104 simulated Anlas, 4 queue rows). No horizontal dialog overflow; footer visible without scrolling. |
+| Tauri 2.13.1 release | Passed | `.app` 21.15 MiB, plist OK, Mach-O arm64, system-only dynamic linkage, ad-hoc signature; `.dmg` 7.73 MiB, `hdiutil verify` VALID |
+
+SHA-256 of this specific DMG (rebuilding may change it): `fcce86a0986bd7e57b908644939a8a9289f3f457837380ae0a4b34ad92d074d4`.
+
+### Reproduce with dependencies already cached
+
+```bash
+set -e
+pnpm run test
+pnpm run build
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --offline --all-targets -- -D warnings
+CI=true CARGO_NET_OFFLINE=true pnpm tauri build --ci
+app='src-tauri/target/release/bundle/macos/NAI Local Studio.app'
+plutil -lint "$app/Contents/Info.plist"
+file "$app/Contents/MacOS/nai-desktop-studio"
+otool -L "$app/Contents/MacOS/nai-desktop-studio"
+hdiutil verify 'src-tauri/target/release/bundle/dmg/NAI Local Studio_0.1.0_aarch64.dmg'
+git diff --check
+```
+
+For the modal smoke test run `pnpm run preview --host 127.0.0.1 --port 4197 --strictPort` after building. Confirm the preview footer is visible and **never enter real credentials**. Use the default recipe, set the batch to 8, open the confirmation and press Esc. In XY enter 21 comma-separated X values with two Y values, check that submit is disabled, then use `5,7` for X. Cancel the spend dialog once, check the same values remain, resubmit and confirm. Verify exactly four jobs. Stop the preview server afterwards.
+
+See [README.md](README.md) for the backup and upgrade procedure. A legacy PNG fingerprint binds on first successful read; the migration cannot prove the file was unchanged before that read.
+
+---
+
+## Historical record — M1–M4 (not the current verification)
+
+<details>
+<summary>Original scope, timings, checksums and CI audit</summary>
+
 ## 1. Claim & Scope
 
 End-to-end offline verification, static analysis, native macOS `aarch64-apple-darwin` production bundling, and cross-platform Windows/macOS GitHub Actions workflow validation for **NAI Local Studio v0.1.0** (Milestones `M1`–`M4`, Ticket `#06`).
@@ -85,4 +128,6 @@ pnpm test \
 
 ## 6. Verdict
 
-**`correct, minimal, safe to merge`** — All 49 Rust tests, 15 Vitest UI tests, TypeScript/Vite production build, `rustfmt`/`clippy` checks, native macOS `.app`/`.dmg` packaging checks, and cross-platform Windows/macOS GitHub Actions workflows pass with zero paid API calls and zero secret leakage.
+The original M1–M4 audit recorded 49 Rust and 15 Vitest passes. See the review section above for current results and limits.
+
+</details>

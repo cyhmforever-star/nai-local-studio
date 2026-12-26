@@ -26,10 +26,12 @@ import type {
 } from '../types/domain'
 import {
   adjustTagWeightPure,
+  computeEffectiveState,
   createDefaultRecipe,
   estimateBatchCostLocal,
   expandXyRecipesLocal,
   isV5Model,
+  priceBatchLocal,
 } from './recipe'
 
 export interface ArchiveQueryParams {
@@ -49,7 +51,7 @@ export interface StudioIpc {
   refreshAccountState(): Promise<AccountState>
   updateSettings(settings: StudioSettings): Promise<StudioSettings>
   chooseArchiveDirectory(): Promise<string | null>
-  estimateCost(recipe: GenerationRecipe): Promise<CostEstimate>
+  estimateCost(recipe: GenerationRecipe, count?: number): Promise<CostEstimate>
   estimateXyCost(spec: XySweepSpec): Promise<CostEstimate>
   enqueueGeneration(
     recipe: GenerationRecipe,
@@ -120,7 +122,7 @@ const desktop: StudioIpc = {
     multiple: false,
     title: '选择 PNG 归档目录',
   }),
-  estimateCost: (recipe) => invoke('estimate_cost', { recipe }),
+  estimateCost: (recipe, count = 1) => invoke('estimate_cost', { recipe, count }),
   estimateXyCost: (spec) => invoke('estimate_xy_cost', { spec }),
   enqueueGeneration: (recipe, count, allowPaidSpendToken = null) => invoke('enqueue_generation', {
     recipe,
@@ -563,6 +565,26 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     return text
   }
 
+  function enqueuePreview(recipes: GenerationRecipe[], token: string | null, sweepId: string | null) {
+    const { estimate, perItem } = priceBatchLocal(recipes, effectiveAccount())
+    verifyGuardrail(estimate, token)
+    const created = recipes.map((recipe, index): QueueItem => ({
+      id: previewId('q'),
+      recipe,
+      resolved: null,
+      status: queuePaused ? 'Paused' : 'Pending',
+      estimatedAnlas: perItem[index],
+      error: null,
+      sweepId,
+      archivedImageIds: [],
+      createdAt: Math.floor(Date.now() / 1000),
+    }))
+    queue = [...queue, ...created]
+    emit('QueueUpdated', [...queue])
+    runPreviewWorker()
+    return created
+  }
+
   function runPreviewWorker() {
     if (workerRunning || queuePaused) return
     const nextIdx = queue.findIndex((item) => item.status === 'Pending')
@@ -593,10 +615,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       ))
       emit('QueueUpdated', [...queue])
 
-      const totalSteps = runningItem.recipe.model === 'nai-diffusion-5-full-medium'
-        || (runningItem.recipe.model === 'nai-diffusion-5-full' && runningItem.recipe.effort === 'medium' && !runningItem.recipe.preciseReferences.some((r) => r.enabled))
-        ? 14
-        : runningItem.recipe.steps
+      const { effectiveSteps: totalSteps, effectiveModel } = computeEffectiveState(runningItem.recipe)
       emit('DenoisingFrame', {
         step: Math.max(1, Math.floor(totalSteps / 2)),
         totalSteps,
@@ -620,7 +639,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         const record: ArchivedImage = {
           id: archId,
           path: `${settings.archiveDir || '/Preview/Archive'}/${archId}.png`,
-          model: runningItem.recipe.model,
+          model: effectiveModel,
           modelHash: isV5Model(runningItem.recipe.model) ? '657484A5' : '4BDE2A90',
           seed,
           width: runningItem.recipe.width,
@@ -649,7 +668,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
             const gridRecord: ArchivedImage = {
               id: gridId,
               path: `${settings.archiveDir || '/Preview/Archive'}/${gridId}_xy_grid.png`,
-              model: runningItem.recipe.model,
+              model: effectiveModel,
               modelHash: null,
               seed,
               width: runningItem.recipe.width * 2,
@@ -703,59 +722,25 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     async chooseArchiveDirectory() {
       return null
     },
-    async estimateCost(recipe) {
-      return estimateBatchCostLocal([recipe], effectiveAccount())
+    async estimateCost(recipe, count = 1) {
+      if (!Number.isInteger(count) || count < 1 || count > 100) {
+        throw { code: 'Validation', data: 'Batch size must be between 1 and 100' } satisfies StudioError
+      }
+      return estimateBatchCostLocal(Array.from({ length: count }, () => recipe), effectiveAccount())
     },
     async estimateXyCost(spec) {
       const cells = expandXyRecipesLocal(spec)
       return estimateBatchCostLocal(cells, effectiveAccount())
     },
     async enqueueGeneration(recipe, count, allowPaidSpendToken = null) {
-      if (count < 1 || count > 100) {
+      if (!Number.isInteger(count) || count < 1 || count > 100) {
         throw { code: 'Validation', data: 'Batch size must be between 1 and 100' } satisfies StudioError
       }
       const recipes = Array.from({ length: count }, () => structuredClone(recipe))
-      const batchEst = estimateBatchCostLocal(recipes, effectiveAccount())
-      verifyGuardrail(batchEst, allowPaidSpendToken)
-      const perUnit = Math.floor(batchEst.totalAnlas / count)
-      const initialStatus = queuePaused ? 'Paused' : 'Pending'
-      const created: QueueItem[] = recipes.map((r) => ({
-        id: previewId('q'),
-        recipe: r,
-        resolved: null,
-        status: initialStatus,
-        estimatedAnlas: perUnit,
-        error: null,
-        sweepId: null,
-        archivedImageIds: [],
-        createdAt: Math.floor(Date.now() / 1000),
-      }))
-      queue = [...queue, ...created]
-      emit('QueueUpdated', [...queue])
-      runPreviewWorker()
-      return created
+      return enqueuePreview(recipes, allowPaidSpendToken, null)
     },
     async enqueueXySweep(spec, allowPaidSpendToken = null) {
-      const cells = expandXyRecipesLocal(spec)
-      const estimate = estimateBatchCostLocal(cells, effectiveAccount())
-      verifyGuardrail(estimate, allowPaidSpendToken)
-      const sweepId = previewId('xy')
-      const initialStatus = queuePaused ? 'Paused' : 'Pending'
-      const created: QueueItem[] = cells.map((cellRecipe) => ({
-        id: previewId('q'),
-        recipe: cellRecipe,
-        resolved: null,
-        status: initialStatus,
-        estimatedAnlas: Math.floor(estimate.totalAnlas / Math.max(1, cells.length)),
-        error: null,
-        sweepId,
-        archivedImageIds: [],
-        createdAt: Math.floor(Date.now() / 1000),
-      }))
-      queue = [...queue, ...created]
-      emit('QueueUpdated', [...queue])
-      runPreviewWorker()
-      return created
+      return enqueuePreview(expandXyRecipesLocal(spec), allowPaidSpendToken, previewId('xy'))
     },
     async listQueue() {
       return [...queue]
@@ -770,12 +755,15 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       const runnable = queue
         .filter((item) => item.status === 'Paused' || item.status === 'Pending')
         .map((item) => item.recipe)
-      if (runnable.length > 0) {
-        const est = estimateBatchCostLocal(runnable, effectiveAccount())
-        verifyGuardrail(est, allowPaidSpendToken)
-      }
+      const { estimate, perItem } = priceBatchLocal(runnable, effectiveAccount())
+      verifyGuardrail(estimate, allowPaidSpendToken)
       queuePaused = false
-      queue = queue.map((item) => (item.status === 'Paused' ? { ...item, status: 'Pending' } : item))
+      let index = 0
+      queue = queue.map((item) => (
+        item.status === 'Paused' || item.status === 'Pending'
+          ? { ...item, status: 'Pending', error: null, estimatedAnlas: perItem[index++] }
+          : item
+      ))
       emit('QueueUpdated', [...queue])
       runPreviewWorker()
       return [...queue]
@@ -1003,7 +991,8 @@ export function errorMessage(error: unknown): string {
     case 'InvalidToken': return '请输入以 pst- 开头的完整令牌，不能包含空格。'
     case 'VaultUnavailable': return '无法访问系统凭据库，请解锁后重试。'
     case 'AccountChanged': return '令牌已更换，请重新验证连接。'
-    case 'Database': return '无法读写本地设置，请检查磁盘和访问权限。'
+    case 'Database': return '无法读写本地设置或索引，请检查磁盘和访问权限。'
+    case 'DatabaseInUse': return '工作室已在运行，请切换到已打开的窗口。'
     case 'InvalidArchiveDirectory': return '请选择有效的本地文件夹。'
     case 'Unauthorized': return 'NovelAI 拒绝了此令牌，请更新令牌后再试。'
     case 'Network': return '无法连接到 NovelAI，请检查网络后再试。'

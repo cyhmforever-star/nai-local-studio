@@ -37,9 +37,12 @@ export function GuardrailModal({
       ref={dialogRef}
       className="guardrail-dialog"
       aria-labelledby="guardrail-modal-title"
-      onCancel={onCancel}
+      onCancel={(e) => {
+        if (busy) e.preventDefault()
+        else onCancel()
+      }}
       onClick={(e) => {
-        if (e.target === dialogRef.current) onCancel()
+        if (!busy && e.target === dialogRef.current) onCancel()
       }}
     >
       <div className="modal-body">
@@ -51,6 +54,7 @@ export function GuardrailModal({
             type="button"
             className="icon-button"
             onClick={onCancel}
+            disabled={busy}
             aria-label="关闭支出确认"
           >
             <X />
@@ -58,7 +62,7 @@ export function GuardrailModal({
         </header>
 
         <p className="guardrail-lead">
-          操作 <b>{actionTitle}</b> 将超出 Opus 免费额度，预计消耗付费 Anlas。请核对以下消费明细：
+          操作 <b>{actionTitle}</b> 预计需要消耗付费 Anlas。请核对以下消费明细：
         </p>
 
         <div className="cost-breakdown-table" role="region" aria-label="Anlas 消费明细">

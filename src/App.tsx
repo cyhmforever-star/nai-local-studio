@@ -15,12 +15,10 @@ import { XySweepModal } from './components/XySweepModal'
 import {
   errorMessage,
   ipc,
-  type ArchiveQueryParams,
   type StudioIpc,
 } from './lib/ipc'
 import {
   createDefaultRecipe,
-  estimateBatchCostLocal,
   fileToBase64,
   isV5Model,
 } from './lib/recipe'
@@ -62,9 +60,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   // Workbench recipe & live studio state
   const [recipe, setRecipe] = useState<GenerationRecipe>(() => createDefaultRecipe())
   const [batchCount, setBatchCount] = useState(1)
-  const [costEstimate, setCostEstimate] = useState<CostEstimate>(() =>
-    estimateBatchCostLocal([createDefaultRecipe()], null),
-  )
+  const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null)
+  const [estimateError, setEstimateError] = useState('')
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [liveFrame, setLiveFrame] = useState<DenoisingFrame | null>(null)
   const [snippets, setSnippets] = useState<Snippet[]>([])
@@ -73,16 +70,20 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   // Keep Workbench recent outputs isolated from Gallery filtered queries
   const [archivedImages, setArchivedImages] = useState<ArchivedImage[]>([])
   const [galleryImages, setGalleryImages] = useState<ArchivedImage[]>([])
+  const [archiveRevision, setArchiveRevision] = useState(0)
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({})
   const [activeImageId, setActiveImageId] = useState<string | null>(null)
   const [importNotice, setImportNotice] = useState<ReverseImportNotice | null>(null)
   const [pendingGuardrail, setPendingGuardrail] = useState<PendingGuardrailAction | null>(null)
   const [dragOverlay, setDragOverlay] = useState(false)
 
+  const queueRevision = useRef(0)
+  const recentRevision = useRef(0)
+  const submitting = useRef(false)
   const dragDepthRef = useRef(0)
   const promptInserterRef = useRef<((token: string) => void) | null>(null)
   const loadedUrlIdsRef = useRef<Set<string>>(new Set())
-  const inFlightUrlIdsRef = useRef<Set<string>>(new Set())
+  const inFlightUrlIdsRef = useRef(new Map<string, symbol>())
   const importBackupRef = useRef<{
     before: GenerationRecipe
     imported: GenerationRecipe
@@ -101,21 +102,41 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
   }, [])
 
-  // O(N) deduplicated disk read: each archived image ID is read at most once concurrently or sequentially
+  // Keep only the current gallery page and workbench recents resident. Discard
+  // late reads when a page is evicted or an image is removed from the index.
+  useEffect(() => {
+    if (view !== 'gallery' && galleryImages.length) setGalleryImages([])
+    const retained = new Set([...archivedImages, ...galleryImages].map((img) => img.id))
+    for (const id of inFlightUrlIdsRef.current.keys()) {
+      if (!retained.has(id)) inFlightUrlIdsRef.current.delete(id)
+    }
+    const evicted = [...loadedUrlIdsRef.current].filter((id) => !retained.has(id))
+    if (!evicted.length) return
+    for (const id of evicted) loadedUrlIdsRef.current.delete(id)
+    setImageUrls((previous) => {
+      const next = { ...previous }
+      for (const id of evicted) delete next[id]
+      return next
+    })
+  }, [archivedImages, galleryImages, view])
+
+  // Deduplicate overlapping reads of the same full-resolution PNG.
   const ensureImageUrl = useCallback((id: string) => {
     if (!id || loadedUrlIdsRef.current.has(id) || inFlightUrlIdsRef.current.has(id)) {
       return
     }
-    inFlightUrlIdsRef.current.add(id)
+    const request = Symbol(id)
+    inFlightUrlIdsRef.current.set(id, request)
     void client
       .readArchivedImageDataUrl(id)
       .then((dataUrl) => {
+        if (inFlightUrlIdsRef.current.get(id) !== request) return
         inFlightUrlIdsRef.current.delete(id)
         loadedUrlIdsRef.current.add(id)
         setImageUrls((prev) => (prev[id] ? prev : { ...prev, [id]: dataUrl }))
       })
       .catch(() => {
-        inFlightUrlIdsRef.current.delete(id)
+        if (inFlightUrlIdsRef.current.get(id) === request) inFlightUrlIdsRef.current.delete(id)
       })
   }, [client])
 
@@ -137,6 +158,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       }).catch(() => undefined),
       client.listen('QueueUpdated', (items) => {
         if (!active) return
+        queueRevision.current += 1
         setQueue(items)
         const anyRunning = items.some((i) => i.status === 'Running')
         if (!anyRunning) {
@@ -145,8 +167,9 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       }).catch(() => undefined),
       client.listen('ArchiveIndexed', (img) => {
         if (!active) return
-        setArchivedImages((prev) => [img, ...prev.filter((x) => x.id !== img.id)])
-        setGalleryImages((prev) => [img, ...prev.filter((x) => x.id !== img.id)])
+        recentRevision.current += 1
+        setArchivedImages((prev) => [img, ...prev.filter((x) => x.id !== img.id)].slice(0, 50))
+        setArchiveRevision((rev) => rev + 1)
         setActiveImageId(img.id)
         setLiveFrame(null)
         ensureImageUrl(img.id)
@@ -176,14 +199,17 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       }
 
       // Non-blocking hydration of local SQLite collections
-      void client.listQueue().then((items) => { if (active) setQueue(items) }).catch(() => {})
+      const queueSnapshot = queueRevision.current
+      void client.listQueue().then((items) => {
+        if (active && queueRevision.current === queueSnapshot) setQueue(items)
+      }).catch((err) => { if (active) setError(errorMessage(err)) })
       void client.listSnippets().then((items) => { if (active) setSnippets(items) }).catch(() => {})
       void client.listCharacterCards().then((items) => { if (active) setCharacterCards(items) }).catch(() => {})
       void client.listWildcards().then((items) => { if (active) setWildcards(items) }).catch(() => {})
+      const recentSnapshot = recentRevision.current
       void client.listArchivedImages({ limit: 50, offset: 0 }).then((items) => {
-        if (!active) return
+        if (!active || recentSnapshot !== recentRevision.current) return
         setArchivedImages(items)
-        setGalleryImages(items)
         if (items[0]) {
           setActiveImageId((curr) => curr ?? items[0].id)
           ensureImageUrl(items[0].id)
@@ -200,27 +226,22 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
   }, [client, attempt, ensureImageUrl])
 
-  // Real-time Anlas preflight estimate
+  // Native prices include per-batch cache hits. Never guess a free price on IPC failure.
   useEffect(() => {
     if (!state) return
     let cancelled = false
+    setCostEstimate(null)
+    setEstimateError('')
     const timer = window.setTimeout(() => {
-      void client
-        .estimateCost(recipe)
-        .then((est) => {
-          if (!cancelled) setCostEstimate(est)
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setCostEstimate(estimateBatchCostLocal([recipe], state.account))
-          }
-        })
+      void client.estimateCost(recipe, batchCount)
+        .then((est) => { if (!cancelled) setCostEstimate(est) })
+        .catch((err) => { if (!cancelled) setEstimateError(errorMessage(err)) })
     }, 25)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [client, recipe, state])
+  }, [client, recipe, batchCount, state, archiveRevision])
 
   async function run(kind: Operation, task: () => Promise<void>) {
     if (operation) return
@@ -278,6 +299,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     fn: (allowPaidSpendToken: string | null) => Promise<void>,
     allowPaidSpendToken: string | null = null,
   ) {
+    if (submitting.current) return
+    submitting.current = true
     setError('')
     setActionBusy(true)
     try {
@@ -292,11 +315,34 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           executeWithToken: (confirmedToken) => executeGuardedAction(title, fn, confirmedToken),
         })
       } else {
+        // A failed submission must return to the editor, not leave the old
+        // authorization actionable above a hidden error message.
+        setPendingGuardrail(null)
         setError(errorMessage(err))
       }
     } finally {
+      submitting.current = false
       setActionBusy(false)
     }
+  }
+
+  // A live event can arrive before its IPC response. Only apply the response
+  // if neither a newer command nor a worker event has replaced the snapshot.
+  async function updateQueue(command: () => Promise<QueueItem[]>) {
+    const revision = ++queueRevision.current
+    const next = await command()
+    if (revision === queueRevision.current) setQueue(next)
+  }
+
+  // Enqueue responses contain only newly added rows. Never replace a live
+  // Running/Completed event with the earlier Pending snapshot.
+  function mergeEnqueued(items: QueueItem[]) {
+    queueRevision.current += 1
+    setQueue((prev) => {
+      const existing = new Set(prev.map((item) => item.id))
+      const missing = items.filter((item) => !existing.has(item.id))
+      return missing.length ? [...prev, ...missing] : prev
+    })
   }
 
   function handleEnqueueGeneration() {
@@ -305,13 +351,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     void executeGuardedAction(
       `生成队列 (${count} 次运行)`,
       async (token) => {
-        const items = await client.enqueueGeneration(snapRecipe, count, token)
-        // Preserve fresher statuses already delivered by live QueueUpdated events
-        setQueue((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id))
-          const missing = items.filter((i) => !existingIds.has(i.id))
-          return missing.length > 0 ? [...prev, ...missing] : prev
-        })
+        mergeEnqueued(await client.enqueueGeneration(snapRecipe, count, token))
       },
     )
   }
@@ -322,12 +362,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     void executeGuardedAction(
       `XY 变量矩阵 (${cols}×${rows} = ${cols * rows} 格)`,
       async (token) => {
-        const items = await client.enqueueXySweep(spec, token)
-        setQueue((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id))
-          const missing = items.filter((i) => !existingIds.has(i.id))
-          return missing.length > 0 ? [...prev, ...missing] : prev
-        })
+        mergeEnqueued(await client.enqueueXySweep(spec, token))
         setXyModalOpen(false)
         setRightTab('queue')
       },
@@ -336,15 +371,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   function handleResumeQueue() {
     void executeGuardedAction('恢复暂停的生成队列', async (token) => {
-      const next = await client.resumeQueue(token)
-      setQueue(next)
+      await updateQueue(() => client.resumeQueue(token))
     })
   }
 
   function handleRetryQueueItem(id: string) {
     void executeGuardedAction('重试生成队列任务', async (token) => {
-      const next = await client.retryQueueItem(id, token)
-      setQueue(next)
+      await updateQueue(() => client.retryQueueItem(id, token))
     })
   }
 
@@ -632,19 +665,17 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
   }
 
-  // Gallery & Archive handlers (filtering updates galleryImages without clobbering Workbench archivedImages)
-  const handleQueryArchive = useCallback(async (params: ArchiveQueryParams) => {
-    try {
-      const list = await client.listArchivedImages(params)
-      setGalleryImages(list)
-    } catch {
-      // Ignore unmocked background query errors
-    }
-  }, [client])
+  // Mutations invalidate the gallery's current filtered page rather than
+  // replacing it with unfiltered workbench results.
+  function invalidateArchive() {
+    recentRevision.current += 1
+    setArchiveRevision((rev) => rev + 1)
+  }
 
   async function handleToggleStar(img: ArchivedImage) {
     try {
       const updated = await client.toggleArchivedStar(img.id, !img.starred)
+      invalidateArchive()
       setArchivedImages((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
       setGalleryImages((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
     } catch (err) {
@@ -655,6 +686,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   async function handleDeleteArchivedImage(id: string, deleteFile: boolean) {
     try {
       await client.deleteArchivedImage(id, deleteFile)
+      invalidateArchive()
       loadedUrlIdsRef.current.delete(id)
       inFlightUrlIdsRef.current.delete(id)
       setImageUrls((prev) => {
@@ -674,9 +706,10 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   async function handleReindexArchive() {
     try {
       await client.reindexArchive()
-      const list = await client.listArchivedImages({ limit: 100, offset: 0 })
-      setArchivedImages(list)
-      setGalleryImages(list)
+      invalidateArchive()
+      const snapshot = recentRevision.current
+      const list = await client.listArchivedImages({ limit: 50, offset: 0 })
+      if (snapshot === recentRevision.current) setArchivedImages(list)
     } catch (err) {
       setError(errorMessage(err))
     }
@@ -685,7 +718,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   function handleRestoreImageRecipe(img: ArchivedImage) {
     setRecipe(structuredClone(img.recipe))
     setArchivedImages((prev) =>
-      prev.some((item) => item.id === img.id) ? prev : [img, ...prev],
+      prev.some((item) => item.id === img.id) ? prev : [img, ...prev].slice(0, 50),
     )
     setActiveImageId(img.id)
     ensureImageUrl(img.id)
@@ -713,6 +746,10 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const { account, token, settings } = state
   const busy = operation !== null || actionBusy
   const showSettings = () => setModal(true)
+  const showXy = () => {
+    setError('')
+    setXyModalOpen(true)
+  }
   const refreshAccount = () => void run('refresh', refresh)
 
   const activeQueueCount = queue.filter((q) =>
@@ -749,7 +786,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         )}
       />
 
-      {error && !modal && (
+      {error && !modal && !xyModalOpen && (
         <div className="global-alert-strip">
           <p className="message" role="alert">{error}</p>
         </div>
@@ -792,6 +829,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             recentImages={archivedImages}
             imageUrls={imageUrls}
             costEstimate={costEstimate}
+            estimateError={estimateError}
             batchCount={batchCount}
             importNotice={importNotice}
             onToggleImportSelection={handleToggleImportSelection}
@@ -815,7 +853,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onLoadRecipeFromImage={handleRestoreImageRecipe}
             onChangeBatchCount={setBatchCount}
             onEnqueueGeneration={handleEnqueueGeneration}
-            onOpenXyModal={() => setXyModalOpen(true)}
+            onOpenXyModal={showXy}
             onOpenSettings={showSettings}
             onRefreshAccount={refreshAccount}
           />
@@ -831,21 +869,21 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onSaveCharacterAsCard={handleSaveCharacterFromStage}
             onRegisterInserter={handleRegisterInserter}
             onPauseQueue={() => {
-              void client.pauseQueue().then(setQueue).catch((err) => setError(errorMessage(err)))
+              void updateQueue(() => client.pauseQueue()).catch((err) => setError(errorMessage(err)))
             }}
             onResumeQueue={handleResumeQueue}
             onCancelQueueItem={(id) => {
-              void client.cancelQueueItem(id).then(setQueue).catch((err) => setError(errorMessage(err)))
+              void updateQueue(() => client.cancelQueueItem(id)).catch((err) => setError(errorMessage(err)))
             }}
             onRetryQueueItem={handleRetryQueueItem}
             onRemoveQueueItem={(id) => {
-              void client.removeQueueItem(id).then(setQueue).catch((err) => setError(errorMessage(err)))
+              void updateQueue(() => client.removeQueueItem(id)).catch((err) => setError(errorMessage(err)))
             }}
             onClearFinishedQueue={() => {
-              void client.clearFinishedQueue().then(setQueue).catch((err) => setError(errorMessage(err)))
+              void updateQueue(() => client.clearFinishedQueue()).catch((err) => setError(errorMessage(err)))
             }}
             onRefreshAccount={refreshAccount}
-            onOpenXyModal={() => setXyModalOpen(true)}
+            onOpenXyModal={showXy}
           />
         </main>
       ) : (
@@ -857,7 +895,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             images={galleryImages}
             imageUrls={imageUrls}
             onEnsureImageUrl={ensureImageUrl}
-            onQueryArchive={handleQueryArchive}
+            revision={archiveRevision}
+            onPageLoaded={setGalleryImages}
             onReindexArchive={handleReindexArchive}
             onToggleStar={handleToggleStar}
             onDeleteImage={handleDeleteArchivedImage}
@@ -903,8 +942,9 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           snippets={snippets}
           client={client}
           busy={busy}
+          submissionError={error}
           onSubmitSweep={handleSubmitXySweep}
-          onClose={() => setXyModalOpen(false)}
+          onClose={() => { setXyModalOpen(false); setError('') }}
         />
       )}
 
