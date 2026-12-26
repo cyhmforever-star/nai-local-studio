@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { webcrypto } from 'node:crypto'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -507,7 +508,38 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.upload(await screen.findByLabelText('上传图片提取 Vibe'), makeDummyPngFile())
     await user.click(await screen.findByRole('button', { name: /导出 Vibe 包/ }))
     expect(client.saveVibeBundle).toHaveBeenCalledOnce()
+    expect(client.saveVibeBundle).toHaveBeenLastCalledWith(expect.any(Array), false)
+    await user.click(screen.getByText(/私用备份（含参考素材）/))
+    await user.click(screen.getByRole('button', { name: '含原图和遮罩另存' }))
+    expect(client.saveVibeBundle).toHaveBeenLastCalledWith(expect.any(Array), true)
+    await user.click(screen.getByRole('button', { name: /导出 Vibe 包/ }))
+    expect(client.saveVibeBundle).toHaveBeenLastCalledWith(expect.any(Array), false)
     expect(download).not.toHaveBeenCalled()
+  })
+
+  it('exports only portable vectors by default and never invents an encoding for a preview image', async () => {
+    vi.stubGlobal('crypto', webcrypto)
+    try {
+      const client = createPreviewIpc(opusAccount)
+      const item = await client.prepareVibeFromImage(PREVIEW_PNG_BASE64, 'private-file', 0.7, 0.4)
+      item.mask = 'cHJpdmF0ZQ=='
+      await expect(client.exportVibeBundle([item], false)).rejects.toMatchObject({ code: 'Validation' })
+      item.encodings = [{ model: 'nai-diffusion-4-5-full', paramsSha256: 'a'.repeat(64), encoding: 'saved-vector' }]
+      const safe = await client.exportVibeBundle([item], false)
+      expect(safe).not.toContain(PREVIEW_PNG_BASE64)
+      expect(safe).not.toContain(item.mask)
+      expect(safe).not.toContain('private-file')
+      expect(JSON.parse(safe)).toMatchObject({ type: 'encoding', id: expect.stringMatching(/^[a-f0-9]{64}$/) })
+      const [roundtrip] = await client.importVibeFile(btoa(safe), 'share.naiv4vibe')
+      expect(roundtrip.encodings).toEqual(item.encodings)
+      expect(roundtrip.imageBase64).toBeNull()
+      expect(roundtrip.mask).toBeNull()
+      const backup = await client.exportVibeBundle([item], true, true)
+      const [restored] = await client.importVibeFile(btoa(backup), 'backup.naiv4vibebundle')
+      expect(restored).toMatchObject({ imageBase64: item.imageBase64, mask: item.mask, thumbnail: item.thumbnail })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('supports window-wide OS drag-and-drop overlay for PNG reverse import and selective field toggles', async () => {
@@ -609,8 +641,15 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(await screen.findByText('vibe-beta')).toBeVisible()
     expect(screen.getByText('多 Vibe 强度总和超 1.0 时自动归一化')).toBeVisible()
 
-    await user.click(screen.getByRole('button', { name: /导出 Vibe 包/ }))
-    expect(exportSpy).toHaveBeenCalledOnce()
+    vi.stubGlobal('crypto', webcrypto)
+    try {
+      await user.click(screen.getByText(/私用备份（含参考素材）/))
+      await user.click(screen.getByRole('button', { name: '含原图和遮罩另存' }))
+      expect(exportSpy).toHaveBeenCalledWith(expect.any(Array), true, true)
+      await waitFor(() => expect(URL.createObjectURL).toHaveBeenCalled())
+    } finally {
+      vi.unstubAllGlobals()
+    }
 
     // Save a character directly from CharacterStage into Character Cards library
     await user.click(screen.getByRole('button', { name: /添加角色/ }))

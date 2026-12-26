@@ -79,8 +79,8 @@ export interface StudioIpc {
     strength: number,
   ): Promise<VibeItem>
   importVibeFile(bytesBase64: string, fileName: string): Promise<VibeItem[]>
-  exportVibeBundle(vibes: VibeItem[], asBundle: boolean): Promise<string>
-  saveVibeBundle(vibes: VibeItem[]): Promise<boolean>
+  exportVibeBundle(vibes: VibeItem[], asBundle: boolean, includeSources?: boolean): Promise<string>
+  saveVibeBundle(vibes: VibeItem[], includeSources?: boolean): Promise<boolean>
   saveArchivedVibePng(id: string): Promise<boolean>
   reverseImportImage(bytesBase64: string): Promise<ReverseImportResult>
   listArchivedImages(params?: ArchiveQueryParams): Promise<ArchiveEntry[]>
@@ -157,7 +157,7 @@ const desktop: StudioIpc = {
   ),
   importVibeFile: (bytesBase64, fileName) => invoke('import_vibe_file', { bytesBase64, fileName }),
   exportVibeBundle: (vibes, asBundle) => invoke('export_vibe_bundle', { vibes, asBundle }),
-  saveVibeBundle: (vibes) => invoke('save_vibe_bundle', { vibes }),
+  saveVibeBundle: (vibes, includeSources = false) => invoke('save_vibe_bundle', { vibes, includeSources }),
   saveArchivedVibePng: (id) => invoke('save_archived_vibe_png', { id }),
   reverseImportImage: (bytesBase64) => invoke('reverse_import_image', { bytesBase64 }),
   listArchivedImages: (params = {}) => invoke('list_archived_images', {
@@ -433,6 +433,41 @@ function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
   }
 
   return { recipe, source: sourceLabel, warnings }
+}
+
+// Build the portable shape from an allow-list, never by serializing VibeItem.
+// A preview can reuse imported vectors, but cannot obtain a new one.
+async function previewVibeFile(item: VibeItem, includeSources: boolean) {
+  const image = includeSources ? item.imageBase64 || undefined : undefined
+  const encodings: Record<string, Record<string, { encoding: string }>> = {}
+  let first: string | undefined
+  for (const { model, paramsSha256, encoding } of item.encodings) {
+    if (!encoding || encoding.includes('\0') || !model.startsWith('nai-diffusion-4-5-')) continue
+    const key = model.endsWith('curated') ? 'v4-5curated' : 'v4-5full'
+    const variants = encodings[key] ??= Object.create(null)
+    const paramKey = /^[a-f0-9]{64}$/i.test(paramsSha256) ? paramsSha256 : `variant-${Object.keys(variants).length}`
+    variants[paramKey] = { encoding }
+    first ??= encoding
+  }
+  const source = image ?? first
+  if (!source) {
+    throw { code: 'Validation', data: '未找到可导出的 Vibe 编码。可用「私用备份」保存原图。' } satisfies StudioError
+  }
+  if (!globalThis.crypto?.subtle) {
+    throw { code: 'Validation', data: '浏览器导出需使用 localhost 或 HTTPS。' } satisfies StudioError
+  }
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source))
+  const id = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('')
+  return {
+    identifier: 'novelai-vibe-transfer', version: 1, type: image ? 'image' : 'encoding',
+    image, id, encodings,
+    name: includeSources ? item.name : undefined,
+    thumbnail: includeSources ? item.thumbnail ?? undefined : undefined,
+    importInfo: {
+      information_extracted: item.informationExtracted, strength: item.strength,
+      mask: includeSources ? item.mask ?? undefined : undefined,
+    },
+  }
 }
 
 function parseVibeBytes(bytes: Uint8Array, fileName: string): VibeItem[] {
@@ -843,14 +878,15 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     },
     async saveVibeBundle() { throw { code: 'PreviewOnly' } satisfies StudioError },
     async saveArchivedVibePng() { throw { code: 'PreviewOnly' } satisfies StudioError },
-    async exportVibeBundle(vibes, asBundle) {
+    async exportVibeBundle(vibes, asBundle, includeSources = false) {
       if (vibes.length === 0) {
         throw { code: 'Validation', data: 'At least one Vibe is required to export' } satisfies StudioError
       }
+      const entries = await Promise.all(vibes.map((v) => previewVibeFile(v, includeSources)))
       return JSON.stringify(
         asBundle || vibes.length > 1
-          ? { identifier: 'novelai-vibe-transfer-bundle', version: 1, vibes }
-          : vibes[0],
+          ? { identifier: 'novelai-vibe-transfer-bundle', version: 1, vibes: entries }
+          : entries[0],
         null,
         2,
       )

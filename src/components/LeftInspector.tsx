@@ -58,7 +58,7 @@ interface LeftInspectorProps {
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
   onPrepareVibeFromImage: (file: File) => Promise<void>
   onImportVibeFile: (file: File) => Promise<void>
-  onExportVibes: () => Promise<void>
+  onExportVibes: (includeSources: boolean) => Promise<void>
   onChooseDirectory: () => void
   onInsertPromptToken: (token: string) => void
   onUpsertSnippet: (snippet: Snippet) => Promise<boolean>
@@ -906,13 +906,23 @@ export function LeftInspector({
             <button
               type="button"
               className="chip-btn"
-              title="导出的 Vibe 包可能含参考原图和遮罩，请谨慎分享。"
-              onClick={() => void onExportVibes()}
+              title="只导出已有编码；不会发送新的付费请求。"
+              onClick={() => void onExportVibes(false)}
             >
-              <Download /> 导出 Vibe 包
+              <Download /> 导出 Vibe 包（仅向量）
             </button>
           )}
         </div>
+
+        {recipe.vibes.some((v) => v.imageBase64 || v.mask || v.thumbnail) && (
+          <details className="vibe-backup">
+            <summary>私用备份（含参考素材）</summary>
+            <p className="subtle-note">将写入原图、缩略图和遮罩，请勿公开分享。未编码的素材也能备份，不产生费用。</p>
+            <button type="button" className="chip-btn" onClick={() => void onExportVibes(true)}>
+              <Download /> 含原图和遮罩另存
+            </button>
+          </details>
+        )}
 
         {recipe.vibes.length > 1 && (
           <label className="checkbox-row">

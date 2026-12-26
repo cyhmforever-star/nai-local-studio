@@ -493,14 +493,14 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
   }
 
-  async function handleExportVibes() {
+  async function handleExportVibes(includeSources: boolean) {
     setError('')
     try {
       if (!client.preview) {
-        await client.saveVibeBundle(recipe.vibes)
+        await client.saveVibeBundle(recipe.vibes, includeSources)
         return
       }
-      const json = await client.exportVibeBundle(recipe.vibes, recipe.vibes.length > 1)
+      const json = await client.exportVibeBundle(recipe.vibes, recipe.vibes.length > 1, includeSources)
       const ext = recipe.vibes.length > 1 ? 'naiv4vibebundle' : 'naiv4vibe'
       const date = new Date().toISOString().slice(0, 10)
       const blob = new Blob([json], { type: 'application/json' })

@@ -423,6 +423,13 @@ input[type='checkbox'] {
   cursor: pointer;
 }
 .chip-btn:hover { background: #2b2f48; border-color: var(--border-strong); }
+.vibe-backup summary {
+  width: fit-content;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--text);
+}
+.vibe-backup[open] .subtle-note { margin: 6px 0; }
 .chip-btn.active {
   background: #ffd28b1f;
   border-color: var(--accent);
