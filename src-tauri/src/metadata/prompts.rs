@@ -201,49 +201,55 @@ fn strip_quality(recipe: &mut GenerationRecipe, settings: &Value) {
     if hint == Some(QualityTags::None) {
         tiers.clear();
     }
-    let head = first_segment(&recipe.prompt);
-    let mut end = marker(head, false).map_or(head.len(), |(i, _)| i);
-    // A leading text: marker is joined directly to the injected tags.
-    let lowered = head[..end].to_ascii_lowercase();
-    for joined in ["no text", "rating:general", "transparent background"] {
-        let needle = format!("{joined}text:");
-        if let Some(i) = lowered.find(&needle) {
-            end = i + joined.len();
-            break;
-        }
-    }
-    let base = &head[..end];
-    if transparent {
+    if transparent && matches!(hint, None | Some(QualityTags::None)) {
         tiers.push((QualityTags::None, ""));
     }
+    let mut suffixes = Vec::new();
     for (tier, tags) in tiers {
-        let mut suffixes = Vec::new();
         if transparent {
             if tags.is_empty() {
-                suffixes.push((TRANSPARENT.to_owned(), true));
+                suffixes.push((tier, true, TRANSPARENT.to_owned()));
             } else {
-                suffixes.push((format!("{TRANSPARENT}, {tags}"), true));
-                suffixes.push((format!("{tags}, {TRANSPARENT}"), true));
+                suffixes.push((tier, true, format!("{TRANSPARENT}, {tags}")));
+                suffixes.push((tier, true, format!("{tags}, {TRANSPARENT}")));
             }
         }
         if !tags.is_empty() {
-            suffixes.push((tags.to_owned(), false));
+            suffixes.push((tier, false, tags.to_owned()));
         }
-        for (suffix, has_alpha) in suffixes {
-            let Some(prefix) = base.strip_suffix(&suffix) else {
-                continue;
-            };
-            let Some(user) = prefix
+    }
+    let head = first_segment(&recipe.prompt);
+    // Leading manual text is joined directly to the whole injected suffix.
+    let joined = |prefix: &str| {
+        let tail = head.strip_prefix(prefix)?;
+        suffixes
+            .iter()
+            .filter(|(_, alpha, _)| *alpha || prefix.is_empty())
+            .find_map(|(tier, alpha, suffix)| {
+                let rest = tail.strip_prefix(suffix)?;
+                (rest.get(..5)?.eq_ignore_ascii_case("text:") && !rest[5..].starts_with(':'))
+                    .then_some((*tier, *alpha, 0, prefix.len() + suffix.len()))
+            })
+    };
+    let ordinary = || {
+        let end = marker(head, false).map_or(head.len(), |(i, _)| i);
+        suffixes.iter().find_map(|(tier, alpha, suffix)| {
+            let prefix = head[..end].strip_suffix(suffix)?;
+            let user = prefix
                 .strip_suffix(", ")
-                .or_else(|| prefix.is_empty().then_some(""))
-            else {
-                continue;
-            };
-            recipe.quality_tags = tier;
-            recipe.transparent = has_alpha;
-            recipe.prompt.replace_range(user.len()..end, "");
-            return;
-        }
+                .or_else(|| prefix.is_empty().then_some(""))?;
+            Some((*tier, *alpha, user.len(), end))
+        })
+    };
+    // Only recognize old Studio's extra `background, ` in an otherwise
+    // unexplained joined prefix. A bare `background` can be user-authored.
+    if let Some((tier, alpha, start, end)) = joined("")
+        .or_else(ordinary)
+        .or_else(|| joined("background, "))
+    {
+        recipe.quality_tags = tier;
+        recipe.transparent = alpha;
+        recipe.prompt.replace_range(start..end, "");
     }
 }
 

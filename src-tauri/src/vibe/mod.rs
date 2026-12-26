@@ -8,7 +8,7 @@ pub use cache::{
     count_uncached_vibes, encode_or_get_cached_vibe, is_vibe_cached, params_key, params_sha256,
     VibeCache,
 };
-pub(crate) use files::decode_naidata;
+pub(crate) use files::{attach_cached_vibe_encodings, decode_naidata};
 pub use files::{
     embed_naidata, encoding_vibe, export_naiv4vibe, export_naiv4vibebundle, extract_naidata,
     image_vibe, import_naiv4vibe, import_naiv4vibebundle, import_vibes,

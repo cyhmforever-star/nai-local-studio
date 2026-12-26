@@ -1,14 +1,13 @@
 use crate::{
     archive::{
-        delete_archived_image_record, query_archived_images, read_indexed_png,
-        reindex_archive_directory, set_archived_image_starred,
+        archived_vibe_export_items, delete_archived_image_record, query_archived_images,
+        read_indexed_png, reindex_archive_directory, set_archived_image_starred,
     },
     db::StudioDb,
     domain::{
-        AccountState, ArchivedImage, BootstrapState, CharacterCard, CostEstimate,
-        EncodedVibePayload, GenerationRecipe, ModelId, QueueItem, ReverseImportResult, Snippet,
-        StudioSettings, TagSuggestion, TagWeightAdjustment, TokenStatus, VibeItem, Wildcard,
-        XySweepSpec,
+        AccountState, ArchivedImage, BootstrapState, CharacterCard, CostEstimate, GenerationRecipe,
+        ModelId, QueueItem, ReverseImportResult, Snippet, StudioSettings, TagSuggestion,
+        TagWeightAdjustment, TokenStatus, VibeItem, Wildcard, XySweepSpec,
     },
     error::{StudioError, StudioResult},
     gateway::NovelAiGateway,
@@ -26,13 +25,12 @@ use crate::{
     tags::{adjust_tag_weight, merge_tag_suggestions, search_offline_tags},
     vault::{redact_token, validate_token, CredentialVault},
     vibe::{
-        export_naiv4vibe, export_naiv4vibebundle, image_sha256, image_vibe, import_vibes,
-        is_vibe_cached, params_sha256,
+        attach_cached_vibe_encodings, embed_naidata, export_naiv4vibe, export_naiv4vibebundle,
+        image_vibe, import_vibes, is_vibe_cached,
     },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::{Mutex, RwLock};
-use rusqlite::params;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -429,13 +427,16 @@ impl StudioCore {
 
     pub fn export_vibe_bundle(
         &self,
-        vibes: Vec<VibeItem>,
+        mut vibes: Vec<VibeItem>,
         as_bundle: bool,
     ) -> StudioResult<String> {
         if vibes.is_empty() {
             return Err(StudioError::Validation(
                 "At least one Vibe is required to export".into(),
             ));
+        }
+        for vibe in &mut vibes {
+            attach_cached_vibe_encodings(self.db(), vibe)?;
         }
         let model = vibes
             .iter()
@@ -450,6 +451,23 @@ impl StudioCore {
         };
         String::from_utf8(bytes)
             .map_err(|_| StudioError::Validation("Exported Vibe JSON is not valid UTF-8".into()))
+    }
+
+    /// Whether this indexed recipe has a reusable vector for every active
+    /// V4.5 Vibe. Export separately verifies the indexed file on disk.
+    pub fn can_export_archived_vibe_png(&self, id: &str) -> StudioResult<bool> {
+        Ok(archived_vibe_export_items(self.db(), id)?.is_some())
+    }
+
+    /// Explicit share copy: replace only `naidata`, with encoding-only Vibes.
+    /// Never rewrite the archive file or include reference images or masks
+    /// from the recipe. The original pixel stream and other chunks are kept.
+    pub fn export_archived_vibe_png(&self, id: &str) -> StudioResult<Vec<u8>> {
+        let (model, items) = archived_vibe_export_items(self.db(), id)?.ok_or_else(|| {
+            StudioError::Validation("Archived image has no complete active V4.5 Vibe set".into())
+        })?;
+        let bytes = read_indexed_png(self.db(), id)?;
+        embed_naidata(&bytes, &items, model)
     }
 
     pub fn reverse_import_image(&self, bytes_base64: String) -> StudioResult<ReverseImportResult> {
@@ -638,39 +656,4 @@ fn decode_base64_input(value: &str) -> StudioResult<Vec<u8>> {
         return Err(invalid());
     }
     Ok(bytes)
-}
-
-fn attach_cached_vibe_encodings(db: &StudioDb, vibe: &mut VibeItem) -> StudioResult<()> {
-    let Some(image_b64) = vibe.image_base64.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
-    let Ok(bytes) = decode_base64_input(image_b64) else {
-        return Ok(());
-    };
-    let img_sha = image_sha256(&bytes);
-    let p_sha = params_sha256(vibe.information_extracted, vibe.mask.as_deref());
-    let conn = db.connection();
-    let mut stmt = conn.prepare_cached(
-        "SELECT model, encoding FROM vibe_cache WHERE image_sha256=?1 AND params_sha256=?2",
-    )?;
-    let mut rows = stmt.query(params![img_sha, p_sha])?;
-    while let Some(row) = rows.next()? {
-        let model_str: String = row.get(0)?;
-        let encoding: String = row.get(1)?;
-        let Ok(model) = serde_json::from_value::<ModelId>(model_str.into()) else {
-            continue;
-        };
-        if !vibe
-            .encodings
-            .iter()
-            .any(|e| e.model == model && e.params_sha256 == p_sha)
-        {
-            vibe.encodings.push(EncodedVibePayload {
-                model,
-                params_sha256: p_sha.clone(),
-                encoding,
-            });
-        }
-    }
-    Ok(())
 }

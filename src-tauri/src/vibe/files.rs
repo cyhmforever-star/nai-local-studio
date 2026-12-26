@@ -2,9 +2,10 @@
 //! distinct from the digest of the raw source bytes used for paid caching.
 use super::{
     check_settings, decode_base64, default_information_extracted, image_sha256, invalid,
-    params_key, params_sha256,
+    matching_encoding, params_key, params_sha256,
 };
 use crate::{
+    db::StudioDb,
     domain::{EncodedVibePayload, ModelId, VibeItem},
     metadata::{embed_png_text_chunks, first_naidata},
     StudioResult,
@@ -13,12 +14,49 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
 use image::{codecs::jpeg::JpegEncoder, imageops, ImageReader, Rgb, RgbImage};
 use indexmap::IndexMap;
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Cursor;
 
 const SINGLE: &str = "novelai-vibe-transfer";
 const BUNDLE: &str = "novelai-vibe-transfer-bundle";
+
+/// Make existing paid encodings portable without a remote request or caching
+/// any user-imported vector as though it were a trusted encode-vibe response.
+pub(crate) fn attach_cached_vibe_encodings(db: &StudioDb, vibe: &mut VibeItem) -> StudioResult<()> {
+    let Some(bytes) = vibe
+        .image_base64
+        .as_deref()
+        .and_then(|image| decode_base64(image).ok())
+        .filter(|bytes| !bytes.is_empty())
+    else {
+        return Ok(());
+    };
+    let image = image_sha256(&bytes);
+    let local = params_sha256(vibe.information_extracted, vibe.mask.as_deref());
+    let portable = params_key(vibe.information_extracted, vibe.mask.as_deref());
+    let conn = db.connection();
+    let mut stmt = conn.prepare_cached(
+        "SELECT model, encoding FROM vibe_cache WHERE image_sha256=?1 AND params_sha256=?2",
+    )?;
+    let mut rows = stmt.query(params![image, local])?;
+    while let Some(row) = rows.next()? {
+        let Ok(Some(model)) = model_id(&row.get::<_, String>(0)?) else {
+            continue;
+        };
+        let encoding: String = row.get(1)?;
+        if check_encoding(&encoding).is_ok() && matching_encoding(vibe, model, &portable).is_none()
+        {
+            vibe.encodings.push(EncodedVibePayload {
+                model,
+                params_sha256: local.clone(),
+                encoding,
+            });
+        }
+    }
+    Ok(())
+}
 
 fn model_key(model: ModelId) -> StudioResult<&'static str> {
     match model {

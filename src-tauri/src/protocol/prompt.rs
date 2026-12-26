@@ -348,7 +348,7 @@ pub(super) fn resolve(
     let characters = resolve_characters(recipe, plan.model, rng, warnings)?;
     let quality = quality_tags(plan.model, plan.quality);
     let suffix = if plan.model.is_v5() && recipe.transparent {
-        ["background, transparent background", quality]
+        ["transparent background", quality]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()

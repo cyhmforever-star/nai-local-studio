@@ -10,20 +10,23 @@ use nai_studio::{
     db::StudioDb,
     domain::{
         AccountState, CharacterPosition, CharacterPrompt, EffortMode, EncodedVibePayload,
-        GenerationRecipe, ModelId, QualityTags, ResolvedPrompt, UcPreset,
+        GenerationRecipe, ModelId, PreciseRefType, PreciseReference, QualityTags, ResolvedPrompt,
+        UcPreset,
     },
     gateway::{FakeNovelAiGateway, GatewayCall, NovelAiGateway},
     metadata::{
         embed_png_text_chunks, embed_stealth_pngcomp, embed_stealth_pnginfo, extract_raw_metadata,
         model_from_source, reverse_import_from_bytes, STEALTH_MAX_PIXELS,
     },
+    protocol::compile_generation_request,
+    vault::MemoryCredentialVault,
     vibe::{
         count_uncached_vibes, embed_naidata, encode_or_get_cached_vibe, encoding_vibe,
         export_naiv4vibe, export_naiv4vibebundle, extract_naidata, image_sha256, image_vibe,
         import_naiv4vibe, import_naiv4vibebundle, import_vibes, is_vibe_cached,
         normalize_vibe_strengths, params_key, params_sha256, send_encode_vibe_http, VibeCache,
     },
-    StudioError, StudioResult,
+    StudioCore, StudioError, StudioResult,
 };
 use serde_json::{json, Value};
 use std::{
@@ -38,6 +41,385 @@ use tempfile::tempdir;
 use tokio::sync::Barrier;
 
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+#[test]
+fn v5_transparent_wire_tags_and_reverse_import_roundtrip() {
+    let png = sample_png_bytes(32, 32, 21);
+    for (tier, hint, suffix) in [
+        (QualityTags::None, 0, "transparent background"),
+        (
+            QualityTags::Standard,
+            1,
+            "transparent background, very aesthetic, masterpiece, no text",
+        ),
+        (
+            QualityTags::Light,
+            3,
+            "transparent background, very aesthetic, amazing quality, no text",
+        ),
+    ] {
+        for (base, wire) in [
+            ("", suffix.to_owned()),
+            ("city, background", format!("city, background, {suffix}")),
+            (
+                "transparent background",
+                format!("transparent background, {suffix}"),
+            ),
+            ("text: HELLO", format!("{suffix}text: HELLO")),
+            (
+                "text: poster, transparent background",
+                format!("{suffix}text: poster, transparent background"),
+            ),
+            (
+                "old no texttext: literal",
+                format!("old no texttext: literal, {suffix}"),
+            ),
+            (
+                "background, transparent backgroundtext: literal",
+                format!("background, transparent backgroundtext: literal, {suffix}"),
+            ),
+            (
+                "city, text: HELLO|sea",
+                format!("city,, {suffix} text: HELLO|sea"),
+            ),
+        ] {
+            let recipe = GenerationRecipe {
+                model: ModelId::V5Full,
+                seed: Some(123),
+                transparent: true,
+                quality_tags: tier,
+                prompt: base.into(),
+                ..GenerationRecipe::default()
+            };
+            let wire_prompt = compile_generation_request(&recipe).unwrap().resolved.prompt;
+            assert_eq!(wire_prompt, wire);
+            let bytes = embed_png_text_chunks(
+                &png,
+                &[(
+                    "Comment",
+                    &json!({
+                        "model": recipe.model,
+                        "prompt": wire_prompt,
+                        "tag_hint_qt": hint,
+                        "tag_hint_transparent_background": true,
+                        "seed": 123,
+                    })
+                    .to_string(),
+                )],
+            )
+            .unwrap();
+            let imported = reverse_import_from_bytes(&bytes, false).unwrap().recipe;
+            assert_eq!(imported.prompt, base);
+            assert_eq!(imported.quality_tags, tier);
+            assert!(imported.transparent);
+        }
+        for (wire, recovered) in [
+            (format!("background, {suffix}"), "background"),
+            (format!("city, background, {suffix}"), "city, background"),
+            (format!("background, {suffix}text: HELLO"), "text: HELLO"),
+        ] {
+            let bytes = embed_png_text_chunks(
+                &png,
+                &[(
+                    "Comment",
+                    &json!({
+                        "model": ModelId::V5Full,
+                        "prompt": wire,
+                        "tag_hint_qt": hint,
+                        "tag_hint_transparent_background": 1,
+                        "seed": 123,
+                    })
+                    .to_string(),
+                )],
+            )
+            .unwrap();
+            let imported = reverse_import_from_bytes(&bytes, false).unwrap().recipe;
+            assert_eq!(imported.prompt, recovered);
+            assert_eq!(imported.quality_tags, tier);
+            assert!(imported.transparent);
+        }
+    }
+    let transparent_user_tags = "background, transparent background";
+    let bytes = embed_png_text_chunks(
+        &png,
+        &[(
+            "Comment",
+            &json!({
+                "model": ModelId::V5Full,
+                "prompt": transparent_user_tags,
+                "tag_hint_qt": 0,
+            })
+            .to_string(),
+        )],
+    )
+    .unwrap();
+    let imported = reverse_import_from_bytes(&bytes, false).unwrap().recipe;
+    assert_eq!(imported.prompt, transparent_user_tags);
+    assert!(!imported.transparent);
+}
+
+#[tokio::test]
+async fn paid_vibe_cache_follows_archive_and_explicit_bundle_export() {
+    let dir = tempdir().unwrap();
+    let archive_dir = dir.path().join("archive");
+    let db_path = dir.path().join("archive.sqlite");
+    let db = StudioDb::open(&db_path).unwrap();
+    let gateway = Arc::new(FakeNovelAiGateway::default());
+    let model = ModelId::V45Full;
+    let mut vibe = image_vibe("Local style".into(), model, &sample_png_bytes(32, 32, 10)).unwrap();
+    vibe.mask = Some(STANDARD.encode(b"private mask"));
+    let encoding = STANDARD.encode(b"paid active vector");
+    gateway.set_vibe(Ok(EncodedVibePayload {
+        model,
+        params_sha256: String::new(),
+        encoding: encoding.clone(),
+    }));
+    let paid = encode_or_get_cached_vibe(&db, gateway.as_ref(), "pst-fake-token", &vibe, model)
+        .await
+        .unwrap();
+    let png = embed_png_text_chunks(
+        &sample_png_bytes(32, 32, 22),
+        &[
+            ("Source", "NovelAI Diffusion V4.5 F3D95188"),
+            ("Comment", r#"{"prompt":"city","seed":32}"#),
+        ],
+    )
+    .unwrap();
+    let recipe = GenerationRecipe {
+        model,
+        vibes: vec![vibe.clone()],
+        ..GenerationRecipe::default()
+    };
+    let resolved = ResolvedPrompt {
+        prompt: "city".into(),
+        negative_prompt: "".into(),
+        seed: 32,
+        characters: vec![],
+    };
+    let archived =
+        archive_generated_png(&db, &archive_dir, &png, &recipe, &resolved, None).unwrap();
+    assert_eq!(archived.recipe.vibes[0].encodings, vec![paid]);
+    assert_eq!(archived.model_hash.as_deref(), Some("F3D95188"));
+    assert_eq!(fs::read(&archived.path).unwrap(), png);
+    assert_eq!(
+        query_archived_images(&db, Some("f3d95188"), None, None, false, 10, 0).unwrap()[0].id,
+        archived.id
+    );
+    let core = StudioCore::new(
+        db,
+        Arc::new(MemoryCredentialVault::default()),
+        gateway.clone(),
+    )
+    .unwrap();
+    let file = core.export_vibe_bundle(vec![vibe], false).unwrap();
+    let fresh = StudioDb::open(dir.path().join("fresh.sqlite")).unwrap();
+    let imported = import_naiv4vibe(file.as_bytes()).unwrap();
+    assert!(is_vibe_cached(&fresh, &imported, model).unwrap());
+    let shared = core.export_archived_vibe_png(&archived.id).unwrap();
+    let shared_vibes = core
+        .reverse_import_image(STANDARD.encode(shared))
+        .unwrap()
+        .recipe
+        .vibes;
+    assert!(is_vibe_cached(&fresh, &shared_vibes[0], model).unwrap());
+    assert_eq!(shared_vibes[0].encodings[0].encoding, encoding);
+    let reused =
+        encode_or_get_cached_vibe(&fresh, gateway.as_ref(), "pst-fake-token", &imported, model)
+            .await
+            .unwrap();
+    assert_eq!(reused.encoding, encoding);
+    assert_eq!(gateway.calls().len(), 1);
+}
+
+#[test]
+fn archived_share_png_replaces_naidata_with_active_vectors_only() {
+    let dir = tempdir().unwrap();
+    let db = StudioDb::in_memory().unwrap();
+    let archive_dir = dir.path().join("art");
+    let model = ModelId::V45Curated;
+    let other = ModelId::V45Full;
+    let rgba = sample_rgba(96, 96, 77);
+    let authored = json!({"model": model, "prompt": "city", "seed": 32,
+        "reference_image_multiple": ["active-masked", "active-encoding-only"]})
+    .to_string();
+    let source = "NovelAI Diffusion V4.5 1234ABCD";
+    let stealth_png = embed_stealth_pngcomp(
+        &rgba,
+        &json!({"Source": source, "Comment": authored}).to_string(),
+    )
+    .unwrap();
+    let mut active = image_vibe("Masked ref".into(), model, &sample_png_bytes(32, 32, 17)).unwrap();
+    active.mask = Some(STANDARD.encode(b"private mask"));
+    active.information_extracted = 0.8;
+    active.strength = 0.25;
+    active.encodings = vec![
+        EncodedVibePayload {
+            model,
+            params_sha256: params_sha256(0.8, active.mask.as_deref()),
+            encoding: "active-masked".into(),
+        },
+        EncodedVibePayload {
+            model: other,
+            params_sha256: params_sha256(0.8, active.mask.as_deref()),
+            encoding: "not-this-model".into(),
+        },
+        EncodedVibePayload {
+            model,
+            params_sha256: params_sha256(0.99, active.mask.as_deref()),
+            encoding: "not-this-parameter".into(),
+        },
+    ];
+    let existing = encoding_vibe(
+        "Portable ref".into(),
+        model,
+        "active-encoding-only",
+        0.7,
+        0.55,
+    )
+    .unwrap();
+    let mut disabled = encoding_vibe("Disabled".into(), model, "do-not-include", 0.8, 0.6).unwrap();
+    disabled.enabled = false;
+    let png = embed_png_text_chunks(
+        &stealth_png,
+        &[
+            ("Source", source),
+            ("Software", "NovelAI"),
+            ("Comment", &authored),
+        ],
+    )
+    .unwrap();
+    let png = embed_naidata(&png, std::slice::from_ref(&active), model).unwrap();
+    let recipe = GenerationRecipe {
+        model,
+        vibes: vec![active.clone(), disabled, existing],
+        ..GenerationRecipe::default()
+    };
+    let resolved = ResolvedPrompt {
+        prompt: "city".into(),
+        negative_prompt: "".into(),
+        seed: 32,
+        characters: vec![],
+    };
+    let archived = archive_generated_png(
+        &db,
+        &archive_dir,
+        &png,
+        &recipe,
+        &resolved,
+        Some("DEADBEEF"),
+    )
+    .unwrap();
+    assert_eq!(archived.model_hash.as_deref(), Some("1234ABCD"));
+    let stealth =
+        archive_generated_png(&db, &archive_dir, &stealth_png, &recipe, &resolved, None).unwrap();
+    assert_eq!(stealth.model_hash.as_deref(), Some("1234ABCD"));
+    let inactive = [
+        GenerationRecipe {
+            model: ModelId::V5Full,
+            ..recipe.clone()
+        },
+        GenerationRecipe {
+            precise_references: vec![PreciseReference {
+                image_base64: active.image_base64.clone().unwrap(),
+                kind: PreciseRefType::Style,
+                enabled: true,
+                strength: 0.7,
+                fidelity: 0.5,
+                prefer_same_outfit: false,
+            }],
+            ..recipe.clone()
+        },
+        GenerationRecipe {
+            vibes: vec![
+                image_vibe("Uncached".into(), model, &sample_png_bytes(32, 32, 9)).unwrap(),
+            ],
+            ..recipe
+        },
+    ];
+    let ids = inactive
+        .iter()
+        .map(|recipe| {
+            archive_generated_png(&db, &archive_dir, &png, recipe, &resolved, None)
+                .unwrap()
+                .id
+        })
+        .collect::<Vec<_>>();
+    let gateway = Arc::new(FakeNovelAiGateway::default());
+    let core = StudioCore::new(
+        db,
+        Arc::new(MemoryCredentialVault::default()),
+        gateway.clone(),
+    )
+    .unwrap();
+    assert!(core.can_export_archived_vibe_png(&archived.id).unwrap());
+    for id in ids {
+        assert!(!core.can_export_archived_vibe_png(&id).unwrap());
+        assert!(matches!(
+            core.export_archived_vibe_png(&id),
+            Err(StudioError::Validation(_))
+        ));
+    }
+    assert!(matches!(
+        core.export_archived_vibe_png("unknown"),
+        Err(StudioError::NotFound(_))
+    ));
+    let share = core.export_archived_vibe_png(&archived.id).unwrap();
+    assert_eq!(fs::read(&archived.path).unwrap(), png);
+    assert_eq!(
+        strip_ancillary_png_chunks(&share),
+        strip_ancillary_png_chunks(&png)
+    );
+    assert_eq!(
+        reverse_import_from_bytes(&strip_ancillary_png_chunks(&share), false)
+            .unwrap()
+            .source,
+        source,
+    );
+    let mut fields = extract_raw_metadata(&share).unwrap();
+    let data = STANDARD.decode(fields.remove("naidata").unwrap()).unwrap();
+    let mut original = extract_raw_metadata(&png).unwrap();
+    original.remove("naidata");
+    assert_eq!(fields, original);
+    let doc: Value = serde_json::from_slice(&data).unwrap();
+    let entries = doc["vibes"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry["type"], "encoding");
+        assert!(entry.get("image").is_none());
+        assert!(entry.get("thumbnail").is_none());
+        assert!(entry["importInfo"].get("mask").is_none());
+        let encodings = entry["encodings"].as_object().unwrap();
+        assert_eq!(encodings.len(), 1);
+        let variant = &encodings["v4-5curated"]["unknown"];
+        assert!(variant.get("params").is_none());
+    }
+    let restored = core.reverse_import_image(STANDARD.encode(&share)).unwrap();
+    assert_eq!(restored.recipe.prompt, "city");
+    let vibes = restored.recipe.vibes;
+    assert_eq!(vibes.len(), 2);
+    assert_eq!(vibes[0].strength, 0.25);
+    assert_eq!(vibes[0].information_extracted, 0.8);
+    assert_eq!(vibes[0].encodings[0].encoding, "active-masked");
+    assert_eq!(vibes[1].encodings[0].encoding, "active-encoding-only");
+    let fresh = StudioDb::in_memory().unwrap();
+    assert_eq!(count_uncached_vibes(&fresh, &vibes, model).unwrap(), 0);
+    let card = embed_naidata(&sample_png_bytes(96, 96, 87), &vibes, model).unwrap();
+    let err = core
+        .reverse_import_image(STANDARD.encode(&card))
+        .unwrap_err();
+    assert_eq!(serde_json::to_value(err).unwrap()["code"], "NoMetadata");
+    assert_eq!(
+        core.import_vibe_file(STANDARD.encode(&card), "vibe.png".into())
+            .unwrap(),
+        vibes
+    );
+    assert!(gateway.calls().is_empty());
+    fs::write(&archived.path, sample_png_bytes(96, 96, 92)).unwrap();
+    assert!(matches!(
+        core.export_archived_vibe_png(&archived.id),
+        Err(StudioError::Validation(_))
+    ));
+}
 
 fn sample_rgba(width: u32, height: u32, seed_byte: u8) -> RgbaImage {
     RgbaImage::from_fn(width, height, |x, y| {

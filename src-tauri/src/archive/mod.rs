@@ -1,9 +1,11 @@
 //! Verbatim PNG persistence and a rebuildable, searchable SQLite gallery.
 use crate::{
     db::StudioDb,
-    domain::{ArchivedImage, GenerationRecipe, ModelId, ResolvedPrompt},
-    metadata::{png_dimensions, read_record},
-    vibe::image_sha256,
+    domain::{ArchivedImage, GenerationRecipe, ModelId, ResolvedPrompt, VibeItem},
+    metadata::{png_dimensions, png_model_hash, read_record, source_model_hash},
+    vibe::{
+        attach_cached_vibe_encodings, encoding_vibe, image_sha256, matching_encoding, params_key,
+    },
     StudioError, StudioResult,
 };
 use chrono::Local;
@@ -168,17 +170,23 @@ pub(crate) fn archive_png_as(
         return Err(error.into());
     }
     drop(file);
+    let mut archived_recipe = recipe.clone();
+    if has_archive_vibes(model, recipe, resolved) {
+        for vibe in archived_recipe.vibes.iter_mut().filter(|v| v.enabled) {
+            attach_cached_vibe_encodings(db, vibe)?;
+        }
+    }
     let image = ArchivedImage {
         id,
         path: db_path(&path)?.into(),
         model,
-        model_hash: model_hash.map(str::to_owned),
+        model_hash: png_model_hash(png_bytes).or_else(|| model_hash.map(str::to_owned)),
         seed: resolved.seed,
         width,
         height,
         tags: tags(recipe, resolved),
         starred: false,
-        recipe: recipe.clone(),
+        recipe: archived_recipe,
         resolved: resolved.clone(),
         created_at: now.timestamp(),
     };
@@ -186,6 +194,57 @@ pub(crate) fn archive_png_as(
         return Err(StudioError::Database);
     }
     Ok(image)
+}
+
+fn has_archive_vibes(model: ModelId, recipe: &GenerationRecipe, resolved: &ResolvedPrompt) -> bool {
+    if model.is_v5() || recipe.precise_references.iter().any(|r| r.enabled) {
+        return false;
+    }
+    // A local XY sheet is not a generation with the sweep's base Vibes.
+    let grid = if recipe.prompt.trim().is_empty() {
+        resolved.prompt == "xy-grid"
+    } else {
+        resolved.prompt.strip_prefix("xy-grid, ") == Some(recipe.prompt.trim())
+    };
+    !grid && recipe.vibes.iter().any(|v| v.enabled)
+}
+
+pub(crate) fn archived_vibe_export_items(
+    db: &StudioDb,
+    id: &str,
+) -> StudioResult<Option<(ModelId, Vec<VibeItem>)>> {
+    let archived = db
+        .connection()
+        .query_row("SELECT * FROM archived_images WHERE id=?1", [id], from_row)
+        .optional()?
+        .ok_or_else(missing)?;
+    let model = archived.model;
+    if !has_archive_vibes(model, &archived.recipe, &archived.resolved) {
+        return Ok(None);
+    }
+    let mut items = Vec::new();
+    for mut vibe in archived.recipe.vibes.into_iter().filter(|v| v.enabled) {
+        let portable = params_key(vibe.information_extracted, vibe.mask.as_deref());
+        if matching_encoding(&vibe, model, &portable).is_none() {
+            // An image archived before recipes carried cache data can still
+            // use its exact local encoding if present.
+            attach_cached_vibe_encodings(db, &mut vibe)?;
+        }
+        let Some(entry) = matching_encoding(&vibe, model, &portable) else {
+            return Ok(None); // refuse a silently incomplete share copy
+        };
+        let Ok(item) = encoding_vibe(
+            vibe.name.clone(),
+            model,
+            &entry.encoding,
+            vibe.information_extracted,
+            vibe.strength,
+        ) else {
+            return Ok(None);
+        };
+        items.push(item);
+    }
+    Ok(Some((model, items)))
 }
 
 fn json_field<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
@@ -473,12 +532,7 @@ pub fn reindex_archive_directory(db: &StudioDb, archive_dir: &Path) -> StudioRes
         let Ok((record, resolved)) = read_record(&bytes, false) else {
             continue;
         };
-        let model_hash = record
-            .source
-            .split_whitespace()
-            .last()
-            .filter(|hash| hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_owned);
+        let model_hash = source_model_hash(&record.source).map(str::to_owned);
         let created_at = file
             .metadata()
             .and_then(|m| m.modified())
