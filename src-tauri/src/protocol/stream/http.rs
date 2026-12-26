@@ -1,12 +1,17 @@
 use super::{decode_zip_response, MsgpackStreamDecoder, MAX_RESPONSE};
 use crate::{
-    domain::GeneratedArtifact, gateway::PreviewCallback, vault::validate_token, StudioError,
-    StudioResult,
+    domain::GeneratedArtifact,
+    gateway::{GenerationResponse, PreviewCallback},
+    vault::validate_token,
+    StudioError, StudioResult,
 };
 use rand::{distributions::Alphanumeric, Rng};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use std::time::Duration;
+
+#[path = "zip_prefix.rs"]
+mod zip_prefix;
 
 const IMAGE_API: &str = "https://image.novelai.net/ai";
 
@@ -25,15 +30,9 @@ pub async fn send_generate_http(
     stream_previews: bool,
     on_preview: PreviewCallback,
 ) -> StudioResult<GeneratedArtifact> {
-    send_generate_http_at(
-        IMAGE_API,
-        client,
-        token,
-        request,
-        stream_previews,
-        on_preview,
-    )
-    .await
+    GenerationResponse::send(client, token, request, stream_previews, on_preview)
+        .await
+        .map(|response| response.artifact)
 }
 
 fn ambiguous() -> StudioError {
@@ -45,15 +44,51 @@ pub async fn send_generate_http_at(
     root: &str,
     client: &Client,
     token: &str,
+    request: Value,
+    stream: bool,
+    on_preview: PreviewCallback,
+) -> StudioResult<GeneratedArtifact> {
+    GenerationResponse::send_at(root, client, token, request, stream, on_preview)
+        .await
+        .map(|response| response.artifact)
+}
+
+impl GenerationResponse {
+    pub(crate) async fn send(
+        client: &Client,
+        token: &str,
+        request: Value,
+        stream: bool,
+        on_preview: PreviewCallback,
+    ) -> StudioResult<Self> {
+        Self::send_at(IMAGE_API, client, token, request, stream, on_preview).await
+    }
+
+    #[doc(hidden)]
+    pub async fn send_at(
+        root: &str,
+        client: &Client,
+        token: &str,
+        request: Value,
+        stream: bool,
+        on_preview: PreviewCallback,
+    ) -> StudioResult<Self> {
+        send_response(root, client, token, request, stream, on_preview).await
+    }
+}
+
+async fn send_response(
+    root: &str,
+    client: &Client,
+    token: &str,
     mut request: Value,
     mut stream: bool,
     on_preview: PreviewCallback,
-) -> StudioResult<GeneratedArtifact> {
+) -> StudioResult<GenerationResponse> {
     validate_token(token)?;
     let id = generate_correlation_id();
     let initiated = chrono::Utc::now().timestamp_millis();
     let steps = request["parameters"]["steps"].as_u64().unwrap_or(0) as u32;
-    let expected = request["parameters"]["n_samples"].as_u64();
     loop {
         let parameters = request
             .get_mut("parameters")
@@ -104,7 +139,16 @@ pub async fn send_generate_http_at(
         }
         let mut decoder = MsgpackStreamDecoder::with_total_steps(steps);
         let mut zip = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ambiguous())? {
+        let mut interrupted = false;
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    interrupted = true;
+                    break;
+                }
+            };
             if stream {
                 decoder.feed(&chunk, &on_preview).map_err(|_| ambiguous())?;
             } else {
@@ -114,15 +158,35 @@ pub async fn send_generate_http_at(
                 zip.extend_from_slice(&chunk);
             }
         }
-        let images = if stream {
-            decoder.finish()
+        let images = if stream && !decoder.pending.is_empty() {
+            // `feed` already rejected complete invalid frames. Drop only the
+            // incomplete tail: final images in this map have passed PNG checks.
+            // A short length prefix still has to be a possible bounded length.
+            if decoder.pending.len() < 4 && !matches!(decoder.pending[0], 0x80..=0x8f | 0xde | 0xdf)
+            {
+                let mut prefix = [0; 4];
+                prefix[..decoder.pending.len()].copy_from_slice(&decoder.pending);
+                if u32::from_be_bytes(prefix) as usize > super::MAX_FRAME {
+                    return Err(ambiguous());
+                }
+            }
+            interrupted = true;
+            decoder.images.into_values().collect()
+        } else if stream {
+            decoder.finish().map_err(|_| ambiguous())?
+        } else if interrupted {
+            zip_prefix::decode_interrupted_zip(&zip).map_err(|_| ambiguous())?
         } else {
-            decode_zip_response(&zip)
-        }
-        .map_err(|_| ambiguous())?;
-        if expected.is_some_and(|n| n != images.len() as u64) {
+            decode_zip_response(&zip).map_err(|_| ambiguous())?
+        };
+        if images.is_empty() {
             return Err(ambiguous());
         }
-        return Ok(GeneratedArtifact { images });
+        // The queue stages every validated image before settling a count
+        // mismatch. An ambiguous error here would instead offer a paid retry.
+        return Ok(GenerationResponse {
+            artifact: GeneratedArtifact { images },
+            interrupted,
+        });
     }
 }

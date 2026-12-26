@@ -18,6 +18,12 @@ use std::{sync::Arc, time::Duration};
 
 pub type PreviewCallback = Arc<dyn Fn(DenoisingFrame) + Send + Sync>;
 
+pub struct GenerationResponse {
+    pub artifact: GeneratedArtifact,
+    /// HTTP body or generation framing stopped before a clean end.
+    pub interrupted: bool,
+}
+
 #[async_trait]
 pub trait NovelAiGateway: Send + Sync {
     async fn fetch_account_state(&self, token: &str) -> StudioResult<AccountState>;
@@ -32,6 +38,22 @@ pub trait NovelAiGateway: Send + Sync {
         _on_preview: PreviewCallback,
     ) -> StudioResult<GeneratedArtifact> {
         Err(StudioError::NotImplemented("generate_image"))
+    }
+
+    async fn generate_image_with_status(
+        &self,
+        token: &str,
+        request: Value,
+        stream_previews: bool,
+        on_preview: PreviewCallback,
+    ) -> StudioResult<GenerationResponse> {
+        let artifact = self
+            .generate_image(token, request, stream_previews, on_preview)
+            .await?;
+        Ok(GenerationResponse {
+            artifact,
+            interrupted: false,
+        })
     }
 
     async fn encode_vibe(
@@ -119,15 +141,19 @@ impl NovelAiGateway for HttpNovelAiGateway {
         stream_previews: bool,
         on_preview: PreviewCallback,
     ) -> StudioResult<GeneratedArtifact> {
-        validate_token(token)?;
-        crate::protocol::send_generate_http(
-            &self.client,
-            token,
-            request,
-            stream_previews,
-            on_preview,
-        )
-        .await
+        self.generate_image_with_status(token, request, stream_previews, on_preview)
+            .await
+            .map(|response| response.artifact)
+    }
+
+    async fn generate_image_with_status(
+        &self,
+        token: &str,
+        request: Value,
+        stream_previews: bool,
+        on_preview: PreviewCallback,
+    ) -> StudioResult<GenerationResponse> {
+        GenerationResponse::send(&self.client, token, request, stream_previews, on_preview).await
     }
 
     async fn encode_vibe(

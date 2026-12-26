@@ -298,7 +298,7 @@ async fn generate_and_stage(
     core: &StudioCore,
     item: &mut QueueItem,
     scope: Uuid,
-) -> Result<(PathBuf, ModelId, usize), Failure> {
+) -> Result<(PathBuf, ModelId, usize, bool), Failure> {
     let token = core.require_token()?;
     let archive_dir = core
         .writable_archive_dir()
@@ -367,14 +367,18 @@ async fn generate_and_stage(
     let preview: PreviewCallback = Arc::new(move |frame| sink.emit_denoising_frame(frame));
     let stream = core.settings().stream_previews;
     archive_recovery::begin(core.db(), &item.id, compiled.effective_model)?;
-    let artifact = request
+    let response = request
         .send(false, || {
-            core.gateway()
-                .generate_image(&token, compiled.request.clone(), stream, preview.clone())
+            core.gateway().generate_image_with_status(
+                &token,
+                compiled.request.clone(),
+                stream,
+                preview.clone(),
+            )
         })
         .await;
-    let artifact = match artifact {
-        Ok(artifact) => artifact,
+    let response = match response {
+        Ok(response) => response,
         Err(failure) => {
             archive_recovery::forget_failed_request(core.db(), &item.id)
                 .map_err(|_| Failure::uncertain(UNAVAILABLE, true))?;
@@ -382,9 +386,14 @@ async fn generate_and_stage(
         }
     };
     // A response already received must be staged even if cancellation raced it.
-    archive_recovery::stage(core.db(), &item.id, &artifact.images)
+    archive_recovery::stage(core.db(), &item.id, &response.artifact.images)
         .map_err(|err| Failure::uncertain(format!("{UNAVAILABLE} 本地暂存失败：{err}"), true))?;
-    Ok((archive_dir, compiled.effective_model, artifact.images.len()))
+    Ok((
+        archive_dir,
+        compiled.effective_model,
+        response.artifact.images.len(),
+        response.interrupted,
+    ))
 }
 
 async fn execute(
@@ -393,12 +402,12 @@ async fn execute(
     scope: Uuid,
     job: Option<ArchiveJob>,
 ) -> Result<bool, Failure> {
-    let (dir, model, count) = match job {
-        Some(ArchiveJob::Received { model, count }) => (None, model, count),
+    let (dir, model, count, interrupted) = match job {
+        Some(ArchiveJob::Received { model, count }) => (None, model, count, false),
         Some(ArchiveJob::Attempted) => return Err(Failure::uncertain(UNAVAILABLE, true)),
         None => {
-            let (dir, model, count) = generate_and_stage(core, item, scope).await?;
-            (Some(dir), model, count)
+            let (dir, model, count, interrupted) = generate_and_stage(core, item, scope).await?;
+            (Some(dir), model, count, interrupted)
         }
     };
     if count == 0 {
@@ -412,9 +421,11 @@ async fn execute(
     let wrong_count = count != item.recipe.n_samples as usize;
     if wrong_count {
         item.error = Some("返回图片数量与请求不符，已保留收到的全部图片。请核对余额。".into());
+    } else if interrupted {
+        item.error = Some("生成响应在结束前中断，已保留收到的全部图片。请核对余额。".into());
     }
     finish_xy_cell(core, dir.as_deref(), item)?;
-    Ok(wrong_count)
+    Ok(wrong_count || interrupted)
 }
 
 /// Also called after a locally retried cell archive succeeds. Never use a
