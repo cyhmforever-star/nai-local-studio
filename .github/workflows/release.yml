@@ -22,6 +22,7 @@ jobs:
       contents: read
     outputs:
       verified: ${{ steps.gate.outputs.verified }}
+      version: ${{ steps.gate.outputs.version }}
     steps:
       - name: Manual runs only produce ordinary installers, even on tags
         if: github.event_name == 'workflow_dispatch'
@@ -48,6 +49,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python -B scripts/release.py authorize
+          # authorize matched this exact vX.Y.Z tag to all four committed manifests.
+          echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
           echo 'verified=true' >> "$GITHUB_OUTPUT"
 
   bundle:
@@ -138,37 +141,68 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/nai-tauri-package
         run: pnpm tauri build --ci --no-bundle --target ${{ matrix.target }} -- --locked
 
-      # Updater signatures are separate from the macOS ad-hoc resource seal.
-      - name: Manual build without updater packages or private key
-        if: github.event_name == 'workflow_dispatch'
+      # Keep native bundle-type patching and the macOS ad-hoc resource seal enabled.
+      - name: Bundle ordinary installers without updater signing credentials
         shell: bash
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/nai-tauri-package
-        run: >-
-          pnpm tauri bundle --ci --target ${{ matrix.target }} --bundles "${{ matrix.bundles }}"
-          --config '{"bundle":{"createUpdaterArtifacts":false}}'
+        run: |
+          cli_version=$(node node_modules/@tauri-apps/cli/tauri.js --version)
+          [[ ${cli_version%$'\r'} == 'tauri-cli 2.13.1' ]] || exit 1
+          node node_modules/@tauri-apps/cli/tauri.js bundle --ci --target "${{ matrix.target }}" \
+            --bundles "${{ matrix.bundles }}" --config '{"bundle":{"createUpdaterArtifacts":false}}' \
+            2>&1 | tee "$RUNNER_TEMP/tauri-bundle.log"
+          # A failed type patch is only a warning in Tauri, but could route MSI users to NSIS.
+          if [[ $RUNNER_OS == Windows ]]; then
+            grep -Fq 'with bundle type information: nsis' "$RUNNER_TEMP/tauri-bundle.log"
+            grep -Fq 'with bundle type information: msi' "$RUNNER_TEMP/tauri-bundle.log"
+            if grep -Fq 'Failed to add bundler type' "$RUNNER_TEMP/tauri-bundle.log"; then exit 1; fi
+          fi
 
-      - name: Bundle and sign version-bound Tauri updater packages
+      - name: Archive the sealed macOS app and verify the extracted resource seal
+        if: runner.os == 'macOS' && github.event_name == 'push' && needs.authorize.outputs.verified == 'true'
+        shell: bash
+        working-directory: ${{ runner.temp }}/nai-tauri-package/${{ matrix.target }}/release/bundle/macos
+        run: |
+          app='NAI Local Studio.app'
+          [[ -d "$app" && ! -L "$app" ]] || exit 1
+          COPYFILE_DISABLE=1 /usr/bin/tar -czf "$app.tar.gz" "$app"
+          check=$(mktemp -d)
+          /usr/bin/tar -xzf "$app.tar.gz" -C "$check"
+          /usr/bin/codesign --verify --deep --strict "$check/$app"
+
+      - name: Sign only the original version-bound Tauri updater packages
         if: >-
           github.event_name == 'push' && github.ref_type == 'tag' &&
           github.repository == 'cyhmforever-star/nai-local-studio' && needs.authorize.outputs.verified == 'true'
         shell: bash
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/nai-tauri-package
+          BASH_ENV: ''
+          MSYS2_ENV_CONV_EXCL: TAURI_SIGNING_PRIVATE_KEY;TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          APP_VERSION: ${{ needs.authorize.outputs.version }}
+          BUNDLE_DIR: ${{ runner.temp }}/nai-tauri-package/${{ matrix.target }}/release/bundle
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set +x
-          unset NODE_OPTIONS NODE_PATH
-          # Accept only inline Tauri keys, never file paths. Empty passwords are supported.
+          unset NODE_OPTIONS NODE_PATH NAPI_RS_NATIVE_LIBRARY_PATH TAURI_SIGNING_PRIVATE_KEY_PATH
+          unset TAURI_PRIVATE_KEY TAURI_PRIVATE_KEY_PATH TAURI_PRIVATE_KEY_PASSWORD
+          [[ $APP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $GITHUB_REF == "refs/tags/v$APP_VERSION" ]] || exit 1
           if [[ ! "$TAURI_SIGNING_PRIVATE_KEY" =~ ^dW50cnVzdGVkIGNvbW1lbnQ6I[A-Za-z0-9+/]{200,}={0,2}$ ]]; then
             echo 'Missing or invalid updater signing key' >&2; exit 1
           fi
-          # Invoke the locked CLI directly, without package-manager lifecycle hooks or logs.
-          node node_modules/@tauri-apps/cli/tauri.js bundle --ci --target ${{ matrix.target }} \
-            --bundles "${{ matrix.bundles }}" >/dev/null 2>&1 || {
-              echo 'Tauri bundling or updater signing failed' >&2; exit 1
-            }
+          case "$RUNNER_OS" in
+            macOS) files=("macos/NAI Local Studio.app.tar.gz") ;;
+            Windows) files=("nsis/NAI Local Studio_${APP_VERSION}_x64-setup.exe"
+                            "msi/NAI Local Studio_${APP_VERSION}_x64_en-US.msi") ;;
+            *) exit 1 ;;
+          esac
+          for file in "${files[@]}"; do
+            path="$BUNDLE_DIR/$file"
+            [[ -f "$path" && -s "$path" && ! -L "$path" && ! -e "$path.sig" && ! -L "$path.sig" ]] || exit 1
+            node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$APP_VERSION" "$path" \
+              </dev/null >/dev/null 2>&1 || { echo 'Updater signing failed' >&2; exit 1; }
+          done
 
       - name: Stage the exact Tauri installers for this platform
         shell: bash

@@ -383,14 +383,66 @@ class PolicyTests(unittest.TestCase):
                 if line.strip().startswith("uses:"):
                     self.assertRegex(line, r"uses: [\w/-]+@[a-f0-9]{40} \#")
             self.assertLess(text.index("actions/setup-node@"), text.index("scripts/test_release.py"))
-        signed = [step for step in text.split("      - name: ") if "secrets." in step]
+            if file == "ci.yml":
+                self.assertNotIn("secrets.", text)
+        steps = text.split("      - name: ")
+        signed = [step for step in steps if "secrets." in step]
         self.assertEqual(len(signed), 1)
+        self.assertEqual(text.count("secrets."), 2)
         for expected in ("github.event_name == 'push'", "github.ref_type == 'tag'", OFFICIAL,
-                         "needs.authorize.outputs.verified == 'true'", "tauri.js bundle --ci"):
+                         "needs.authorize.outputs.verified == 'true'", "APP_VERSION: ${{ needs.authorize.outputs.version }}",
+                         "TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}",
+                         "TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}"):
             self.assertIn(expected, signed[0])
-        self.assertNotIn("pnpm install", signed[0])
+        self.assertNotIn("workflow_dispatch", signed[0])
         self.assertIn("--no-bundle", text)
-        self.assertIn('"createUpdaterArtifacts":false', text)
+        bundle, = (step for step in steps if "tauri.js bundle --ci" in step)
+        self.assertIn('"createUpdaterArtifacts":false', bundle)
+        self.assertNotRegex(bundle, r"--no-(?:binary-patching|sign)|secrets\.")
+        archive, = (step for step in steps if "COPYFILE_DISABLE=1 /usr/bin/tar -czf" in step)
+        self.assertIn("github.event_name == 'push'", archive)
+        self.assertIn("codesign --verify --deep --strict", archive)
+        self.assertLess(steps.index(bundle), steps.index(archive))
+        self.assertLess(steps.index(archive), steps.index(signed[0]))
+        body = signed[0].split("        run: |\n", 1)[1]
+        self.assertIn('node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$APP_VERSION"', body)
+        self.assertNotRegex(body, r"\$\{\{|\b(?:pnpm|bundle|cargo|python|tar|codesign)\s|--private-key|--password")
+
+        # Exercise the actual Git Bash quoting and native Node boundary before pnpm install.
+        with tempfile.TemporaryDirectory(prefix="nai sign ") as tmp:
+            root = Path(tmp).resolve()
+            cli = root / "node_modules/@tauri-apps/cli/tauri.js"
+            cli.parent.mkdir(parents=True)
+            cli.write_text(r'''
+const fs = require('node:fs');
+if (!process.env.TAURI_SIGNING_PRIVATE_KEY || process.env.TAURI_SIGNING_PRIVATE_KEY_PATH) process.exit(2);
+fs.appendFileSync('calls', JSON.stringify(process.argv.slice(2)) + '\n');
+console.log('suppressed stdout'); console.error('suppressed stderr');
+''', encoding="ascii")
+            env = {k: v for k, v in os.environ.items() if k.upper() in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")}
+            directory = root / "bundle & $literal"
+            version = "1.2.34"
+            env.update({"APP_VERSION": version, "GITHUB_REF": f"refs/tags/v{version}", "BUNDLE_DIR": str(directory),
+                        "NODE_OPTIONS": "--invalid", "TAURI_SIGNING_PRIVATE_KEY_PATH": "forbidden",
+                        "TAURI_SIGNING_PRIVATE_KEY": "dW50cnVzdGVkIGNvbW1lbnQ6I" + "A" * 220,
+                        "TAURI_SIGNING_PRIVATE_KEY_PASSWORD": ""})
+            expected = []
+            command = [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", body]
+            for system, label in (("macOS", "macos-arm64"), ("Windows", "windows-x64")):
+                for path, name in release.sources(label, version, True).items():
+                    if name in release.UPDATES.values():
+                        target = directory / path
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(b"fixture")
+                        expected.append(["signer", "sign", "--app-version", version, target])
+                result = subprocess.run(command, cwd=root, env={**env, "RUNNER_OS": system}, capture_output=True)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+            # Failed [[ ... ]] alone does not abort macOS Bash 3.2, even with -e.
+            for invalid in ({"APP_VERSION": "1.2.35"}, {"BUNDLE_DIR": str(root)}, {"TAURI_SIGNING_PRIVATE_KEY": "file"}):
+                result = subprocess.run(command, cwd=root, env={**env, "RUNNER_OS": "macOS", **invalid}, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+            calls = [json.loads(line) for line in (root / "calls").read_text(encoding="utf-8").splitlines()]
+            self.assertCountEqual([[*args, Path(path)] for *args, path in calls], expected)
 
 
 # The private key never leaves this single Node process. Only the public box and detached
