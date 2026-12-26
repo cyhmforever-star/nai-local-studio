@@ -1,242 +1,143 @@
 #!/usr/bin/env bash
-# Safe, idempotent helper to verify repository hygiene, configure or validate
-# the GitHub `origin` remote, push `main` (and optional `v*` release tag), and
-# trigger `.github/workflows/release.yml` for cloud Windows (.exe/.msi) & macOS (.dmg) builds.
-
+# Publish a pinned local branch commit to the existing origin, optionally with a release tag.
 set -euo pipefail
+export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
 
-DRY_RUN=0
-ALLOW_DIRTY=0
-VISIBILITY="--private"
-REPO_SLUG=""
-BRANCH="main"
-RELEASE_TAG=""
-TRIGGER_RELEASE=0
+dry_run=0
+allow_dirty=0
+branch=main
+tag=''
+trigger=0
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/publish-github.sh [options]
 
-Options:
-  --dry-run, -n          Preview all checks and commands without mutating remotes, tags, or pushing
-  --repo <owner/name>    GitHub repository slug if `origin` must be created (default: <gh-user>/nai-local-studio)
-  --branch <name>        Branch to push (default: main)
-  --tag <vX.Y.Z>         Create (if absent) and push an annotated v* release tag (triggers GitHub Release)
-  --trigger-release      Dispatch `.github/workflows/release.yml` on <branch> to build Windows .exe/.msi artifacts
-  --public               Use `--public` instead of `--private` if creating a new GitHub repository
-  --private              Use `--private` if creating a new GitHub repository (default)
-  --allow-dirty          Proceed even if tracked working-tree modifications exist
+  --dry-run, -n          Offline local checks and preview only; no remote probe or gh required
+  --branch <name>        Local branch to push to the existing origin (default: main)
+  --tag <vX.Y.Z>         Push a stable version tag matching all manifests at the branch commit
+  --trigger-release      Dispatch a build-only release.yml run on the branch (requires gh)
+  --allow-dirty          Allow tracked changes; checks/push still use the committed branch SHA
   --help, -h             Show this help message
+
+Requires Python 3.11+ (set PYTHON=/path/to/python if needed) and Git.
 EOF
 }
 
+fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run|-n)
-      DRY_RUN=1
-      shift
-      ;;
-    --repo)
-      [[ $# -ge 2 ]] || { echo "Error: --repo requires <owner/name>" >&2; exit 2; }
-      REPO_SLUG="$2"
-      shift 2
-      ;;
-    --branch)
-      [[ $# -ge 2 ]] || { echo "Error: --branch requires <name>" >&2; exit 2; }
-      BRANCH="$2"
-      shift 2
-      ;;
+    --dry-run|-n) dry_run=1; shift ;;
+    --branch) [[ $# -ge 2 && -n "$2" ]] || fail 'Missing branch name'; branch=$2; shift 2 ;;
     --tag)
-      [[ $# -ge 2 ]] || { echo "Error: --tag requires <vX.Y.Z>" >&2; exit 2; }
-      if [[ "$2" != v* ]]; then
-        echo "Error: Release tag must start with 'v' (for example: v0.1.0)" >&2
-        exit 2
-      fi
-      RELEASE_TAG="$2"
-      shift 2
-      ;;
-    --trigger-release)
-      TRIGGER_RELEASE=1
-      shift
-      ;;
-    --public)
-      VISIBILITY="--public"
-      shift
-      ;;
-    --private)
-      VISIBILITY="--private"
-      shift
-      ;;
-    --allow-dirty)
-      ALLOW_DIRTY=1
-      shift
-      ;;
-    --help|-h)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Error: Unknown argument '$1'" >&2
-      usage >&2
-      exit 2
-      ;;
+      [[ $# -ge 2 && -z "$tag" && "$2" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Expected one release tag vX.Y.Z'
+      tag=$2; shift 2 ;;
+    --trigger-release) trigger=1; shift ;;
+    --allow-dirty) allow_dirty=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) fail 'Unknown argument (see --help)' ;;
   esac
 done
 
 run_cmd() {
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] '
-    printf '%q ' "$@"
-    printf '\n'
-  else
-    printf '+ '
-    printf '%q ' "$@"
-    printf '\n'
-    "$@"
-  fi
+  [[ "$dry_run" -eq 0 ]] || printf '[dry-run] '
+  printf '+ '
+  printf '%q ' "$@"
+  printf '\n'
+  if [[ "$dry_run" -eq 0 ]]; then "$@"; fi
 }
 
-redact_url() {
-  # Redact any embedded credentials in HTTPS remote URLs before printing.
-  sed -E 's#(https?://)[^/@]+@#\1<REDACTED>@#g'
-}
+cd "$(git rev-parse --show-toplevel)"
+branch_ref="refs/heads/$branch"
+git check-ref-format "$branch_ref" || fail 'Invalid branch name'
+commit=$(git rev-parse --verify --quiet "$branch_ref^{commit}") || fail 'Target local branch does not exist'
 
-redact_tokens() {
-  # Redact any NovelAI Persistent API Token values before printing diagnostics.
-  sed -E 's/pst-[A-Za-z0-9_-]{20,}/pst-<REDACTED>/g'
-}
+python=''
+if [[ -n "${PYTHON:-}" ]]; then candidates=("$PYTHON"); else candidates=(python3 python3.14 python3.13 python3.12 python3.11 python); fi
+for candidate in "${candidates[@]}"; do
+  if "$candidate" -B -c 'import tomllib' >/dev/null 2>&1; then python=$candidate; break; fi
+done
+[[ -n "$python" ]] || fail 'Python 3.11+ is required; set PYTHON to its executable'
+preflight=(preflight "$commit")
+if [[ -n "$tag" ]]; then preflight+=(--tag "$tag"); fi
+"$python" -B scripts/release.py "${preflight[@]}"
 
-REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-if [[ -z "$REPO_ROOT" ]]; then
-  echo "Error: Not inside a Git repository." >&2
-  exit 1
-fi
-cd "$REPO_ROOT"
-
-echo "==> Repository root: $REPO_ROOT"
-
-# 1. Recursive guard against tracking local handoff notes, environment dumps, or SQLite databases.
-FORBIDDEN_TRACKED="$(
-  git ls-files -- \
-    ':(glob)**/HANDOFF.md' \
-    ':(glob)**/.env' \
-    ':(glob)**/.env.*' \
-    ':(glob)**/*.sqlite' \
-    ':(glob)**/*.sqlite3' \
-    ':(glob)**/*.db' \
-    2>/dev/null || true
-)"
-if [[ -n "$FORBIDDEN_TRACKED" ]]; then
-  echo "Error: Refusing to publish because sensitive/local files are tracked in Git:" >&2
-  echo "$FORBIDDEN_TRACKED" >&2
-  exit 1
+# Disable optional index writes and external fsmonitor invocation even on a dirty tree.
+if [[ "$allow_dirty" -eq 0 ]]; then
+  tracked=$(git -c core.fsmonitor=false status --porcelain --untracked-files=no) || fail 'Could not verify worktree status'
+  [[ -z "$tracked" ]] || fail 'Tracked uncommitted changes; commit or stash them first (or pass --allow-dirty)'
 fi
 
-# 2. Scan tracked working-tree and staged index files (excluding test fixtures) for leaked NovelAI `pst-` tokens.
-TOKEN_PATTERN='pst-[A-Za-z0-9_-]{20,}'
-LEAKED_PST="$(
-  {
-    git grep -I -n -E "$TOKEN_PATTERN" -- . \
-      ':(exclude)src/__tests__/**' \
-      ':(exclude)src-tauri/tests/**' \
-      ':(exclude)**/*test*' \
-      2>/dev/null || true
-    git grep --cached -I -n -E "$TOKEN_PATTERN" -- . \
-      ':(exclude)src/__tests__/**' \
-      ':(exclude)src-tauri/tests/**' \
-      ':(exclude)**/*test*' \
-      2>/dev/null || true
-  } | sort -u
-)"
-if [[ -n "$LEAKED_PST" ]]; then
-  echo "Error: Refusing to publish because a NovelAI Persistent API Token (pst-...) was detected in tracked files:" >&2
-  printf '%s\n' "$LEAKED_PST" | redact_tokens >&2
-  exit 1
-fi
-
-TRACKED_CHANGES="$(git status --porcelain --untracked-files=no)"
-if [[ -n "$TRACKED_CHANGES" && "$ALLOW_DIRTY" -ne 1 ]]; then
-  echo "Error: Tracked uncommitted changes detected. Commit or stash them first (or pass --allow-dirty):" >&2
-  echo "$TRACKED_CHANGES" >&2
-  exit 1
-fi
-
-if ! git show-ref --verify --quiet "refs/heads/$BRANCH"; then
-  CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-  echo "Error: Local branch '$BRANCH' does not exist (current HEAD: '$CURRENT_BRANCH')." >&2
-  exit 1
-fi
-
-# Verify GitHub CLI installation & authentication when needed.
-HAS_GH=0
-if command -v gh >/dev/null 2>&1; then
-  HAS_GH=1
-fi
-
-ORIGIN_URL="$(git remote get-url origin 2>/dev/null || true)"
-if [[ -n "$ORIGIN_URL" ]]; then
-  SAFE_URL="$(printf '%s' "$ORIGIN_URL" | redact_url)"
-  echo "==> Verified existing 'origin' remote: $SAFE_URL"
-else
-  if [[ "$HAS_GH" -ne 1 ]]; then
-    echo "Error: No 'origin' remote configured and GitHub CLI ('gh') is not installed." >&2
-    exit 1
+local_tag=''
+remote_tag=''
+if [[ -n "$tag" ]]; then
+  tag_ref="refs/tags/$tag"
+  # for-each-ref exits successfully for absent refs, but propagates repository errors.
+  refs=$(git for-each-ref --format='%(objectname) %(refname)' "$tag_ref")
+  while read -r object ref; do
+    if [[ "$ref" == "$tag_ref" ]]; then local_tag=$object; fi
+  done <<< "$refs"
+  if [[ -n "$local_tag" && "$(git rev-parse --verify --quiet "$local_tag^{commit}")" != "$commit" ]]; then
+    fail 'Local release tag points to a different commit (or is not a commit tag)'
   fi
-  if [[ "$DRY_RUN" -ne 1 ]]; then
-    if ! gh auth status >/dev/null 2>&1; then
-      echo "Error: No 'origin' remote configured and GitHub CLI ('gh') is not authenticated. Run 'gh auth login' first." >&2
-      exit 1
-    fi
-    if [[ -z "$REPO_SLUG" ]]; then
-      GH_OWNER="$(gh api user --jq '.login' 2>/dev/null || true)"
-      if [[ -z "$GH_OWNER" ]]; then
-        echo "Error: Unable to resolve authenticated GitHub username via 'gh api user'. Pass '--repo <owner/name>' explicitly." >&2
-        exit 1
-      fi
-      REPO_SLUG="${GH_OWNER}/nai-local-studio"
-    fi
-  else
-    if [[ -z "$REPO_SLUG" ]]; then
-      GH_OWNER="$(gh api user --jq '.login' 2>/dev/null || true)"
-      if [[ -z "$GH_OWNER" ]]; then
-        GH_OWNER="<gh-user>"
-      fi
-      REPO_SLUG="${GH_OWNER}/nai-local-studio"
+fi
+
+if [[ "$dry_run" -eq 0 ]]; then
+  # ls-remote origin would use the fetch URL, not a possibly distinct push URL.
+  push_url=$(git remote get-url --push --all origin 2>/dev/null) || fail 'Configure an existing origin first'
+  [[ -n "$push_url" && "$push_url" != *$'\n'* ]] || fail 'origin must have exactly one push URL'
+  case "$push_url" in
+    http://*@*|https://*@*) fail 'Do not embed credentials in the origin URL' ;;
+  esac
+
+  if [[ -n "$tag" ]]; then
+    listing=$(git ls-remote --tags -- "$push_url" "$tag_ref" "$tag_ref^{}" 2>/dev/null) ||
+      fail 'Could not verify remote release tag; no changes made'
+    peeled=''
+    while IFS=$'\t' read -r object ref; do
+      case "$ref" in
+        "$tag_ref") remote_tag=$object ;;
+        "$tag_ref^{}") peeled=$object ;;
+        '') [[ -z "$object" ]] || fail 'Unexpected remote tag response' ;;
+        *) fail 'Unexpected remote tag response' ;;
+      esac
+    done <<< "$listing"
+    if [[ -n "$peeled" && -z "$remote_tag" ]]; then fail 'Unexpected remote tag response'; fi
+    if [[ -n "$remote_tag" && "${peeled:-$remote_tag}" != "$commit" ]]; then
+      fail 'Remote release tag points to a different commit; no changes made'
     fi
   fi
-  echo "==> No 'origin' remote found; creating GitHub repository '$REPO_SLUG' ($VISIBILITY)"
-  run_cmd gh repo create "$REPO_SLUG" "$VISIBILITY" --source=. --remote=origin
+
+  if [[ "$trigger" -eq 1 ]]; then
+    # Bind the dispatch to the same repository that will receive the branch.
+    github_url='^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$'
+    [[ "$push_url" =~ $github_url ]] || fail 'Cloud dispatch requires a github.com origin URL'
+    github_repo=${BASH_REMATCH[2]%.git}
+    command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1 ||
+      fail 'Cloud dispatch requires authenticated GitHub CLI (gh)'
+  fi
+elif [[ -n "$tag" ]]; then
+  echo '[dry-run] Remote tag not queried; real mode checks the origin push URL before making changes.'
 fi
 
-echo "==> Pushing branch '$BRANCH' to origin"
-run_cmd git push -u origin "$BRANCH"
-
-if [[ -n "$RELEASE_TAG" ]]; then
-  if git rev-parse -q --verify "refs/tags/$RELEASE_TAG" >/dev/null; then
-    echo "==> Tag '$RELEASE_TAG' already exists locally"
-  else
-    echo "==> Creating annotated tag '$RELEASE_TAG' on '$BRANCH'"
-    run_cmd git tag -a "$RELEASE_TAG" "$BRANCH" -m "NAI Local Studio $RELEASE_TAG"
+echo "==> Verified branch commit: $commit"
+push=(git push --atomic --no-force --no-follow-tags --recurse-submodules=no origin "$commit:$branch_ref")
+if [[ -n "$tag" && -z "$remote_tag" ]]; then
+  if [[ -z "$local_tag" ]]; then
+    run_cmd git tag -a -m "NAI Local Studio $tag" "$tag" "$commit"
   fi
-  echo "==> Pushing tag '$RELEASE_TAG' to origin (triggers release.yml GitHub Release)"
-  run_cmd git push origin "$RELEASE_TAG"
+  if [[ "$dry_run" -eq 0 ]]; then
+    local_tag=$(git rev-parse --verify "$tag_ref")
+    [[ "$(git rev-parse --verify "$local_tag^{commit}")" == "$commit" ]] || fail 'Local tag changed during preflight'
+  fi
+  # Pin the tag object just as the branch commit is pinned. Never rewrite an existing tag.
+  push+=("${local_tag:-$tag_ref}:$tag_ref")
+elif [[ -n "$remote_tag" ]]; then
+  echo '==> Remote tag already identifies this commit; leaving it unchanged.'
 fi
+run_cmd "${push[@]}"
 
-if [[ "$TRIGGER_RELEASE" -eq 1 ]]; then
-  if [[ "$HAS_GH" -ne 1 ]]; then
-    echo "Error: '--trigger-release' requires GitHub CLI ('gh') to be installed." >&2
-    exit 1
-  fi
-  if [[ "$DRY_RUN" -ne 1 ]]; then
-    if ! gh auth status >/dev/null 2>&1; then
-      echo "Error: '--trigger-release' requires an authenticated GitHub CLI session. Run 'gh auth login' first." >&2
-      exit 1
-    fi
-  fi
-  echo "==> Dispatching cloud installer workflow (release.yml) on ref '$BRANCH'"
-  run_cmd gh workflow run release.yml --ref "$BRANCH"
-  echo "==> Monitor cloud Windows (.exe/.msi) & macOS (.dmg) build runs with:"
-  echo "    gh run list --workflow=release.yml --limit 3"
+if [[ "$trigger" -eq 1 ]]; then
+  run_cmd gh workflow run release.yml --repo "${github_repo:-<origin-repository>}" --ref "$branch"
 fi
-
-echo "==> Done."

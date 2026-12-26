@@ -22,8 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-latest
-          - windows-latest
+          - macos-15
+          - windows-2025
 
     env:
       CARGO_TERM_COLOR: always
@@ -31,6 +31,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python for release checks
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run offline release script regression
+        shell: bash
+        run: python -B scripts/test_release.py
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -68,8 +79,8 @@ jobs:
 
       - name: Lint Rust targets with Clippy
         working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run offline Rust StudioCore test suites (0 Anlas spent)
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --locked
