@@ -1,17 +1,92 @@
 use crate::{
+    archive::{ArchiveDetails, ArchiveSummary},
     domain::{
         AccountState, ArchivedImage, BootstrapState, CharacterCard, CostEstimate, DenoisingFrame,
-        GenerationRecipe, ModelId, QueueItem, ReverseImportResult, Snippet, StudioSettings,
-        TagSuggestion, TagWeightAdjustment, TokenStatus, VibeItem, Wildcard, XySweepSpec,
+        GenerationRecipe, ModelId, QueueItem, QueueStatus, ReverseImportResult, Snippet,
+        StudioSettings, TagSuggestion, TagWeightAdjustment, TokenStatus, VibeItem, Wildcard,
+        XySweepSpec,
     },
     error::StudioError,
+    protocol::presets::GenerationPlan,
     queue::StudioEventSink,
     studio::StudioCore,
 };
 use tauri::{AppHandle, Emitter, State};
 
+/// Keep original conditioning images, masks and encoded vectors on the native side.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSummary {
+    id: String,
+    model: ModelId,
+    prompt: String,
+    status: QueueStatus,
+    estimated_anlas: u64,
+    error: Option<String>,
+    sweep_id: Option<String>,
+    archived_image_ids: Vec<String>,
+    created_at: i64,
+}
+
+fn summarize_queue(items: Vec<QueueItem>) -> Vec<QueueSummary> {
+    items
+        .into_iter()
+        .map(|item| QueueSummary {
+            id: item.id,
+            model: GenerationPlan::new(&item.recipe).map_or(item.recipe.model, |plan| plan.model),
+            prompt: item
+                .resolved
+                .as_ref()
+                .map_or(&item.recipe.prompt, |r| &r.prompt)
+                .chars()
+                .take(200)
+                .collect(),
+            status: item.status,
+            estimated_anlas: item.estimated_anlas,
+            error: item.error,
+            sweep_id: item.sweep_id,
+            archived_image_ids: item.archived_image_ids,
+            created_at: item.created_at,
+        })
+        .collect()
+}
+
+async fn blocking<T: Send + 'static>(
+    core: State<'_, StudioCore>,
+    job: impl FnOnce(StudioCore) -> Result<T, StudioError> + Send + 'static,
+) -> Result<T, StudioError> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || job(core))
+        .await
+        .map_err(|_| StudioError::Database)?
+}
+
 pub struct TauriEventSink {
     app: AppHandle,
+}
+
+#[cfg(test)]
+#[test]
+fn queue_payload_is_a_bounded_display_projection() {
+    let items = summarize_queue(vec![QueueItem {
+        id: "q".into(),
+        recipe: GenerationRecipe {
+            prompt: "画".repeat(2048),
+            negative_prompt: "private".repeat(2048),
+            ..Default::default()
+        },
+        status: QueueStatus::Pending,
+        resolved: None,
+        estimated_anlas: 4,
+        error: None,
+        sweep_id: None,
+        archived_image_ids: vec![],
+        created_at: 1,
+    }]);
+    let json = serde_json::to_string(&items).unwrap();
+    assert!(json.len() < 1024);
+    assert!(!json.contains("recipe") && !json.contains("private"));
+    assert_eq!(items[0].prompt.chars().count(), 200);
 }
 
 impl TauriEventSink {
@@ -30,7 +105,7 @@ impl StudioEventSink for TauriEventSink {
     }
 
     fn emit_queue(&self, items: Vec<QueueItem>) {
-        let _ = self.app.emit("QueueUpdated", items);
+        let _ = self.app.emit("QueueUpdated", summarize_queue(items));
     }
 
     fn emit_guardrail(&self, estimate: CostEstimate) {
@@ -38,7 +113,7 @@ impl StudioEventSink for TauriEventSink {
     }
 
     fn emit_archive_indexed(&self, image: ArchivedImage) {
-        let _ = self.app.emit("ArchiveIndexed", image);
+        let _ = self.app.emit("ArchiveIndexed", image.id);
     }
 }
 
@@ -106,8 +181,9 @@ pub fn enqueue_generation(
     recipe: GenerationRecipe,
     count: u32,
     allow_paid_spend_token: Option<String>,
-) -> Result<Vec<QueueItem>, StudioError> {
+) -> Result<Vec<QueueSummary>, StudioError> {
     core.enqueue_generation(recipe, count, allow_paid_spend_token)
+        .map(summarize_queue)
 }
 
 #[tauri::command(async)]
@@ -115,34 +191,36 @@ pub fn enqueue_xy_sweep(
     core: State<'_, StudioCore>,
     spec: XySweepSpec,
     allow_paid_spend_token: Option<String>,
-) -> Result<Vec<QueueItem>, StudioError> {
+) -> Result<Vec<QueueSummary>, StudioError> {
     core.enqueue_xy_sweep(spec, allow_paid_spend_token)
+        .map(summarize_queue)
 }
 
-#[tauri::command]
-pub fn list_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueItem>, StudioError> {
-    core.list_queue()
+#[tauri::command(async)]
+pub fn list_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueSummary>, StudioError> {
+    core.list_queue().map(summarize_queue)
 }
 
-#[tauri::command]
-pub fn pause_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueItem>, StudioError> {
-    core.pause_queue()
+#[tauri::command(async)]
+pub fn pause_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueSummary>, StudioError> {
+    core.pause_queue().map(summarize_queue)
 }
 
 #[tauri::command(async)]
 pub fn resume_queue(
     core: State<'_, StudioCore>,
     allow_paid_spend_token: Option<String>,
-) -> Result<Vec<QueueItem>, StudioError> {
+) -> Result<Vec<QueueSummary>, StudioError> {
     core.resume_queue(allow_paid_spend_token)
+        .map(summarize_queue)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cancel_queue_item(
     core: State<'_, StudioCore>,
     id: String,
-) -> Result<Vec<QueueItem>, StudioError> {
-    core.cancel_queue_item(&id)
+) -> Result<Vec<QueueSummary>, StudioError> {
+    core.cancel_queue_item(&id).map(summarize_queue)
 }
 
 #[tauri::command(async)]
@@ -150,21 +228,22 @@ pub fn retry_queue_item(
     core: State<'_, StudioCore>,
     id: String,
     allow_paid_spend_token: Option<String>,
-) -> Result<Vec<QueueItem>, StudioError> {
+) -> Result<Vec<QueueSummary>, StudioError> {
     core.retry_queue_item(&id, allow_paid_spend_token)
+        .map(summarize_queue)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_queue_item(
     core: State<'_, StudioCore>,
     id: String,
-) -> Result<Vec<QueueItem>, StudioError> {
-    core.remove_queue_item(&id)
+) -> Result<Vec<QueueSummary>, StudioError> {
+    core.remove_queue_item(&id).map(summarize_queue)
 }
 
-#[tauri::command]
-pub fn clear_finished_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueItem>, StudioError> {
-    core.clear_finished_queue()
+#[tauri::command(async)]
+pub fn clear_finished_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueSummary>, StudioError> {
+    core.clear_finished_queue().map(summarize_queue)
 }
 
 // -------------------------------------------------------------------------
@@ -212,8 +291,8 @@ pub fn reverse_import_image(
 // Local PNG Archive & Safe Image Reading
 // -------------------------------------------------------------------------
 
-#[tauri::command(async)]
-pub fn list_archived_images(
+#[tauri::command]
+pub async fn list_archived_images(
     core: State<'_, StudioCore>,
     search_query: Option<String>,
     tag: Option<String>,
@@ -221,39 +300,76 @@ pub fn list_archived_images(
     starred_only: bool,
     limit: usize,
     offset: usize,
-) -> Result<Vec<ArchivedImage>, StudioError> {
-    core.list_archived_images(search_query, tag, model, starred_only, limit, offset)
-}
-
-#[tauri::command(async)]
-pub fn read_archived_image_data_url(
-    core: State<'_, StudioCore>,
-    id: String,
-) -> Result<String, StudioError> {
-    core.read_archived_image_data_url(&id)
+) -> Result<Vec<ArchiveSummary>, StudioError> {
+    blocking(core, move |core| {
+        core.archive_summaries(
+            search_query.as_deref(),
+            tag.as_deref(),
+            model,
+            starred_only,
+            limit,
+            offset,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn toggle_archived_star(
+pub async fn read_archive_thumbnail(
+    core: State<'_, StudioCore>,
+    id: String,
+) -> Result<String, StudioError> {
+    blocking(core, move |core| core.archive_thumbnail(&id)).await
+}
+
+#[tauri::command]
+pub async fn get_archive_details(
+    core: State<'_, StudioCore>,
+    id: String,
+) -> Result<ArchiveDetails, StudioError> {
+    blocking(core, move |core| core.archive_details(&id)).await
+}
+
+#[tauri::command]
+pub async fn get_archived_recipe(
+    core: State<'_, StudioCore>,
+    id: String,
+) -> Result<GenerationRecipe, StudioError> {
+    blocking(core, move |core| core.archived_recipe(&id)).await
+}
+
+#[tauri::command]
+pub async fn read_archived_image_data_url(
+    core: State<'_, StudioCore>,
+    id: String,
+) -> Result<String, StudioError> {
+    blocking(core, move |core| core.read_archived_image_data_url(&id)).await
+}
+
+#[tauri::command]
+pub async fn toggle_archived_star(
     core: State<'_, StudioCore>,
     id: String,
     starred: bool,
-) -> Result<ArchivedImage, StudioError> {
-    core.toggle_archived_star(&id, starred)
+) -> Result<ArchiveSummary, StudioError> {
+    blocking(core, move |core| core.star_archive_summary(&id, starred)).await
 }
 
-#[tauri::command(async)]
-pub fn delete_archived_image(
+#[tauri::command]
+pub async fn delete_archived_image(
     core: State<'_, StudioCore>,
     id: String,
     delete_file: bool,
 ) -> Result<(), StudioError> {
-    core.delete_archived_image(&id, delete_file)
+    blocking(core, move |core| {
+        core.delete_archived_image(&id, delete_file)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn reindex_archive(core: State<'_, StudioCore>) -> Result<usize, StudioError> {
-    core.reindex_archive()
+#[tauri::command]
+pub async fn reindex_archive(core: State<'_, StudioCore>) -> Result<usize, StudioError> {
+    blocking(core, |core| core.reindex_archive()).await
 }
 
 // -------------------------------------------------------------------------

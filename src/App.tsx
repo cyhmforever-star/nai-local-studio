@@ -5,6 +5,7 @@ import {
   type ReverseImportNotice,
 } from './components/CenterStage'
 import { ALL_FIELDS, applyImport, readImport, type ReverseImportSelection } from './lib/importRecipe'
+import { useArchiveMedia } from './lib/useArchiveMedia'
 import { GalleryView } from './components/GalleryView'
 import { GuardrailModal } from './components/GuardrailModal'
 import { LeftInspector } from './components/LeftInspector'
@@ -24,14 +25,14 @@ import {
   MAX_REFERENCES,
 } from './lib/recipe'
 import type {
-  ArchivedImage,
+  ArchiveEntry,
   BootstrapState,
   CharacterCard,
   CharacterPrompt,
   CostEstimate,
   DenoisingFrame,
   GenerationRecipe,
-  QueueItem,
+  QueueRow,
   Snippet,
   StudioError,
   StudioSettings,
@@ -63,16 +64,16 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [batchCount, setBatchCount] = useState(1)
   const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null)
   const [estimateError, setEstimateError] = useState('')
-  const [queue, setQueue] = useState<QueueItem[]>([])
+  const [queue, setQueue] = useState<QueueRow[]>([])
   const [liveFrame, setLiveFrame] = useState<DenoisingFrame | null>(null)
   const [snippets, setSnippets] = useState<Snippet[]>([])
   const [characterCards, setCharacterCards] = useState<CharacterCard[]>([])
   const [wildcards, setWildcards] = useState<Wildcard[]>([])
   // Keep Workbench recent outputs isolated from Gallery filtered queries
-  const [archivedImages, setArchivedImages] = useState<ArchivedImage[]>([])
-  const [galleryImages, setGalleryImages] = useState<ArchivedImage[]>([])
+  const [archivedImages, setArchivedImages] = useState<ArchiveEntry[]>([])
+  const [galleryImages, setGalleryImages] = useState<ArchiveEntry[]>([])
   const [archiveRevision, setArchiveRevision] = useState(0)
-  const [imageUrls, setImageUrls] = useState<Record<string, string>>({})
+  const [mediaGeneration, setMediaGeneration] = useState(0)
   const [activeImageId, setActiveImageId] = useState<string | null>(null)
   const [importNotice, setImportNotice] = useState<ReverseImportNotice | null>(null)
   const [pendingGuardrail, setPendingGuardrail] = useState<PendingGuardrailAction | null>(null)
@@ -84,8 +85,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const dragDepthRef = useRef(0)
   const importing = useRef(false)
   const promptInserterRef = useRef<((token: string) => void) | null>(null)
-  const loadedUrlIdsRef = useRef<Set<string>>(new Set())
-  const inFlightUrlIdsRef = useRef(new Map<string, symbol>())
+  const restoreRevision = useRef(0)
   const importBackupRef = useRef<{
     before: GenerationRecipe
     imported: GenerationRecipe
@@ -104,49 +104,35 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
   }, [])
 
-  // Keep only the current gallery page and workbench recents resident. Discard
-  // late reads when a page is evicted or an image is removed from the index.
-  useEffect(() => {
-    if (view !== 'gallery' && galleryImages.length) setGalleryImages([])
-    const retained = new Set([...archivedImages, ...galleryImages].map((img) => img.id))
-    for (const id of inFlightUrlIdsRef.current.keys()) {
-      if (!retained.has(id)) inFlightUrlIdsRef.current.delete(id)
-    }
-    const evicted = [...loadedUrlIdsRef.current].filter((id) => !retained.has(id))
-    if (!evicted.length) return
-    for (const id of evicted) loadedUrlIdsRef.current.delete(id)
-    setImageUrls((previous) => {
-      const next = { ...previous }
-      for (const id of evicted) delete next[id]
-      return next
-    })
-  }, [archivedImages, galleryImages, view])
+  const archiveDir = state?.settings.archiveDir
+  const { thumbnails, inspections, ensureThumbnail, ensureImage } = useArchiveMedia(
+    client, archiveDir, mediaGeneration, archivedImages, galleryImages,
+  )
+  const activeImage = archivedImages.find((img) => img.id === activeImageId) ?? archivedImages[0] ?? null
+  const inspection = activeImage && inspections[activeImage.id]
 
-  // Deduplicate overlapping reads of the same full-resolution PNG.
-  const ensureImageUrl = useCallback((id: string) => {
-    if (!id || loadedUrlIdsRef.current.has(id) || inFlightUrlIdsRef.current.has(id)) {
-      return
-    }
-    const request = Symbol(id)
-    inFlightUrlIdsRef.current.set(id, request)
-    void client
-      .readArchivedImageDataUrl(id)
-      .then((dataUrl) => {
-        if (inFlightUrlIdsRef.current.get(id) !== request) return
-        inFlightUrlIdsRef.current.delete(id)
-        loadedUrlIdsRef.current.add(id)
-        setImageUrls((prev) => (prev[id] ? prev : { ...prev, [id]: dataUrl }))
-      })
-      .catch(() => {
-        if (inFlightUrlIdsRef.current.get(id) === request) inFlightUrlIdsRef.current.delete(id)
-      })
-  }, [client])
+  useEffect(() => {
+    if (view !== 'workbench') return
+    if (galleryImages.length) setGalleryImages([])
+    if (activeImage) ensureImage(activeImage)
+    archivedImages.slice(0, 12).forEach(ensureThumbnail)
+  }, [view, activeImage, archivedImages, galleryImages.length, ensureImage, ensureThumbnail])
+
+  useEffect(() => {
+    if (archiveDir === undefined) return
+    let active = true
+    const snapshot = recentRevision.current
+    void client.listArchivedImages({ limit: 12, offset: 0 }).then((items) => {
+      if (active && snapshot === recentRevision.current) setArchivedImages(items.slice(0, 12))
+    }).catch((err) => {
+      if (active && snapshot === recentRevision.current) setError(errorMessage(err))
+    })
+    return () => { active = false }
+  }, [client, archiveDir, archiveRevision])
 
   // Primary bootstrap + live event subscriptions
   useEffect(() => {
     let active = true
-    loadedUrlIdsRef.current.clear()
-    inFlightUrlIdsRef.current.clear()
 
     const unlisteners: Promise<(() => void) | undefined>[] = [
       client.listen('AccountUpdated', (account) => {
@@ -167,14 +153,11 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           setLiveFrame(null)
         }
       }).catch(() => undefined),
-      client.listen('ArchiveIndexed', (img) => {
+      client.listen('ArchiveIndexed', (id) => {
         if (!active) return
-        recentRevision.current += 1
-        setArchivedImages((prev) => [img, ...prev.filter((x) => x.id !== img.id)].slice(0, 50))
-        setArchiveRevision((rev) => rev + 1)
-        setActiveImageId(img.id)
+        invalidateArchive()
+        setActiveImageId(id)
         setLiveFrame(null)
-        ensureImageUrl(img.id)
       }).catch(() => undefined),
     ]
 
@@ -208,15 +191,6 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       void client.listSnippets().then((items) => { if (active) setSnippets(items) }).catch(() => {})
       void client.listCharacterCards().then((items) => { if (active) setCharacterCards(items) }).catch(() => {})
       void client.listWildcards().then((items) => { if (active) setWildcards(items) }).catch(() => {})
-      const recentSnapshot = recentRevision.current
-      void client.listArchivedImages({ limit: 50, offset: 0 }).then((items) => {
-        if (!active || recentSnapshot !== recentRevision.current) return
-        setArchivedImages(items)
-        if (items[0]) {
-          setActiveImageId((curr) => curr ?? items[0].id)
-          ensureImageUrl(items[0].id)
-        }
-      }).catch(() => {})
     }
 
     void load()
@@ -226,7 +200,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         void p.then((stop) => stop?.())
       }
     }
-  }, [client, attempt, ensureImageUrl])
+  }, [client, attempt])
 
   // Native prices include per-batch cache hits. Never guess a free price on IPC failure.
   useEffect(() => {
@@ -292,7 +266,15 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
 
   async function update(settings: StudioSettings) {
-    patch({ settings: await client.updateSettings(settings) })
+    const saved = await client.updateSettings(settings)
+    if (saved.archiveDir !== archiveDir) {
+      restoreRevision.current++
+      setArchivedImages([])
+      setGalleryImages([])
+      setActiveImageId(null)
+      invalidateArchive()
+    }
+    patch({ settings: saved })
   }
 
   function directory(path?: string) {
@@ -341,7 +323,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   // A live event can arrive before its IPC response. Only apply the response
   // if neither a newer command nor a worker event has replaced the snapshot.
-  async function updateQueue(command: () => Promise<QueueItem[]>) {
+  async function updateQueue(command: () => Promise<QueueRow[]>) {
     const revision = ++queueRevision.current
     const next = await command()
     if (revision === queueRevision.current) setQueue(next)
@@ -349,7 +331,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   // Enqueue responses contain only newly added rows. Never replace a live
   // Running/Completed event with the earlier Pending snapshot.
-  function mergeEnqueued(items: QueueItem[]) {
+  function mergeEnqueued(items: QueueRow[]) {
     queueRevision.current += 1
     setQueue((prev) => {
       const existing = new Set(prev.map((item) => item.id))
@@ -694,7 +676,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     setArchiveRevision((rev) => rev + 1)
   }
 
-  async function handleToggleStar(img: ArchivedImage) {
+  async function handleToggleStar(img: ArchiveEntry) {
     try {
       const updated = await client.toggleArchivedStar(img.id, !img.starred)
       invalidateArchive()
@@ -709,14 +691,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     try {
       await client.deleteArchivedImage(id, deleteFile)
       invalidateArchive()
-      loadedUrlIdsRef.current.delete(id)
-      inFlightUrlIdsRef.current.delete(id)
-      setImageUrls((prev) => {
-        if (!(id in prev)) return prev
-        const next = { ...prev }
-        delete next[id]
-        return next
-      })
+      restoreRevision.current++
       setArchivedImages((prev) => prev.filter((item) => item.id !== id))
       setGalleryImages((prev) => prev.filter((item) => item.id !== id))
       if (activeImageId === id) setActiveImageId(null)
@@ -729,21 +704,27 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     try {
       await client.reindexArchive()
       invalidateArchive()
-      const snapshot = recentRevision.current
-      const list = await client.listArchivedImages({ limit: 50, offset: 0 })
-      if (snapshot === recentRevision.current) setArchivedImages(list)
+      setMediaGeneration((n) => n + 1)
     } catch (err) {
       setError(errorMessage(err))
     }
   }
 
-  function handleRestoreImageRecipe(img: ArchivedImage) {
-    setRecipe(structuredClone(img.recipe))
+  async function handleRestoreImageRecipe(img: ArchiveEntry) {
+    const revision = ++restoreRevision.current
+    try {
+      const restored = img.recipe ?? await client.getArchivedRecipe(img.id)
+      if (revision !== restoreRevision.current) return
+      setRecipe(structuredClone(restored))
+    } catch (err) {
+      if (revision === restoreRevision.current) setError(errorMessage(err))
+      return
+    }
     setArchivedImages((prev) =>
-      prev.some((item) => item.id === img.id) ? prev : [img, ...prev].slice(0, 50),
+      prev.some((item) => item.id === img.id) ? prev : [img, ...prev].slice(0, 12),
     )
     setActiveImageId(img.id)
-    ensureImageUrl(img.id)
+    importBackupRef.current = null
     setView('workbench')
     setImportNotice({
       title: `已从归档作品 (Seed ${img.seed}) 回填完整配方`,
@@ -778,9 +759,6 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     ['Running', 'Pending', 'Paused', 'MaybeProcessed'].includes(q.status),
   ).length
   const runningCount = queue.filter((q) => q.status === 'Running').length
-  const activeImage =
-    archivedImages.find((img) => img.id === activeImageId) ?? archivedImages[0] ?? null
-  const activeImageUrl = activeImage ? imageUrls[activeImage.id] ?? null : null
 
   return (
     <div
@@ -847,19 +825,18 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             runningCount={runningCount}
             liveFrame={liveFrame}
             activeImage={activeImage}
-            activeImageUrl={activeImageUrl}
+            activeImageUrl={inspection?.url ?? null}
+            archived={inspection?.details}
+            archiveError={inspection?.error}
             recentImages={archivedImages}
-            imageUrls={imageUrls}
+            imageUrls={thumbnails}
             costEstimate={costEstimate}
             estimateError={estimateError}
             batchCount={batchCount}
             importNotice={importNotice}
             onToggleImportSelection={handleToggleImportSelection}
             onDismissImportNotice={() => { importBackupRef.current = null; setImportNotice(null) }}
-            onSelectRecentImage={(img) => {
-              setActiveImageId(img.id)
-              ensureImageUrl(img.id)
-            }}
+            onSelectRecentImage={(img) => setActiveImageId(img.id)}
             onToggleStar={(img) => void handleToggleStar(img)}
             onLockSeed={(seed) => setRecipe((prev) => ({ ...prev, seed }))}
             onSetAsImg2Img={(dataUrl) =>
@@ -911,12 +888,15 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       ) : (
         <main className="gallery-shell">
           <GalleryView
+            key={settings.archiveDir}
             client={client}
             settings={settings}
             busy={busy}
             images={galleryImages}
-            imageUrls={imageUrls}
-            onEnsureImageUrl={ensureImageUrl}
+            thumbnails={thumbnails}
+            inspections={inspections}
+            onEnsureThumbnail={ensureThumbnail}
+            onEnsureImage={ensureImage}
             revision={archiveRevision}
             onPageLoaded={setGalleryImages}
             onReindexArchive={handleReindexArchive}

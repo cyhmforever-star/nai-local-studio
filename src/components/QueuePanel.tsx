@@ -11,11 +11,11 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react'
-import type { QueueItem, QueueStatus } from '../types/domain'
+import type { QueueRow, QueueStatus } from '../types/domain'
 import { computeEffectiveState, modelDisplayName } from '../lib/recipe'
 
 interface QueuePanelProps {
-  queue: QueueItem[]
+  queue: QueueRow[]
   onPauseQueue: () => void
   onResumeQueue: () => void
   onCancelItem: (id: string) => void
@@ -122,7 +122,7 @@ export function QueuePanel({
                   </span>
 
                   <span className="meta-pill">
-                    {modelDisplayName(computeEffectiveState(item.recipe).effectiveModel)}
+                    {modelDisplayName('model' in item ? item.model : computeEffectiveState(item.recipe).effectiveModel)}
                   </span>
                   {item.sweepId && <span className="meta-pill">XY 矩阵</span>}
                   <span className="mono-readout queue-cost">
@@ -131,7 +131,7 @@ export function QueuePanel({
                 </div>
 
                 <p className="queue-prompt-excerpt">
-                  {item.resolved?.prompt || item.recipe.prompt || '(仅质量词 / 空白提示词)'}
+                  {('prompt' in item ? item.prompt : item.resolved?.prompt || item.recipe.prompt) || '(仅质量词 / 空白提示词)'}
                 </p>
 
                 {item.status === 'MaybeProcessed' && (

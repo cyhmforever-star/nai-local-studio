@@ -1,7 +1,7 @@
 use crate::{
     archive::{
-        archived_vibe_export_items, delete_archived_image_record, query_archived_images,
-        read_indexed_png, reindex_archive_directory, set_archived_image_starred,
+        archived_vibe_export_items, delete_archived_image_record, full_page, read_indexed_png,
+        reindex_archive_directory, set_archived_image_starred, ArchiveQuery,
     },
     db::StudioDb,
     domain::{
@@ -497,20 +497,25 @@ impl StudioCore {
         limit: usize,
         offset: usize,
     ) -> StudioResult<Vec<ArchivedImage>> {
-        query_archived_images(
+        let dir = fs::canonicalize(self.effective_archive_dir()?)?;
+        full_page(
             self.db(),
-            search_query.as_deref(),
-            tag.as_deref(),
-            model,
-            starred_only,
-            limit,
-            offset,
+            Some(&dir),
+            ArchiveQuery {
+                search_query: search_query.as_deref(),
+                tag: tag.as_deref(),
+                model,
+                starred_only,
+                limit,
+                offset,
+            },
         )
     }
 
     /// Reads PNG bytes strictly for an `archived_images` row indexed in SQLite.
     /// Never accepts arbitrary filesystem paths from IPC callers.
     pub fn read_archived_image_data_url(&self, id: &str) -> StudioResult<String> {
+        self.require_current_archive(id)?;
         let bytes = read_indexed_png(self.db(), id)?;
         let mut url = String::from("data:image/png;base64,");
         STANDARD.encode_string(bytes, &mut url);
@@ -518,10 +523,12 @@ impl StudioCore {
     }
 
     pub fn toggle_archived_star(&self, id: &str, starred: bool) -> StudioResult<ArchivedImage> {
+        self.require_current_archive(id)?;
         set_archived_image_starred(self.db(), id, starred)
     }
 
     pub fn delete_archived_image(&self, id: &str, delete_file: bool) -> StudioResult<()> {
+        self.require_current_archive(id)?;
         delete_archived_image_record(self.db(), id, delete_file)
     }
 

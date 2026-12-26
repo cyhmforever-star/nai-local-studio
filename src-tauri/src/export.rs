@@ -86,6 +86,20 @@ pub async fn save_vibe_bundle(
     .await
 }
 
+#[tauri::command]
+pub async fn save_archived_vibe_png(
+    app: AppHandle,
+    core: State<'_, StudioCore>,
+    id: String,
+) -> StudioResult<bool> {
+    let core = core.inner().clone();
+    save_dialog(app, "png", move || {
+        core.require_current_archive(&id)?;
+        core.export_archived_vibe_png(&id)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

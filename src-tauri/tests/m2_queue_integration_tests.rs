@@ -281,6 +281,82 @@ async fn archive_indexes_wire_model_but_preserves_editable_recipe() {
 }
 
 #[tokio::test]
+async fn archive_scope_is_the_configured_directory_not_siblings_or_descendants() {
+    let (core, gateway, _, temp) = setup_studio().await;
+    successful_image(&gateway);
+    let dirs = ["scope_%", "scope_AX", "scope_%/child"];
+    let mut ids = Vec::new();
+    for name in dirs {
+        let path = temp.path().join(name);
+        fs::create_dir_all(&path).unwrap();
+        core.update_settings(StudioSettings {
+            archive_dir: path.to_string_lossy().into(),
+            ..core.settings()
+        })
+        .unwrap();
+        core.enqueue_generation(GenerationRecipe::default(), 1, None)
+            .unwrap();
+        core.wait_for_queue_idle().await;
+        let images = core
+            .list_archived_images(None, None, None, false, 50, 0)
+            .unwrap();
+        assert_eq!(images.len(), 1);
+        ids.push(images[0].id.clone());
+    }
+    core.update_settings(StudioSettings {
+        archive_dir: temp.path().join(dirs[0]).to_string_lossy().into(),
+        ..core.settings()
+    })
+    .unwrap();
+    let rows = core
+        .list_archived_images(None, None, None, false, 50, 0)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, ids[0]);
+    for foreign in &ids[1..] {
+        assert!(core.read_archived_image_data_url(foreign).is_err());
+        assert!(core.archive_thumbnail(foreign).is_err());
+        assert!(core.archived_recipe(foreign).is_err());
+        assert!(core.archive_details(foreign).is_err());
+        assert!(core.star_archive_summary(foreign, true).is_err());
+        assert!(core.toggle_archived_star(foreign, true).is_err());
+        assert!(core.delete_archived_image(foreign, true).is_err());
+    }
+}
+
+#[tokio::test]
+async fn gallery_summaries_omit_recipes_and_thumbnails_are_bounded_and_verified() {
+    let (core, _, _, temp) = setup_studio().await;
+    let path = temp.path().join("archive/large.png");
+    let bytes = make_png_with_nai_comment(1024, 512, "forest", 17);
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(core.reindex_archive().unwrap(), 1);
+    let rows = core
+        .archive_summaries(None, None, None, false, 50, 0)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let id = &rows[0].id;
+    for row in [&rows[0], &core.star_archive_summary(id, true).unwrap()] {
+        let json = serde_json::to_string(row).unwrap();
+        assert!(!json.contains("recipe") && !json.contains("imageBase64"));
+    }
+    let details = core.archive_details(id).unwrap();
+    assert_eq!(details.steps, 28);
+    assert_eq!(details.prompt, "forest");
+    assert_eq!(core.archived_recipe(id).unwrap().prompt, "forest");
+    let url = core.archive_thumbnail(id).unwrap();
+    let thumb = STANDARD
+        .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+        .unwrap();
+    let image = image::load_from_memory(&thumb).unwrap();
+    assert_eq!((image.width(), image.height()), (320, 160));
+    assert!(!thumb.windows(7).any(|w| w == b"Comment"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::write(&path, make_png(8, 8, [0; 4])).unwrap();
+    assert!(core.archive_thumbnail(id).is_err());
+}
+
+#[tokio::test]
 async fn gallery_refuses_replaced_files_and_symlinks_but_can_remove_the_index() {
     let (core, gateway, _, temp) = setup_studio().await;
     successful_image(&gateway);
@@ -379,6 +455,7 @@ fn legacy_gallery_is_upgraded_without_removing_or_rewriting_originals() {
             Arc::new(FakeNovelAiGateway::default()),
         )
         .unwrap()
+        .with_default_archive_dir(temp.path().to_path_buf())
     };
     let core = open();
     let favourites = core

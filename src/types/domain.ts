@@ -205,6 +205,12 @@ export interface QueueItem {
   createdAt: number
 }
 
+// Browser fixtures may carry recipes; native list and event payloads never do.
+export type QueueRow = QueueItem | (Omit<QueueItem, 'recipe' | 'resolved'> & {
+  model: ModelId
+  prompt: string
+})
+
 export type XyParameter =
   | 'snippet'
   | 'sampler'
@@ -238,6 +244,18 @@ export interface ArchivedImage {
   recipe: GenerationRecipe
   resolved: ResolvedPrompt
   createdAt: number
+}
+
+export type ArchiveEntry = Omit<ArchivedImage, 'recipe'> & { recipe?: GenerationRecipe }
+
+export interface ArchiveDetails {
+  steps: number
+  sampler: string
+  scale: number
+  prompt: string
+  negativePrompt: string
+  characters: CharacterPrompt[]
+  canExportVibe: boolean
 }
 
 export interface ReverseImportResult {
@@ -300,7 +318,7 @@ export type StudioError =
 export interface StudioEvents {
   AccountUpdated: AccountState | null
   DenoisingFrame: DenoisingFrame
-  QueueUpdated: QueueItem[]
+  QueueUpdated: QueueRow[]
   GuardrailConfirmationRequired: CostEstimate
-  ArchiveIndexed: ArchivedImage
+  ArchiveIndexed: string
 }

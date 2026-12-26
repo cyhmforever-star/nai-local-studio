@@ -12,7 +12,7 @@ import {
   parseXyValues,
   snapV45Coord,
 } from '../lib/recipe'
-import type { AccountState, ArchivedImage, QueueItem } from '../types/domain'
+import type { AccountState, ArchivedImage, QueueItem, QueueRow } from '../types/domain'
 
 const opusAccount: AccountState = {
   tier: 3,
@@ -250,7 +250,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
 
     // Simulate a MaybeProcessed billing-uncertain queue event from StudioCore
     const currentQueue = await client.listQueue()
-    const uncertainItem: QueueItem = {
+    const uncertainItem: QueueRow = {
       ...currentQueue[0],
       id: 'q-maybe-billed',
       status: 'MaybeProcessed',
@@ -723,10 +723,10 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     const client = createPreviewIpc(opusAccount)
     await client.pauseQueue()
     const [paused] = await client.enqueueGeneration(createDefaultRecipe(), 1)
-    let publish: ((items: QueueItem[]) => void) | undefined
+    let publish: ((items: QueueRow[]) => void) | undefined
     const listen = client.listen.bind(client)
     vi.spyOn(client, 'listen').mockImplementation(async (event, handler) => {
-      if (event === 'QueueUpdated') publish = handler as (items: QueueItem[]) => void
+      if (event === 'QueueUpdated') publish = handler as (items: QueueRow[]) => void
       return listen(event, handler)
     })
     vi.spyOn(client, 'resumeQueue').mockImplementationOnce(async () => {
@@ -792,12 +792,86 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await new Promise((resolve) => setTimeout(resolve, 120))
     const maxReads = Math.max(0, ...Array.from(readCounts.values()))
     expect(maxReads).toBe(1)
+    expect([...readCounts.keys()]).toEqual(['arch-0', 'arch-40'])
 
     // Filter Gallery to 0 matches, then return to Workbench -> recent output Seed 2000 remains intact
     await user.type(screen.getByLabelText('搜索归档图片'), 'non-existent-tag')
     await waitFor(() => expect(screen.getByText('0 张 PNG')).toBeVisible())
     await user.click(screen.getByRole('button', { name: '工作台' }))
     expect(screen.getByText('Seed 2000')).toBeVisible()
+  })
+
+  it('only requests visible thumbnails, loads editable recipes on demand and exports an explicit native copy', async () => {
+    const user = userEvent.setup()
+    const { recipe, ...entry } = makeArchiveFixture(17)
+    let intersect!: (target: Element) => void
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void) {
+        intersect = (target) => callback([{ target, isIntersecting: true }])
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    })
+    try {
+      const client: StudioIpc = {
+        ...createPreviewIpc(opusAccount), preview: false,
+        listArchivedImages: vi.fn(async (params) => params?.limit === 12 ? [] : [entry]),
+        readArchiveThumbnail: vi.fn(async () => `data:image/png;base64,${PREVIEW_PNG_BASE64}`),
+        readArchivedImageDataUrl: vi.fn(async () => `data:image/png;base64,${PREVIEW_PNG_BASE64}`),
+        getArchiveDetails: vi.fn(async () => ({
+          prompt: 'archived detail', negativePrompt: '', characters: [], steps: 24,
+          sampler: 'k_euler_ancestral', scale: 6, canExportVibe: true,
+        })),
+        getArchivedRecipe: vi.fn(async () => recipe),
+        saveArchivedVibePng: vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true),
+      }
+      render(<App client={client} />)
+      await user.click(await screen.findByRole('button', { name: '图库' }))
+      const card = await screen.findByRole('listitem')
+      expect(await screen.findByText('archived detail')).toBeVisible()
+      expect(client.readArchiveThumbnail).not.toHaveBeenCalled()
+      await act(async () => intersect(card))
+      expect(client.readArchiveThumbnail).toHaveBeenCalledWith(entry.id)
+      const save = screen.getByRole('button', { name: /导出含 Vibe 向量/ })
+      await user.click(save)
+      expect(screen.queryByText('已保存 PNG 副本')).not.toBeInTheDocument()
+      await user.click(save)
+      expect(client.saveArchivedVibePng).toHaveBeenCalledWith(entry.id)
+      expect(await screen.findByText('已保存 PNG 副本')).toBeVisible()
+      expect(client.getArchivedRecipe).not.toHaveBeenCalled()
+      await user.click(screen.getByRole('button', { name: '一键回填至工作台' }))
+      expect(client.getArchivedRecipe).toHaveBeenCalledWith(entry.id)
+      expect(await screen.findByLabelText('正向提示词 (Base Prompt)')).toHaveValue('tag_17')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('discards stale gallery and recent reads when changing the archive directory', async () => {
+    const user = userEvent.setup()
+    let finish!: (items: ArchivedImage[]) => void
+    const old = new Promise<ArchivedImage[]>((resolve) => { finish = resolve })
+    const base = createPreviewIpc(opusAccount)
+    const client: StudioIpc = {
+      ...base, preview: false,
+      chooseArchiveDirectory: async () => '/new-scope',
+      listArchivedImages: vi.fn(async () => {
+        const { settings } = await base.getBootstrapState()
+        return settings.archiveDir === '/new-scope' ? [makeArchiveFixture(9)] : old
+      }),
+      readArchivedImageDataUrl: vi.fn(async () => `data:image/png;base64,${PREVIEW_PNG_BASE64}`),
+    }
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('button', { name: '图库' }))
+    await waitFor(() => expect(client.listArchivedImages).toHaveBeenCalledTimes(2))
+    await user.click(screen.getByRole('button', { name: /^(选择|更改)归档目录$/ }))
+    expect(await screen.findByRole('listitem')).toHaveAttribute('data-image-id', 'arch-9')
+    await act(async () => finish([makeArchiveFixture(2)]))
+    expect(screen.getByRole('listitem')).toHaveAttribute('data-image-id', 'arch-9')
+    await user.click(screen.getByRole('button', { name: '工作台' }))
+    expect(await screen.findByText('Seed 2009')).toBeVisible()
+    expect(client.readArchivedImageDataUrl).not.toHaveBeenCalledWith('arch-2')
   })
 
   it('surfaces Library CRUD errors without losing drafts, deduplicates CharacterCard references, and preserves live QueueUpdated status', async () => {

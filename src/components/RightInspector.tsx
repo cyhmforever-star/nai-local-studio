@@ -4,7 +4,7 @@ import { computeEffectiveState } from '../lib/recipe'
 import type {
   CharacterPrompt,
   GenerationRecipe,
-  QueueItem,
+  QueueRow,
   Snippet,
 } from '../types/domain'
 import { CharacterStage } from './CharacterStage'
@@ -18,7 +18,7 @@ interface RightInspectorProps {
   onTabChange: (tab: RightTab) => void
   recipe: GenerationRecipe
   snippets: Snippet[]
-  queue: QueueItem[]
+  queue: QueueRow[]
   client: StudioIpc
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
   onSaveCharacterAsCard: (name: string, character: CharacterPrompt) => Promise<boolean>

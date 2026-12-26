@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Download,
   FolderOpen,
   Grid,
   RefreshCw,
@@ -10,30 +11,31 @@ import {
   X,
 } from 'lucide-react'
 import { errorMessage, type StudioIpc } from '../lib/ipc'
-import { computeEffectiveState, modelDisplayName } from '../lib/recipe'
-import type { ArchivedImage, ModelId, StudioSettings } from '../types/domain'
+import { modelDisplayName } from '../lib/recipe'
+import type { Inspection } from '../lib/useArchiveMedia'
+import type { ArchiveEntry, ModelId, StudioSettings } from '../types/domain'
 
 interface GalleryViewProps {
   client: StudioIpc
   settings: StudioSettings
   busy: boolean
-  images: ArchivedImage[]
-  imageUrls: Record<string, string>
-  onEnsureImageUrl: (id: string) => void
+  images: ArchiveEntry[]
+  thumbnails: Record<string, string>
+  inspections: Record<string, Inspection>
+  onEnsureThumbnail: (img: ArchiveEntry) => void
+  onEnsureImage: (img: ArchiveEntry) => void
   revision: number
-  onPageLoaded: (images: ArchivedImage[]) => void
+  onPageLoaded: (images: ArchiveEntry[]) => void
   onReindexArchive: () => Promise<void>
-  onToggleStar: (img: ArchivedImage) => Promise<void>
+  onToggleStar: (img: ArchiveEntry) => Promise<void>
   onDeleteImage: (id: string, deleteFile: boolean) => Promise<void>
-  onRestoreToWorkbench: (img: ArchivedImage) => void
+  onRestoreToWorkbench: (img: ArchiveEntry) => void
   onChooseDirectory: () => void
 }
 
 const PAGE_SIZE = 50
-const INITIAL_BATCH_SIZE = 24
-const PROGRESSIVE_BATCH_SIZE = 24
 
-function isXyCompositeImage(img: ArchivedImage): boolean {
+function isXyCompositeImage(img: ArchiveEntry): boolean {
   return (
     img.tags.includes('xy-grid')
     || img.resolved.prompt.trim().toLowerCase().startsWith('xy-grid')
@@ -45,8 +47,10 @@ export function GalleryView({
   settings,
   busy,
   images,
-  imageUrls,
-  onEnsureImageUrl,
+  thumbnails,
+  inspections,
+  onEnsureThumbnail,
+  onEnsureImage,
   revision,
   onPageLoaded,
   onReindexArchive,
@@ -66,6 +70,8 @@ export function GalleryView({
   const [hasMore, setHasMore] = useState(false)
   const [loading, setLoading] = useState(true)
   const [queryError, setQueryError] = useState('')
+  const [exporting, setExporting] = useState(false)
+  const [exportResult, setExportResult] = useState<{ id: string; error?: string } | null>(null)
   const gridRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -109,69 +115,69 @@ export function GalleryView({
     if (gridRef.current) gridRef.current.scrollTop = 0
   }, [loadedPage, searchQuery, selectedTag, modelFilter, starredOnly])
 
-  // Progressive image hydration without depending on `imageUrls` (prevents O(N^2) re-trigger storm).
+  // Never drain the whole page on a timer. Only visible tiles need a derivative.
   useEffect(() => {
-    if (images.length === 0) return
-
-    // Immediately load the first viewport batch
-    const initialCount = Math.min(images.length, INITIAL_BATCH_SIZE)
-    for (let i = 0; i < initialCount; i += 1) {
-      onEnsureImageUrl(images[i].id)
+    const grid = gridRef.current
+    if (!grid || !images.length) return
+    const rows = new Map(images.map((row) => [row.id, row]))
+    const nodes = grid.querySelectorAll<HTMLElement>('[data-image-id]')
+    const load = (node: Element) => {
+      const row = rows.get(node.getAttribute('data-image-id') ?? '')
+      if (row) onEnsureThumbnail(row)
     }
-    if (images.length <= initialCount) return
-
-    // Use IntersectionObserver when supported in native desktop WebViews
-    let observer: IntersectionObserver | null = null
-    if (typeof IntersectionObserver === 'function' && gridRef.current) {
-      observer = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (entry.isIntersecting) {
-              const id = (entry.target as HTMLElement).dataset.imageId
-              if (id) {
-                onEnsureImageUrl(id)
-                observer?.unobserve(entry.target)
-              }
-            }
-          }
-        },
-        { rootMargin: '240px' },
-      )
-      const nodes = gridRef.current.querySelectorAll<HTMLElement>('[data-image-id]')
-      nodes.forEach((node) => observer?.observe(node))
+    if (typeof IntersectionObserver === 'function') {
+      let active = true
+      const observer = new IntersectionObserver((entries) => {
+        if (!active) return
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          load(entry.target)
+          observer.unobserve(entry.target)
+        }
+      }, { root: grid, rootMargin: '160px' })
+      nodes.forEach((node) => observer.observe(node))
+      return () => { active = false; observer.disconnect() }
     }
-
-    // Continue hydrating the rest of this page without requiring a scroll.
-    let cursor = initialCount
-    const interval = window.setInterval(() => {
-      const end = Math.min(images.length, cursor + PROGRESSIVE_BATCH_SIZE)
-      for (let i = cursor; i < end; i += 1) {
-        onEnsureImageUrl(images[i].id)
-      }
-      cursor = end
-      if (cursor >= images.length) {
-        window.clearInterval(interval)
-      }
-    }, 40)
-
+    const visible = () => {
+      const bounds = grid.getBoundingClientRect()
+      nodes.forEach((node, index) => {
+        const rect = node.getBoundingClientRect()
+        if (bounds.height ? rect.bottom >= bounds.top && rect.top <= bounds.bottom : index < 12) load(node)
+      })
+    }
+    visible()
+    grid.addEventListener('scroll', visible, { passive: true })
+    window.addEventListener('resize', visible)
     return () => {
-      observer?.disconnect()
-      window.clearInterval(interval)
+      grid.removeEventListener('scroll', visible)
+      window.removeEventListener('resize', visible)
     }
-  }, [images, onEnsureImageUrl])
+  }, [images, onEnsureThumbnail])
 
   const inspected = useMemo(
     () => images.find((img) => img.id === selectedId) ?? images[0] ?? null,
     [images, selectedId],
   )
 
-  const inspectedId = inspected?.id ?? null
+  const inspection = inspected && inspections[inspected.id]
+  const details = inspection?.details
+  const characters = details?.characters ?? inspected?.resolved.characters ?? []
   useEffect(() => {
     setDeleteTarget(null)
-    if (inspectedId) {
-      onEnsureImageUrl(inspectedId)
+    if (inspected) onEnsureImage(inspected)
+  }, [inspected, onEnsureImage])
+
+  async function saveCopy(id: string) {
+    setExporting(true)
+    setExportResult(null)
+    try {
+      if (await client.saveArchivedVibePng(id)) setExportResult({ id })
+    } catch (err) {
+      setExportResult({ id, error: errorMessage(err) })
+    } finally {
+      setExporting(false)
     }
-  }, [inspectedId, onEnsureImageUrl])
+  }
 
   const topTags = useMemo(() => {
     const counts = new Map<string, number>()
@@ -323,7 +329,7 @@ export function GalleryView({
         <div className="gallery-workspace">
           <div ref={gridRef} className="gallery-grid" role="list" aria-label="归档作品网格">
             {images.map((item) => {
-              const src = imageUrls[item.id]
+              const src = thumbnails[item.id]
               const active = inspected?.id === item.id
               const xySheet = isXyCompositeImage(item)
               return (
@@ -335,7 +341,6 @@ export function GalleryView({
                   onClick={() => {
                     setSelectedId(item.id)
                     setDeleteTarget(null)
-                    onEnsureImageUrl(item.id)
                   }}
                 >
                   <div
@@ -377,14 +382,15 @@ export function GalleryView({
           {inspected && (
             <aside className="gallery-inspector" aria-label="作品配方详情">
               <div className="inspector-preview">
-                {imageUrls[inspected.id] && (
+                {inspection?.url && (
                   <img
-                    src={imageUrls[inspected.id]}
+                    src={inspection.url}
                     alt={inspected.resolved.prompt || '作品详情'}
                   />
                 )}
               </div>
 
+              {inspection?.error && <p role="alert">预览失败：{inspection.error}</p>}
               <div className="inspector-primary-actions">
                 <button
                   type="button"
@@ -394,6 +400,19 @@ export function GalleryView({
                   <RotateCcw /> 一键回填至工作台
                 </button>
               </div>
+
+              {!client.preview && details?.canExportVibe && (
+                <div className="inspector-block">
+                  <button type="button" className="outline full-width" disabled={busy || exporting || !inspection?.url}
+                    onClick={() => void saveCopy(inspected.id)}>
+                    <Download /> 导出含 Vibe 向量的 PNG 副本
+                  </button>
+                  <p className="muted-caption">保留原图已有的提示词等元数据。仅追加可复用向量，不附加参考原图或遮罩，分享前请确认。</p>
+                  {exportResult?.id === inspected.id && (exportResult.error
+                    ? <p role="alert">导出失败：{exportResult.error}</p>
+                    : <p role="status">已保存 PNG 副本</p>)}
+                </div>
+              )}
 
               <div className="inspector-meta-grid">
                 <div>
@@ -411,7 +430,7 @@ export function GalleryView({
                 <div>
                   <span className="muted-caption">采样</span>
                   <strong className="mono-token">
-                    {computeEffectiveState(inspected.recipe).effectiveSteps} 步 · CFG {inspected.recipe.scale}
+                    {details ? `${details.steps} 步 · CFG ${details.scale}` : '—'}
                   </strong>
                 </div>
               </div>
@@ -419,26 +438,26 @@ export function GalleryView({
               <div className="inspector-block">
                 <span className="muted-caption">正向提示词</span>
                 <pre className="prompt-readout">
-                  {inspected.recipe.prompt || inspected.resolved.prompt || '(无)'}
+                  {details?.prompt || inspected.resolved.prompt || '(无)'}
                 </pre>
               </div>
 
-              {(inspected.recipe.negativePrompt || inspected.resolved.negativePrompt) && (
+              {(details?.negativePrompt || inspected.resolved.negativePrompt) && (
                 <div className="inspector-block">
                   <span className="muted-caption">反向提示词</span>
                   <pre className="prompt-readout">
-                    {inspected.recipe.negativePrompt || inspected.resolved.negativePrompt}
+                    {details?.negativePrompt || inspected.resolved.negativePrompt}
                   </pre>
                 </div>
               )}
 
-              {inspected.recipe.characters.length > 0 && (
+              {characters.length > 0 && (
                 <div className="inspector-block">
                   <span className="muted-caption">
-                    多角色提示词 ({inspected.recipe.characters.length})
+                    多角色提示词 ({characters.length})
                   </span>
                   <ul className="inspector-char-list">
-                    {inspected.recipe.characters.map((ch, i) => (
+                    {characters.map((ch, i) => (
                       <li key={i}>
                         <span className="meta-pill mono-token">
                           #{i + 1}{' '}
@@ -485,8 +504,8 @@ export function GalleryView({
                     <button
                       type="button"
                       className="chip-btn danger-chip"
-                      disabled={busy || loading || !imageUrls[inspected.id]}
-                      title={imageUrls[inspected.id] ? undefined : '无法预览本地 PNG 时只能移出索引'}
+                      disabled={busy || loading || !inspection?.url}
+                      title={inspection?.url ? undefined : '无法预览本地 PNG 时只能移出索引'}
                       onClick={() => {
                         setDeleteTarget(null)
                         void onDeleteImage(deleteTarget, true)

@@ -14,7 +14,8 @@ import {
 } from 'lucide-react'
 import type {
   AccountState,
-  ArchivedImage,
+  ArchiveDetails,
+  ArchiveEntry,
   CostEstimate,
   DenoisingFrame,
   GenerationRecipe,
@@ -39,9 +40,11 @@ interface CenterStageProps {
   busy: boolean
   runningCount: number
   liveFrame: DenoisingFrame | null
-  activeImage: ArchivedImage | null
+  activeImage: ArchiveEntry | null
   activeImageUrl: string | null
-  recentImages: ArchivedImage[]
+  archived?: ArchiveDetails
+  archiveError?: string
+  recentImages: ArchiveEntry[]
   imageUrls: Record<string, string>
   costEstimate: CostEstimate | null
   estimateError: string
@@ -49,11 +52,11 @@ interface CenterStageProps {
   importNotice: ReverseImportNotice | null
   onToggleImportSelection?: (field: keyof ReverseImportSelection) => void
   onDismissImportNotice: () => void
-  onSelectRecentImage: (img: ArchivedImage) => void
-  onToggleStar: (img: ArchivedImage) => void
+  onSelectRecentImage: (img: ArchiveEntry) => void
+  onToggleStar: (img: ArchiveEntry) => void
   onLockSeed: (seed: number) => void
   onSetAsImg2Img: (dataUrl: string) => void
-  onLoadRecipeFromImage: (img: ArchivedImage) => void
+  onLoadRecipeFromImage: (img: ArchiveEntry) => void
   onChangeBatchCount: (count: number) => void
   onEnqueueGeneration: () => void
   onOpenXyModal: () => void
@@ -71,6 +74,8 @@ export function CenterStage({
   liveFrame,
   activeImage,
   activeImageUrl,
+  archived,
+  archiveError,
   recentImages,
   imageUrls,
   costEstimate,
@@ -91,7 +96,6 @@ export function CenterStage({
   onRefreshAccount,
 }: CenterStageProps) {
   const eff = computeEffectiveState(recipe)
-  const archived = activeImage && computeEffectiveState(activeImage.recipe)
   const batchTotalAnlas = costEstimate?.totalAnlas
   const lineItemTooltip = costEstimate?.lineItems
     .map((item) => `${item.label}: ${item.quantity} × ${item.unitAnlas} = ${item.totalAnlas} Anlas`)
@@ -150,6 +154,7 @@ export function CenterStage({
         </div>
       )}
 
+      {archiveError && <div className="inline-banner amber" role="alert">归档预览：{archiveError}</div>}
       {/* Focal Matte Artwork Viewport */}
       <div className="viewport-shell">
         {isStreaming && liveFrame && liveFrameSrc ? (
@@ -177,7 +182,7 @@ export function CenterStage({
             <div className="stage-artwork-wrap">
               <img
                 src={activeImageUrl}
-                alt={activeImage.resolved.prompt || activeImage.recipe.prompt || '生成作品'}
+                alt={activeImage.resolved.prompt || archived?.prompt || '生成作品'}
                 className="stage-image"
               />
             </div>
@@ -187,8 +192,8 @@ export function CenterStage({
                 <span className="meta-pill">{modelDisplayName(activeImage.model)}</span>
                 <span className="meta-pill mono-token">Seed {activeImage.seed}</span>
                 <span className="meta-pill mono-token">{activeImage.width}×{activeImage.height}</span>
-                <span className="meta-pill mono-token">{archived?.effectiveSteps} steps</span>
-                <span className="meta-pill mono-token">{archived?.effectiveSampler}</span>
+                {archived && <span className="meta-pill mono-token">{archived.steps} steps</span>}
+                {archived && <span className="meta-pill mono-token">{archived.sampler}</span>}
               </div>
 
               <div className="artwork-quick-actions">

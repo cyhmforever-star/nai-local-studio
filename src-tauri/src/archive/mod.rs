@@ -1,4 +1,5 @@
 //! Verbatim PNG persistence and a rebuildable, searchable SQLite gallery.
+mod preview;
 use crate::{
     db::StudioDb,
     domain::{ArchivedImage, GenerationRecipe, ModelId, ResolvedPrompt, VibeItem},
@@ -10,6 +11,7 @@ use crate::{
 };
 use chrono::Local;
 use indexmap::IndexSet;
+pub use preview::{ArchiveDetails, ArchiveSummary};
 use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use std::{
@@ -213,11 +215,20 @@ pub(crate) fn archived_vibe_export_items(
     db: &StudioDb,
     id: &str,
 ) -> StudioResult<Option<(ModelId, Vec<VibeItem>)>> {
-    let archived = db
-        .connection()
+    export_items(db, indexed_image(db, id)?)
+}
+
+pub(crate) fn indexed_image(db: &StudioDb, id: &str) -> StudioResult<ArchivedImage> {
+    db.connection()
         .query_row("SELECT * FROM archived_images WHERE id=?1", [id], from_row)
         .optional()?
-        .ok_or_else(missing)?;
+        .ok_or_else(missing)
+}
+
+fn export_items(
+    db: &StudioDb,
+    archived: ArchivedImage,
+) -> StudioResult<Option<(ModelId, Vec<VibeItem>)>> {
     let model = archived.model;
     if !has_archive_vibes(model, &archived.recipe, &archived.resolved) {
         return Ok(None);
@@ -260,24 +271,7 @@ fn json_field<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Res
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<ArchivedImage> {
     let recipe: GenerationRecipe = json_field(row, "recipe_json")?;
-    let model = row.get::<_, String>("model")?;
-    let model = serde_json::from_value(model.into()).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
-    })?;
-    Ok(ArchivedImage {
-        id: row.get("id")?,
-        path: row.get("path")?,
-        model,
-        model_hash: row.get("model_hash")?,
-        seed: row.get("seed")?,
-        width: row.get("width")?,
-        height: row.get("height")?,
-        starred: row.get("starred")?,
-        tags: json_field(row, "tags_json")?,
-        recipe,
-        resolved: json_field(row, "resolved_json")?,
-        created_at: row.get("created_at")?,
-    })
+    Ok(ArchiveSummary::from_row(row)?.with_recipe(recipe))
 }
 
 fn missing() -> StudioError {
@@ -296,8 +290,64 @@ pub fn query_archived_images(
     limit: usize,
     offset: usize,
 ) -> StudioResult<Vec<ArchivedImage>> {
-    let mut sql = String::from("SELECT id, path FROM archived_images WHERE 1=1");
+    let query = ArchiveQuery {
+        search_query,
+        tag,
+        model,
+        starred_only,
+        limit,
+        offset,
+    };
+    full_page(db, None, query)
+}
+
+pub(crate) struct ArchiveQuery<'a> {
+    pub search_query: Option<&'a str>,
+    pub tag: Option<&'a str>,
+    pub model: Option<ModelId>,
+    pub starred_only: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+pub(crate) fn full_page(
+    db: &StudioDb,
+    dir: Option<&Path>,
+    query: ArchiveQuery<'_>,
+) -> StudioResult<Vec<ArchivedImage>> {
+    let rows = summary_page(db, dir, query)?;
+    rows.into_iter()
+        .map(|row| {
+            let recipe = preview::indexed_recipe(db, &row.id)?;
+            Ok(row.with_recipe(recipe))
+        })
+        .collect()
+}
+
+fn summary_page(
+    db: &StudioDb,
+    dir: Option<&Path>,
+    query: ArchiveQuery<'_>,
+) -> StudioResult<Vec<ArchiveSummary>> {
+    let ArchiveQuery {
+        search_query,
+        tag,
+        model,
+        starred_only,
+        limit,
+        offset,
+    } = query;
+    let mut sql = String::from("SELECT id, path, model, model_hash, seed, width, height, starred, tags_json, resolved_json, created_at FROM archived_images WHERE 1=1");
     let mut args: Vec<Value> = Vec::new();
+    // Paths in the index are canonical. Use a literal prefix and exactly one
+    // path component, so e.g. %, _, sibling folders and nested roots stay isolated.
+    if let Some(dir) = dir {
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = format!("{}{sep}", db_path(dir)?.trim_end_matches(sep));
+        sql.push_str(" AND substr(path,1,length(?1))=?1 AND instr(substr(path,length(?1)+1),?2)=0");
+        args.push(prefix.into());
+        args.push(sep.to_string().into());
+    }
     if let Some(model) = model {
         sql.push_str(" AND model=?");
         args.push(model.as_str().to_owned().into());
@@ -329,7 +379,8 @@ pub fn query_archived_images(
     }
     const PAGE: usize = 128;
     sql.push_str(" ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?");
-    args.push((PAGE as i64).into());
+    let page_size = limit.clamp(1, PAGE);
+    args.push((page_size as i64).into());
     let mut scanned = 0;
     let mut skip = offset;
     let mut result = Vec::new();
@@ -338,35 +389,27 @@ pub fn query_archived_images(
         let paths = {
             let conn = db.connection();
             let mut stmt = conn.prepare_cached(&sql)?;
-            let rows = stmt.query_map(params_from_iter(&args), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
+            let rows = stmt.query_map(params_from_iter(&args), ArchiveSummary::from_row)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         args.pop();
         let count = paths.len();
         scanned += count as i64;
-        for (id, path) in paths {
-            if !Path::new(&path).is_file() {
+        for image in paths {
+            let path = Path::new(&image.path);
+            if dir.is_some_and(|root| path.parent() != Some(root)) || !path.is_file() {
                 continue;
             }
             if skip > 0 {
                 skip -= 1;
                 continue;
             }
-            let image = db
-                .connection()
-                .prepare_cached("SELECT * FROM archived_images WHERE id=?1")?
-                .query_row([id], from_row)
-                .optional()?;
-            if let Some(image) = image {
-                result.push(image);
-            }
+            result.push(image);
             if result.len() == limit {
                 break;
             }
         }
-        if count < PAGE {
+        if count < page_size {
             break;
         }
     }

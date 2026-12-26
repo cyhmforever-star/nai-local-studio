@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import type {
   AccountState,
+  ArchiveDetails,
+  ArchiveEntry,
   ArchivedImage,
   BootstrapState,
   CharacterCard,
@@ -12,6 +14,7 @@ import type {
   GenerationRecipe,
   ModelId,
   QueueItem,
+  QueueRow,
   ReverseImportResult,
   Snippet,
   StudioError,
@@ -57,18 +60,18 @@ export interface StudioIpc {
     recipe: GenerationRecipe,
     count: number,
     allowPaidSpendToken?: string | null,
-  ): Promise<QueueItem[]>
+  ): Promise<QueueRow[]>
   enqueueXySweep(
     spec: XySweepSpec,
     allowPaidSpendToken?: string | null,
-  ): Promise<QueueItem[]>
-  listQueue(): Promise<QueueItem[]>
-  pauseQueue(): Promise<QueueItem[]>
-  resumeQueue(allowPaidSpendToken?: string | null): Promise<QueueItem[]>
-  cancelQueueItem(id: string): Promise<QueueItem[]>
-  retryQueueItem(id: string, allowPaidSpendToken?: string | null): Promise<QueueItem[]>
-  removeQueueItem(id: string): Promise<QueueItem[]>
-  clearFinishedQueue(): Promise<QueueItem[]>
+  ): Promise<QueueRow[]>
+  listQueue(): Promise<QueueRow[]>
+  pauseQueue(): Promise<QueueRow[]>
+  resumeQueue(allowPaidSpendToken?: string | null): Promise<QueueRow[]>
+  cancelQueueItem(id: string): Promise<QueueRow[]>
+  retryQueueItem(id: string, allowPaidSpendToken?: string | null): Promise<QueueRow[]>
+  removeQueueItem(id: string): Promise<QueueRow[]>
+  clearFinishedQueue(): Promise<QueueRow[]>
   prepareVibeFromImage(
     imageBase64: string,
     name: string,
@@ -80,9 +83,12 @@ export interface StudioIpc {
   saveVibeBundle(vibes: VibeItem[]): Promise<boolean>
   saveArchivedVibePng(id: string): Promise<boolean>
   reverseImportImage(bytesBase64: string): Promise<ReverseImportResult>
-  listArchivedImages(params?: ArchiveQueryParams): Promise<ArchivedImage[]>
+  listArchivedImages(params?: ArchiveQueryParams): Promise<ArchiveEntry[]>
+  readArchiveThumbnail(id: string): Promise<string>
+  getArchiveDetails(id: string): Promise<ArchiveDetails>
+  getArchivedRecipe(id: string): Promise<GenerationRecipe>
   readArchivedImageDataUrl(id: string): Promise<string>
-  toggleArchivedStar(id: string, starred: boolean): Promise<ArchivedImage>
+  toggleArchivedStar(id: string, starred: boolean): Promise<ArchiveEntry>
   deleteArchivedImage(id: string, deleteFile: boolean): Promise<void>
   reindexArchive(): Promise<number>
   listSnippets(): Promise<Snippet[]>
@@ -162,6 +168,9 @@ const desktop: StudioIpc = {
     limit: params.limit ?? 50,
     offset: params.offset ?? 0,
   }),
+  readArchiveThumbnail: (id) => invoke('read_archive_thumbnail', { id }),
+  getArchiveDetails: (id) => invoke('get_archive_details', { id }),
+  getArchivedRecipe: (id) => invoke('get_archived_recipe', { id }),
   readArchivedImageDataUrl: (id) => invoke('read_archived_image_data_url', { id }),
   toggleArchivedStar: (id, starred) => invoke('toggle_archived_star', { id, starred }),
   deleteArchivedImage: (id, deleteFile) => invoke('delete_archived_image', { id, deleteFile }),
@@ -664,7 +673,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         }
         archived = [record, ...archived]
         archivedDataUrls.set(archId, dataUrl)
-        emit('ArchiveIndexed', record)
+        emit('ArchiveIndexed', record.id)
 
         queue = queue.map((item) => (
           item.id === runningItem.id
@@ -693,7 +702,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
             }
             archived = [gridRecord, ...archived]
             archivedDataUrls.set(gridId, dataUrl)
-            emit('ArchiveIndexed', gridRecord)
+            emit('ArchiveIndexed', gridRecord.id)
           }
         }
 
@@ -869,6 +878,23 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       const offset = params.offset ?? 0
       const limit = params.limit ?? 50
       return items.slice(offset, offset + limit)
+    },
+    async readArchiveThumbnail(id) {
+      return archivedDataUrls.get(id) ?? ''
+    },
+    async getArchivedRecipe(id) {
+      const img = archived.find((item) => item.id === id)
+      if (!img) throw { code: 'NotFound', data: 'Archived image' } satisfies StudioError
+      return img.recipe
+    },
+    async getArchiveDetails(id) {
+      const recipe = await this.getArchivedRecipe(id)
+      const eff = computeEffectiveState(recipe)
+      return {
+        steps: eff.effectiveSteps, sampler: eff.effectiveSampler, scale: recipe.scale,
+        prompt: recipe.prompt, negativePrompt: recipe.negativePrompt,
+        characters: recipe.characters, canExportVibe: false,
+      }
     },
     async readArchivedImageDataUrl(id) {
       const url = archivedDataUrls.get(id)
