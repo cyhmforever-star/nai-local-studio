@@ -436,14 +436,6 @@ fn finish_xy_cell(core: &StudioCore, dir: Option<&Path>, item: &QueueItem) -> Re
             sweeps::record_cell(core.db(), item, archive_id).map_err(grid_failure)?
         {
             if done.grid_archive_id.is_none() {
-                let local_dir;
-                let dir = match dir {
-                    Some(dir) => dir,
-                    None => {
-                        local_dir = core.writable_archive_dir().map_err(grid_failure)?;
-                        &local_dir
-                    }
-                };
                 archive_grid(core, dir, done).map_err(grid_failure)?;
             }
         }
@@ -459,22 +451,16 @@ fn grid_failure(err: StudioError) -> Failure {
     }
 }
 
-fn archive_grid(core: &StudioCore, dir: &Path, done: SweepContext) -> StudioResult<()> {
-    let canvas = render_xy_grid(
-        (done.cols, done.rows),
-        &done.x_title,
-        done.y_title.as_deref(),
-        &done.x_labels,
-        &done.y_labels,
-        |index| {
-            let id = done
-                .cells
-                .get(index)
-                .and_then(|cell| cell.archived_image_id.as_deref())
-                .ok_or(StudioError::Database)?;
-            read_indexed_png(core.db(), id)
-        },
-    )?;
+fn archive_grid(core: &StudioCore, dir: Option<&Path>, done: SweepContext) -> StudioResult<()> {
+    use crate::{
+        archive::{indexed_image, ArchiveDestination},
+        vibe::image_sha256,
+    };
+    use rusqlite::OptionalExtension;
+
+    let db = core.db();
+    let id = Uuid::parse_str(&done.sweep_id).map_err(|_| StudioError::Database)?;
+    let id = format!("xy-grid-{}", id.simple());
     let prompt = if done.base_recipe.prompt.trim().is_empty() {
         "xy-grid".to_owned()
     } else {
@@ -486,17 +472,78 @@ fn archive_grid(core: &StudioCore, dir: &Path, done: SweepContext) -> StudioResu
         seed: done.seed,
         characters: done.base_recipe.characters.clone(),
     };
-    let png = encode_archival_grid(canvas, &done.base_recipe, &resolved)?;
-    let grid = archive_png_as(
-        core.db(),
-        dir,
+    let output = sweeps::grid_output(db, &done.sweep_id)?;
+    let (output, png) = match output.as_ref().map(sweeps::GridOutput::read_png) {
+        Some(Ok(Some(bytes))) => (output.ok_or(StudioError::Database)?, bytes),
+        Some(Err(err)) => return Err(err),
+        Some(Ok(None)) | None => {
+            let path = match output {
+                Some(output) => output.path,
+                None => {
+                    let dir =
+                        dir.map_or_else(|| core.writable_archive_dir(), |dir| Ok(dir.into()))?;
+                    dir.join(format!("NAI_{id}.png"))
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| StudioError::InvalidArchiveDirectory)?
+                }
+            };
+            let canvas = render_xy_grid(
+                (done.cols, done.rows),
+                &done.x_title,
+                done.y_title.as_deref(),
+                &done.x_labels,
+                &done.y_labels,
+                |index| {
+                    let id = done
+                        .cells
+                        .get(index)
+                        .and_then(|cell| cell.archived_image_id.as_deref())
+                        .ok_or(StudioError::Database)?;
+                    read_indexed_png(db, id)
+                },
+            )?;
+            let png = encode_archival_grid(canvas, &done.base_recipe, &resolved)?;
+            let output = sweeps::GridOutput {
+                path,
+                sha256: image_sha256(&png),
+            };
+            sweeps::reserve_grid(db, &done.sweep_id, &output)?;
+            (output, png)
+        }
+    };
+    let grid = match archive_png_as(
+        db,
+        ArchiveDestination::Staged {
+            id: &id,
+            path: Path::new(&output.path),
+        },
         &png,
         &done.base_recipe,
         &resolved,
         done.base_recipe.model,
         None,
-    )?;
-    sweeps::record_grid(core.db(), done, &grid.id)?;
+    ) {
+        Err(StudioError::Database) => {
+            // A manual directory scan may have indexed the published sheet
+            // first. Adopt only the exact reserved path and verified bytes.
+            let indexed_id: Option<String> = db
+                .connection()
+                .query_row(
+                    "SELECT id FROM archived_images WHERE path=?1",
+                    [&output.path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let indexed_id = indexed_id.ok_or(StudioError::Database)?;
+            if read_indexed_png(db, &indexed_id)? != png {
+                return Err(StudioError::Database);
+            }
+            indexed_image(db, &indexed_id)?
+        }
+        result => result?,
+    };
+    sweeps::record_grid(db, &done.sweep_id, &grid.id)?;
     core.event_sink().emit_archive_indexed(grid);
     Ok(())
 }
