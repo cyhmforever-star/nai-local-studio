@@ -14,6 +14,7 @@ pub mod protocol;
 pub mod queue;
 pub mod studio;
 pub mod tags;
+mod updater;
 pub mod vault;
 pub mod vibe;
 pub mod xy;
@@ -27,6 +28,9 @@ use tauri_plugin_dialog::DialogExt;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .manage(updater::Updates::default())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -56,6 +60,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updater::check_for_update,
+            updater::install_update,
             commands::get_bootstrap_state,
             commands::save_api_token,
             commands::clear_api_token,

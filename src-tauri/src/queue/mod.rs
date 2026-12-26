@@ -3,6 +3,7 @@
 mod archive_recovery;
 mod controls;
 pub mod events;
+mod install;
 pub mod store;
 mod sweeps;
 mod worker;
@@ -41,6 +42,7 @@ pub fn xy_parameter_title(parameter: XyParameter) -> &'static str {
 struct QueueState {
     paused: bool,
     worker_active: bool,
+    installing_update: bool,
     cancel_requested: Option<String>,
 }
 
@@ -188,7 +190,7 @@ fn submit(
     mut sweep: Option<SweepContext>,
     token: Option<&str>,
 ) -> StudioResult<Vec<QueueItem>> {
-    let state = core.queue().state.lock();
+    let state = core.queue().lock_submission()?;
     let prices = core.authorize_batch(&recipes.iter().collect::<Vec<_>>(), token)?;
     let now = Utc::now().timestamp();
     let items: Vec<_> = recipes

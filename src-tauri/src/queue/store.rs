@@ -47,6 +47,14 @@ pub fn load_queue_item(db: &StudioDb, id: &str) -> StudioResult<Option<QueueItem
     json.as_deref().map(parse_item).transpose()
 }
 
+pub(super) fn has_active_items(db: &StudioDb) -> StudioResult<bool> {
+    Ok(db.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_items WHERE status IN ('Pending','Running'))",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn next_pending_queue_item(db: &StudioDb) -> StudioResult<Option<QueueItem>> {
     let json: Option<String> = db
         .connection()

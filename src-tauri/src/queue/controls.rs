@@ -54,7 +54,7 @@ impl StudioCore {
         &self,
         allow_paid_spend_token: Option<String>,
     ) -> StudioResult<Vec<QueueItem>> {
-        let mut state = self.queue().state.lock();
+        let mut state = self.queue().lock_submission()?;
         let mut items = self.list_queue()?;
         let mut runnable: Vec<_> = items
             .iter_mut()
@@ -128,7 +128,7 @@ impl StudioCore {
         id: &str,
         allow_paid_spend_token: Option<String>,
     ) -> StudioResult<Vec<QueueItem>> {
-        let state = self.queue().state.lock();
+        let state = self.queue().lock_submission()?;
         let mut item = self.queue_item(id)?;
         if matches!(
             item.status,

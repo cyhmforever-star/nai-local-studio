@@ -29,7 +29,8 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 impl GenerationQueue {
     pub(super) fn start_worker_if_idle(&self, core: StudioCore) {
         let mut state = self.state.lock();
-        if state.worker_active
+        if state.installing_update
+            || state.worker_active
             || (state.paused && !matches!(store::next_pending_archive(core.db()), Ok(Some(_))))
         {
             return;
