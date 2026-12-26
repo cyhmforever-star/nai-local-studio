@@ -1,7 +1,7 @@
-use super::{check_settings, decode_base64, image_sha256, invalid};
+use super::{base64_payload, check_settings, decode_base64, image_sha256, invalid};
 use crate::{
     db::StudioDb,
-    domain::{EncodedVibePayload, ModelId, VibeItem},
+    domain::{EncodedVibePayload, ModelId, QueueItem, VibeItem},
     gateway::NovelAiGateway,
     StudioError, StudioResult,
 };
@@ -39,10 +39,19 @@ pub fn params_key(information_extracted: f64, mask: Option<&str>) -> String {
     hex::encode(digest.finalize())
 }
 
-/// The local SQLite key substitutes the mask's SHA-256 for the mask text.
+/// Hash the same canonical STANDARD payload the HTTP decoder consumes. This
+/// preserves ordinary keys while ignoring data URLs and Base64 line wrapping.
 pub fn params_sha256(information_extracted: f64, mask: Option<&str>) -> String {
-    let digest = mask.map(|s| image_sha256(s.as_bytes()));
+    let digest = mask.map(|s| image_sha256(base64_payload(s).as_bytes()));
     params_key(information_extracted, digest.as_deref())
+}
+
+/// v1/v2 hashed the original text. Keep those paid results readable, but
+/// never use the old spelling to reserve a new request.
+pub(super) fn legacy_params(info: f64, mask: Option<&str>) -> Option<String> {
+    let raw = mask?;
+    (raw.starts_with("data:") || raw.bytes().any(|b| b.is_ascii_whitespace()))
+        .then(|| params_key(info, Some(&image_sha256(raw.as_bytes()))))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -50,6 +59,7 @@ struct CacheKey {
     image: String,
     model: ModelId,
     params: String,
+    legacy: Option<String>,
 }
 
 impl CacheKey {
@@ -58,29 +68,35 @@ impl CacheKey {
             image: image_sha256(bytes),
             model,
             params: params_sha256(info, mask),
+            legacy: legacy_params(info, mask),
         }
     }
 
     fn lookup(&self, conn: &Connection) -> StudioResult<Option<EncodedVibePayload>> {
-        let encoding: Option<String> = conn.query_row(
-            "SELECT encoding FROM vibe_cache WHERE image_sha256=?1 AND model=?2 AND params_sha256=?3",
-            params![self.image, self.model.as_str(), self.params],
-            |row| row.get(0),
-        ).optional()?;
+        let encoding: Option<String> = conn
+            .query_row(
+                "SELECT encoding FROM vibe_cache WHERE image_sha256=?1 AND model=?2
+             AND params_sha256 IN (?3, ?4) ORDER BY params_sha256=?3 DESC LIMIT 1",
+                params![self.image, self.model.as_str(), self.params, self.legacy],
+                |row| row.get(0),
+            )
+            .optional()?;
         Ok(encoding.map(|encoding| self.payload(encoding)))
+    }
+
+    fn insert_reservation(&self, conn: &Connection) -> StudioResult<bool> {
+        Ok(conn.execute(
+            "INSERT INTO vibe_encode_reservations (image_sha256, model, params_sha256)
+             VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            params![self.image, self.model.as_str(), self.params],
+        )? != 0)
     }
 
     fn reserve(&self, db: &StudioDb) -> StudioResult<Option<EncodedVibePayload>> {
         let mut conn = db.connection();
         let tx = conn.transaction()?;
         let hit = self.lookup(&tx)?;
-        if hit.is_none()
-            && tx.execute(
-                "INSERT INTO vibe_encode_reservations (image_sha256, model, params_sha256)
-                 VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                params![self.image, self.model.as_str(), self.params],
-            )? == 0
-        {
+        if hit.is_none() && !self.insert_reservation(&tx)? {
             return Err(encoding_blocked());
         }
         tx.commit()?;
@@ -140,12 +156,17 @@ pub(crate) fn matching_encoding<'a>(
     portable: &str,
 ) -> Option<&'a EncodedVibePayload> {
     let local = params_sha256(vibe.information_extracted, vibe.mask.as_deref());
+    let legacy = legacy_params(vibe.information_extracted, vibe.mask.as_deref());
     let mut variants = vibe.encodings.iter().filter(|entry| {
         entry.model == model && !entry.encoding.is_empty() && !entry.encoding.contains('\0')
     });
     variants
         .clone()
-        .find(|e| e.params_sha256 == local || e.params_sha256 == portable)
+        .find(|e| {
+            e.params_sha256 == local
+                || e.params_sha256 == portable
+                || legacy.as_ref() == Some(&e.params_sha256)
+        })
         .or_else(|| {
             if vibe.image_base64.as_deref().is_none_or(str::is_empty) {
                 variants.next()
@@ -173,6 +194,42 @@ fn source_bytes(vibe: &VibeItem) -> StudioResult<Vec<u8>> {
         return Err(invalid("Empty Vibe source image"));
     }
     Ok(bytes)
+}
+
+/// Pre-v3 queues cannot tell which encode was in flight at interruption.
+/// Reserve only unresolved, active inputs, in the same migration transaction.
+/// A matching paid vector always takes precedence over a reservation.
+pub(crate) fn reserve_legacy_ambiguous(conn: &Connection) -> StudioResult<()> {
+    let mut stmt = conn.prepare(
+        "SELECT item_json FROM queue_items WHERE status IN ('Running', 'MaybeProcessed')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let json: String = row.get(0)?;
+        let item: QueueItem = serde_json::from_str(&json).map_err(|_| StudioError::Database)?;
+        let recipe = item.recipe;
+        if recipe.model.is_v5() || recipe.precise_references.iter().any(|r| r.enabled) {
+            continue;
+        }
+        for vibe in recipe.vibes.iter().filter(|v| v.enabled) {
+            if !matches!(stored(vibe, recipe.model), Ok(None)) {
+                continue;
+            }
+            let Ok(bytes) = source_bytes(vibe) else {
+                continue;
+            };
+            let key = CacheKey::new(
+                &bytes,
+                recipe.model,
+                vibe.information_extracted,
+                vibe.mask.as_deref(),
+            );
+            if key.lookup(conn)?.is_none() {
+                key.insert_reservation(conn)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn pending(db: &StudioDb, vibe: &VibeItem, model: ModelId) -> StudioResult<Option<CacheKey>> {
@@ -215,7 +272,7 @@ pub fn count_uncached_vibes(
     let mut unique = HashSet::new();
     for vibe in vibes.iter().filter(|v| v.enabled) {
         if let Some(key) = pending(db, vibe, model)? {
-            unique.insert(key);
+            unique.insert((key.image, key.model, key.params));
         }
     }
     Ok(unique.len())

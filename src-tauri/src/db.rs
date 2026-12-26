@@ -70,6 +70,7 @@ impl StudioDb {
             if !has_settings {
                 write_settings(&tx, &StudioSettings::default())?;
             }
+            crate::vibe::reserve_legacy_ambiguous(&tx)?;
             tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;

@@ -38,9 +38,11 @@ pub(crate) fn attach_cached_vibe_encodings(db: &StudioDb, vibe: &mut VibeItem) -
     let portable = params_key(vibe.information_extracted, vibe.mask.as_deref());
     let conn = db.connection();
     let mut stmt = conn.prepare_cached(
-        "SELECT model, encoding FROM vibe_cache WHERE image_sha256=?1 AND params_sha256=?2",
+        "SELECT model, encoding FROM vibe_cache WHERE image_sha256=?1 AND params_sha256 IN (?2, ?3)
+         ORDER BY params_sha256=?2 DESC",
     )?;
-    let mut rows = stmt.query(params![image, local])?;
+    let legacy = super::cache::legacy_params(vibe.information_extracted, vibe.mask.as_deref());
+    let mut rows = stmt.query(params![image, local, legacy])?;
     while let Some(row) = rows.next()? {
         let Ok(Some(model)) = model_id(&row.get::<_, String>(0)?) else {
             continue;

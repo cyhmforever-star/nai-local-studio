@@ -3,11 +3,11 @@ mod cache;
 mod files;
 mod http;
 
-pub(crate) use cache::matching_encoding;
 pub use cache::{
     count_uncached_vibes, encode_or_get_cached_vibe, is_vibe_cached, params_key, params_sha256,
     VibeCache,
 };
+pub(crate) use cache::{matching_encoding, reserve_legacy_ambiguous};
 pub(crate) use files::{attach_cached_vibe_encodings, decode_naidata};
 pub use files::{
     embed_naidata, encoding_vibe, export_naiv4vibe, export_naiv4vibebundle, extract_naidata,
@@ -33,20 +33,21 @@ fn check_settings(model: ModelId, info: f64, strength: f64) -> StudioResult<()> 
     Ok(())
 }
 
-fn decode_base64(value: &str) -> StudioResult<Vec<u8>> {
+fn base64_payload(value: &str) -> std::borrow::Cow<'_, str> {
     let value = value
         .strip_prefix("data:")
         .and_then(|s| s.split_once(";base64,"))
         .map_or(value, |(_, data)| data);
-    let compact;
-    let value = if value.bytes().any(|b| b.is_ascii_whitespace()) {
-        compact = value.split_ascii_whitespace().collect::<String>();
-        compact.as_str()
+    if value.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(value.split_ascii_whitespace().collect())
     } else {
-        value
-    };
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+fn decode_base64(value: &str) -> StudioResult<Vec<u8>> {
     STANDARD
-        .decode(value)
+        .decode(base64_payload(value).as_bytes())
         .map_err(|_| invalid("Invalid Vibe base64 data"))
 }
 
