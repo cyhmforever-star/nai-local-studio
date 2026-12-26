@@ -4,18 +4,26 @@
 
 ### Local results — 2026-12-26, macOS arm64
 
-**201 offline test passes, no failures:** 117 default Rust + 1 opt-in Rust + 43 Vitest + 40 release tests. The manual and packaging checks below are additional and are not included in that count.
+**219 offline test passes, no failures:** 118 default Rust + 1 opt-in Rust + 49 Vitest + 51 release tests. The manual and packaging checks below are additional and are not included in that count.
 
 | Check | Observed |
 | --- | --- |
-| Rust 1.101.0 | 117 default passes and 1 separately selected high-entropy XY test. Formatting and locked, offline, all-target Clippy with warnings denied passed. Update tests cover an active queue, work arriving mid-download, blocked retries, failure cleanup, restart reservation, version selection, release paths and IPC error redaction. |
-| UI | 43 Vitest passes in 3 files. TypeScript and Vite production build passed. The WebView CSP and capabilities are unchanged from 0.2.0. |
-| Release tooling | 40 passes on Python 3.14.2 and Node.js 24.13.0. Covered key and version mismatches, altered packages even after rehashing, draft completeness, moved tags, failed uploads and refusal to overwrite. Shell syntax, `node --check scripts/verify-updater.mjs`, actionlint 1.7.12 and `git diff --check` passed. |
-| Chromium, mocked desktop IPC | At 920×620 and 1440×920: checked opt-in behavior, pending/running jobs, long keyboard-scrollable plain-text notes, download with and without a total, Esc during installation flow, latest version, offline → retry, and disabled preview. One install call, no off-origin requests, no page errors or horizontal dialog overflow. |
+| Rust 1.101.0 | 118 default passes and 1 separately selected high-entropy XY test (94.29 s). Formatting and locked, offline, all-target Clippy with warnings denied passed. Update tests cover an active queue, work arriving mid-download, blocked retries, failed installer launch, restart ownership, version selection, release paths and IPC error redaction. |
+| UI | 49 Vitest passes in 3 files. TypeScript and Vite production build passed. The WebView CSP and capabilities are unchanged from 0.2.0. |
+| Release tooling | 51 passes on Python 3.14.2 and Node.js 24.13.0. Covered key and version mismatches, altered packages even after rehashing, draft completeness, moved tags, failed uploads and refusal to overwrite. Shell syntax, `node --check scripts/verify-updater.mjs`, actionlint 1.7.12 and `git diff --check` passed. |
+| Chromium and Edge 159, mocked desktop IPC | At 920×620 and 1440×920: checked opt-in behavior, pending/running jobs, failed queue reads and delayed retries, long keyboard-scrollable plain-text notes, download with and without a total, Esc during installation flow, latest version, offline → retry, and disabled preview. One install call per successful flow, no off-origin requests, no page errors or horizontal dialog overflow. |
 | Native package | Tauri CLI 2.13.1 built the arm64 application, DMG and signed `.app.tar.gz`. The read-only mounted DMG and extracted updater contained byte-identical app files. `hdiutil verify`, bundle identity and version, system-only dynamic linkage and `codesign --verify --deep --strict` passed. The build without an updater key also produced a verified DMG and no signed update artifacts. |
 | Offline update probe | Tauri updater 2.14.1 rejected damaged bytes and a substituted version without changing a temporary stub `.app`. The valid staged update replaced only that stub; its new version was 0.3.0 and the resource seal passed. Separately, with a disposable signer and synthetic installers, both `stage` commands and `assemble` produced nine files. Tauri parsed the resulting manifest and verified macOS, NSIS and MSI signatures. |
 
 These checks used no live NovelAI requests or Anlas, no user vault or database, and no installed copy. The isolated macOS replacement did not launch the app. It does not establish Windows installer execution, OS relaunch, Apple notarization or Authenticode signing. For published files always use checksums from the same release, not a local build.
+
+### Regressions caught before release
+
+- **Queue safety:** a failed initial queue read could look like an empty queue. The update button now stays disabled during failure and retry, and stale responses cannot replace newer queue state. The browser test confirmed no install request before a successful idle snapshot.
+- **Restart ownership:** the previous macOS instance could retain the database lock while the new instance opened it. The regression test now opens the database after a successful handoff while the old core is still alive. A simulated rejected installer launch keeps the lock, releases the installation reservation and permits retry. On Windows the updater no longer clears the window before learning whether the installer launched.
+- **Signing scope:** the bundler could pass the signing environment to WiX or NSIS. The local candidate was bundled without signing variables, then signed separately with the release version and verified with the configured public key. Workflow tests check that only a gated signing step can read the secret.
+- **Publication order:** history checks reject a secret added and deleted in separate commits. A rerun cannot use CI jobs completed after the original tag workflow started. Simulated changes to `main`, CI, repository visibility or release notes during upload leave the draft unpublished.
+- **Windows checkout:** with Git `core.autocrlf=true`, both shell scripts previously failed `bash -n`. A fresh local clone now checks them out as LF while Python sources and the changelog use CRLF. Both shell syntax checks, tag preflight and all 51 release tests passed in that clone; these are repeats, not additional test cases.
 
 ### Reproduce from the repository root
 
