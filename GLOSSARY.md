@@ -33,7 +33,7 @@ NovelAI's replenishing Opus free-generation allowance for V5 models; once deplet
 _Avoid_: free credits, trial quota
 
 **Anlas Guardrail**:
-A local policy that previews exact Anlas consumption (accounting for subscription tier, Opus free eligibility, resolution, steps, uncached Vibe encoding, multi-vibe count, and Precise Reference usage) and blocks or warns before paid Anlas are spent.
+A local policy that conservatively estimates Anlas consumption (accounting for subscription tier, Opus free eligibility, resolution, steps, uncached Vibe encoding, multi-vibe count, and Precise Reference usage) and blocks or warns before paid Anlas are spent. The service determines actual charges.
 _Avoid_: quota limiter
 
 **Snippet**:

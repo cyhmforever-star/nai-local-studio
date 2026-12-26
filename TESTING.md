@@ -1,6 +1,44 @@
 # Empirical Verification & Packaging Audit (`TESTING.md`)
 
-## Review verification — 2026-12-26, macOS arm64, bundle 0.1.0
+## 0.2.0 release candidate — 2026-12-26, macOS arm64
+
+**166 local test passes, no failures:** 108 default Rust tests + 1 opt-in Rust stress test + 32 Vitest tests + 25 Python release tests. Tests used temporary storage, memory credentials, fake gateways, loopback HTTP and mock IPC. No live NovelAI requests, paid Anlas, personal archives, real vault entries, installed clients or production databases were used.
+
+| Check | Result and scope |
+| --- | --- |
+| Rust stable 1.101.0 | `cargo fmt --check`, locked offline tests and all-target Clippy with warnings denied passed. Coverage includes v1/v2 → v3 migrations, session-bound quotes, uncertain Vibe requests, partial responses, local-only recovery, emergency spooling, replaced files, restartable XY sheets, cache reuse and private-source export boundaries. The opt-in high-entropy sheet passed preview and reindex in 92.29 s. |
+| UI | 32 passes in 2 files, including settings version vs Tauri metadata. TypeScript and Vite 8.4.6 production build passed. |
+| Chromium preview | At 920×620 and 1440×920: version visible in settings, no horizontal dialog overflow, footers in view, focus inside dialogs. Cancelled the 8-run quote (208 simulated Anlas); rejected 42 cells, cancelled and reopened a 2×2 quote with inputs intact, then confirmed exactly 4 mock jobs (104 simulated Anlas). No off-origin requests or page errors. |
+| Release tooling | Python 3.14.2, 25 passes. Temporary Git repositories and local shims exercise version and tag mismatches, sensitive paths including recovery files, partial artifacts, draft digest checks and refusal to overwrite. Shell syntax and `git diff --check` passed. |
+| Tauri CLI 2.13.1 | `.app` 21.72 MiB; `com.cyhm.nai-desktop-studio` 0.2.0, Mach-O arm64, 16 system links only. DMG 8,192,139 bytes; `hdiutil verify` VALID. The initial linker-only signature failed strict bundle verification. Explicit ad-hoc signing sealed the resources; `codesign --verify --deep --strict` passed both on disk and inside the read-only mounted DMG. |
+
+SHA-256 of this **local** DMG: `7831a368c723479596e1f71ea9aa6893bb5dcb608fc8707d228178cf46be515b`. Independently built installers can differ. For distributed packages use the **same release's** `SHA256SUMS`, not this hash. See the [upgrade checklist](README.md#upgrade), [CI runs](https://github.com/cyhmforever-star/nai-local-studio/actions/workflows/ci.yml) and [installer runs](https://github.com/cyhmforever-star/nai-local-studio/actions/workflows/release.yml). The table records local checks only; it does not claim a Windows installation, live billing validation, Apple notarization, Developer ID or Authenticode signing.
+
+### Reproduce 0.2.0 with dependencies cached
+
+```bash
+set -e
+pnpm run test
+pnpm run build
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib high_entropy_xy_sheet_fits_archive_and_can_be_previewed_and_reindexed -- --ignored
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --offline --all-targets -- -D warnings
+python3 -B scripts/test_release.py  # Python >= 3.11
+bash -n scripts/publish-github.sh
+bash -n scripts/verify-macos-dmg.sh
+git diff --check
+CI=true CARGO_NET_OFFLINE=true pnpm tauri build --ci
+bash scripts/verify-macos-dmg.sh 'src-tauri/target/release/bundle/dmg/NAI Local Studio_0.2.0_aarch64.dmg'
+# After committing: checks the committed branch SHA, does not push or create a tag.
+./scripts/publish-github.sh --dry-run --branch "$(git branch --show-current)" --tag v0.2.0
+```
+
+For the browser smoke test, follow the mock preview steps in the historical section and also check the version in settings and the exact count of four queue items. Do not launch an installed client or enter a real token.
+
+---
+
+## Historical review — 2026-12-26, macOS arm64, bundle 0.1.0
 
 **86 passed, 0 failed.** These results supersede the original M1–M4 totals and bundle checksums below. This is a local build, not a published release. No production credentials, user database, live NovelAI requests or Anlas were used. No native app launch, Windows build, hosted CI run, live billing comparison or Apple notarization was performed.
 

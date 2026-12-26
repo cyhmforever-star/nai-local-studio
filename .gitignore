@@ -19,5 +19,6 @@ Thumbs.db
 *.local
 *.sqlite
 *.sqlite.lock
+*.sqlite.archive-recovery/
 *.sqlite-wal
 *.sqlite-shm

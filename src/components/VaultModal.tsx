@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Check, FolderOpen, KeyRound, LockKeyhole, RefreshCw, Trash2, X } from 'lucide-react'
+import { version } from '../../package.json'
 import type { BootstrapState } from '../types/domain'
 
 interface Props {
@@ -104,6 +105,7 @@ export function VaultModal({
         </section>
         {error && <p className="message" role="alert">{error}</p>}
         <footer>
+          <span className="muted-caption">NAI Local Studio v{version}</span>
           <span aria-live="polite">{busy ? '正在处理…' : ''}</span>
           <button type="button" className="outline" onClick={onClose}>完成</button>
         </footer>

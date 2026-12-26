@@ -91,7 +91,10 @@ def committed_version(commit, tag=None):
 
 
 def sensitive_path(path):
-    name = path.rsplit(b"/", 1)[-1].lower()
+    parts = path.lower().split(b"/")
+    if any(part.endswith(b".sqlite.archive-recovery") for part in parts):
+        return True  # Emergency spool files may contain received images and private recipes.
+    name = parts[-1]
     return name in (b"handoff.md", b".env") or name.startswith(b".env.") or name.endswith(
         (b".sqlite", b".sqlite3", b".db", b".sqlite-wal", b".sqlite-shm", b".sqlite.lock")
     )

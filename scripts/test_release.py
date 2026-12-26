@@ -210,7 +210,8 @@ class GitPreflightTests(unittest.TestCase):
         self.script("-n", "--tag", "v0.2.0", "--allow-dirty")
 
     def test_recursive_sensitive_path_guard_checks_index_and_target(self):
-        for path in ("nested/.env.local", "nested/HANDOFF.md", "nested/归档.sqlite"):
+        for path in ("nested/.env.local", "nested/HANDOFF.md", "nested/归档.sqlite",
+                     "nested/studio.sqlite.archive-recovery/item/0.png"):
             with self.subTest(path=path):
                 self.write(path, "fixture\n")
                 self.git("add", "--", path)

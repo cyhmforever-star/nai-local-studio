@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { emit } from '@tauri-apps/api/event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { productName, version } from '../../src-tauri/tauri.conf.json'
 import App from '../App'
 import { createPreviewIpc, createStudioIpc } from '../lib/ipc'
 import type { AccountState, StudioSettings } from '../types/domain'
@@ -34,6 +35,13 @@ afterEach(() => {
 })
 
 describe('Token Vault and account state', () => {
+  it('shows the packaged desktop version in settings', async () => {
+    const user = userEvent.setup()
+    render(<App client={createPreviewIpc()} />)
+    const modal = await openSettings(user)
+    expect(modal.getByText(`${productName} v${version}`)).toBeVisible()
+  })
+
   it('sends a masked password input only to save_api_token and refreshes the live subscription', async () => {
     const user = userEvent.setup()
     const initial = await createPreviewIpc().getBootstrapState()

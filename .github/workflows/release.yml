@@ -88,7 +88,7 @@ jobs:
       - name: Run Rust Core & Integration Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
-      # Default unsigned installers (ad-hoc macOS app); no signing secrets are required.
+      # The macOS app has an ad-hoc resource seal, not a Developer ID signature.
       - name: Build native Tauri v2 desktop installers (${{ matrix.target }})
         shell: bash
         env:
@@ -103,6 +103,29 @@ jobs:
         run: >-
           python -B scripts/release.py stage ${{ matrix.label }}
           "$CARGO_TARGET_DIR/${{ matrix.target }}/release/bundle" release-installers
+
+      - name: Verify the staged DMG and its embedded arm64 application
+        if: runner.os == 'macOS'
+        run: bash scripts/verify-macos-dmg.sh release-installers/nai-local-studio-macos-arm64.dmg
+
+      - name: Check Windows installer versions and MSI architecture without installing
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $expected = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $exe = (Get-Item 'release-installers/nai-local-studio-windows-x64-setup.exe').VersionInfo
+          $msi = (Get-Item 'release-installers/nai-local-studio-windows-x64.msi').FullName
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.OpenDatabase($msi, 0)
+          $view = $db.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductVersion'")
+          $view.Execute()
+          $version = $view.Fetch().StringData(1)
+          $view.Close()
+          $template = $db.SummaryInformation(0).Property(7)
+          Write-Host "NSIS: $($exe.ProductVersion); MSI: $version ($template)"
+          if ($exe.ProductVersion -ne $expected -or $version -notin @($expected, "$expected.0") -or $template -notmatch '^x64;') {
+            throw "Expected NAI Local Studio $expected for Windows x64"
+          }
 
       - name: Upload installer artifacts (${{ matrix.artifact_name }})
         uses: actions/upload-artifact@v4
