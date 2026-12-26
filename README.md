@@ -147,7 +147,7 @@ flowchart LR
 ## 5. 本地开发、测试与 macOS 原生打包指南
 
 ### 环境要求
-- **Node.js** `>= 22`（推荐 Node 24）与 **pnpm** `>= 10`
+- **Node.js** 24 与 **pnpm** `>= 10`（发布校验也会调用 Node 的原生签名验证）
 - **Rust** `stable` 工具链（含 `cargo`、`rustfmt`、`clippy`）
 - **Python** `>= 3.11`（发布检查使用标准库 `tomllib`，必要时用 `PYTHON` 指定解释器）
 - **macOS**（Apple Silicon `aarch64-apple-darwin` 或 Intel，含 Xcode Command Line Tools）或 **Windows 10/11 x64**（MSVC Build Tools + WebView2）
@@ -186,7 +186,7 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 本项目内置两套跨平台 GitHub Actions 工作流：
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：向 `main`、`feat/**` 推送或提出 PR 时，在 `macos-15` 和 `windows-2025` 上分别执行发布脚本回归、前端测试与构建、Rust 格式化检查、Clippy 与测试（零付费 API 调用）。
 - [`.github/workflows/release.yml`](.github/workflows/release.yml)：手动触发只构建常规安装包，不发布更新。正式版使用与 `main` 上已验证提交对应的稳定标签 `vX.Y.Z`，在两个原生运行器上构建。
-  - `windows-2025`（`x86_64-pc-windows-msvc`）：NSIS EXE、WiX MSI 及各自的更新签名。Tauri 按安装类型选择包，默认的 `windows-x86_64` 条目使用 EXE。
+  - `windows-2025`（`x86_64-pc-windows-msvc`）：NSIS EXE、WiX MSI 及各自的更新签名。Tauri 按安装类型选择包，`windows-x86_64` 使用 EXE，`windows-x86_64-msi` 使用 MSI。
   - `macos-15`（`aarch64-apple-darwin`）：供用户安装的 DMG，以及 `darwin-aarch64` 更新使用的 `.app.tar.gz` 和 `.sig`。
   - 汇总任务校验版本、安装包和签名，生成 Tauri v2 `latest.json` 及覆盖其他附件的 `SHA256SUMS`。所有附件先上传到同一草稿，核对名称、大小、SHA-256 与标签提交后再公开。不会自动覆盖已有 Release 或同名草稿。
 
@@ -194,7 +194,7 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 
 官方发布使用 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，有密码时另设 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥只应离线保管并备份到安全位置，不能放进仓库、构建产物、日志或 `VITE_*` 环境变量。遗失私钥后，已安装的客户端无法信任一把新密钥，需要用户手动安装带新公钥的版本。
 
-独立分发的 fork 应使用自己的仓库地址、更新清单、密钥对和发布校验规则，不能沿用官方更新通道。参阅 [Tauri 更新签名文档](https://v2.tauri.app/plugin/updater/)。
+独立分发的 fork 应使用自己的仓库地址、更新清单和密钥对，同时更新原生端的下载地址校验、`scripts/release.py` 中的公钥指纹和工作流的仓库限制，不能沿用官方更新通道。参阅 [Tauri 更新签名文档](https://v2.tauri.app/plugin/updater/)。
 
 ### 维护者：试构建与正式发布
 
