@@ -6,18 +6,31 @@ use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{params, Connection};
 use std::{
     fs::{File, OpenOptions, TryLockError},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub struct StudioDb {
     connection: Mutex<Connection>,
     // Held until the last StudioCore (including its worker) has gone away.
     _owner: Option<File>,
+    archive_recovery_dir: Option<PathBuf>,
 }
 
 impl StudioDb {
     pub fn open(path: impl AsRef<Path>) -> StudioResult<Self> {
         let path = path.as_ref();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let recovery_dir = path
+            .file_name()
+            .zip(parent.canonicalize().ok())
+            .map(|(name, dir)| {
+                let mut path = dir.join(name).into_os_string();
+                path.push(".archive-recovery");
+                path.into()
+            });
         // SQLite serializes transactions, not a worker's entire POST. An OS
         // lock must precede migrations and interrupted-queue recovery. Leave
         // the empty sidecar in place; closing the handle releases the lock.
@@ -34,14 +47,18 @@ impl StudioDb {
             Err(TryLockError::WouldBlock) => return Err(StudioError::DatabaseInUse),
             Err(TryLockError::Error(err)) => return Err(err.into()),
         }
-        Self::initialize(Connection::open(path)?, Some(owner))
+        Self::initialize(Connection::open(path)?, Some(owner), recovery_dir)
     }
 
     pub fn in_memory() -> StudioResult<Self> {
-        Self::initialize(Connection::open_in_memory()?, None)
+        Self::initialize(Connection::open_in_memory()?, None, None)
     }
 
-    fn initialize(mut conn: Connection, owner: Option<File>) -> StudioResult<Self> {
+    fn initialize(
+        mut conn: Connection,
+        owner: Option<File>,
+        archive_recovery_dir: Option<PathBuf>,
+    ) -> StudioResult<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
         // A paid send relies on its reservation having reached durable storage.
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -76,7 +93,12 @@ impl StudioDb {
         Ok(Self {
             connection: Mutex::new(conn),
             _owner: owner,
+            archive_recovery_dir,
         })
+    }
+
+    pub(crate) fn archive_recovery_dir(&self) -> Option<&Path> {
+        self.archive_recovery_dir.as_deref()
     }
 
     /// Short, synchronous queries only. Release the guard before any await.

@@ -209,6 +209,63 @@ fn publish_staged_png(dir: &Path, path: &Path, bytes: &[u8]) -> StudioResult<()>
     sync_archive_dir(dir)
 }
 
+fn staged_index(
+    conn: &rusqlite::Connection,
+    id: &str,
+    bytes: &[u8],
+) -> StudioResult<Option<(String, bool)>> {
+    let indexed: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT path, png_sha256 FROM archived_images WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((path, digest)) = indexed else {
+        return Ok(None);
+    };
+    if digest.as_deref() != Some(image_sha256(bytes).as_str()) {
+        return Err(changed_file());
+    }
+    let present = match fs::symlink_metadata(&path) {
+        Ok(_) if read_regular_file(Path::new(&path))? == bytes => true,
+        Ok(_) => {
+            return Err(StudioError::Validation(
+                "本地 PNG 与暂存原件不符；未覆盖现有文件。请将冲突文件移出归档目录后重试。".into(),
+            ))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    Ok(Some((path, present)))
+}
+
+pub(crate) fn staged_png_is_present(conn: &rusqlite::Connection, id: &str, bytes: &[u8]) -> bool {
+    matches!(staged_index(conn, id, bytes), Ok(Some((_, true))))
+}
+
+pub(crate) fn restore_staged_png(
+    db: &StudioDb,
+    id: &str,
+    bytes: &[u8],
+) -> StudioResult<Option<ArchivedImage>> {
+    let indexed = staged_index(&db.connection(), id, bytes)?;
+    let Some((path, present)) = indexed else {
+        return Ok(None);
+    };
+    if !present {
+        // Restore at the indexed path without changing the ID, metadata or
+        // star state. Do not follow redirected parents or overwrite anything.
+        let path = Path::new(&path);
+        let dir = path.parent().ok_or(StudioError::InvalidArchiveDirectory)?;
+        if fs::canonicalize(dir)? != dir {
+            return Err(StudioError::InvalidArchiveDirectory);
+        }
+        publish_staged_png(dir, path, bytes)?;
+    }
+    indexed_image(db, id).map(Some)
+}
+
 /// Keep the authored recipe editable while indexing the exact model sent.
 /// A disappearing preflighted directory must not be recreated after a POST.
 pub(crate) fn archive_png_as<'a>(
@@ -225,15 +282,7 @@ pub(crate) fn archive_png_as<'a>(
     let dir = match destination {
         ArchiveDestination::Directory(dir) => dir,
         ArchiveDestination::Staged { id, path } => {
-            let indexed = db
-                .connection()
-                .query_row("SELECT * FROM archived_images WHERE id=?1", [id], from_row)
-                .optional()?;
-            if let Some(image) = indexed {
-                // The index insert may have committed before queue progress did.
-                if read_indexed_png(db, id)? != png_bytes {
-                    return Err(changed_file());
-                }
+            if let Some(image) = restore_staged_png(db, id, png_bytes)? {
                 return Ok(image);
             }
             path.parent().ok_or(StudioError::InvalidArchiveDirectory)?

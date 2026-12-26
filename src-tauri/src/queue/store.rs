@@ -1,4 +1,4 @@
-use super::archive_recovery::{RECEIVED, UNAVAILABLE};
+use super::archive_recovery::{self, RECEIVED, UNAVAILABLE};
 use super::sweeps::{self, SweepContext};
 use crate::{
     db::StudioDb,
@@ -60,16 +60,22 @@ pub fn next_pending_queue_item(db: &StudioDb) -> StudioResult<Option<QueueItem>>
 }
 
 pub(super) fn next_pending_archive(db: &StudioDb) -> StudioResult<Option<QueueItem>> {
-    let json: Option<String> = db
-        .connection()
-        .query_row(
-            "SELECT q.item_json FROM queue_items q JOIN queue_archive_jobs a ON a.item_id=q.id
-         WHERE q.status='Pending' AND a.received_count > 0 ORDER BY q.rowid ASC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    json.as_deref().map(parse_item).transpose()
+    let conn = db.connection();
+    let mut stmt = conn.prepare(
+        "SELECT q.id, q.item_json, a.received_count FROM queue_items q
+         JOIN queue_archive_jobs a ON a.item_id=q.id WHERE q.status='Pending' ORDER BY q.rowid ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let received: Option<usize> = row.get(2)?;
+        if received.is_some_and(|n| n > 0)
+            || (received.is_none()
+                && archive_recovery::spool_count(db, &row.get::<_, String>(0)?).is_some())
+        {
+            return parse_item(&row.get::<_, String>(1)?).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 pub fn insert_queue_items(db: &StudioDb, items: &[QueueItem]) -> StudioResult<()> {
@@ -154,6 +160,12 @@ pub(super) fn write_items<'a>(
 pub fn remove_queue_item(db: &StudioDb, id: &str) -> StudioResult<bool> {
     let mut conn = db.connection();
     let tx = conn.transaction()?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_archive_jobs WHERE item_id=?1 AND received_count IS NULL)",
+        [id], |row| row.get::<_, bool>(0),
+    )? && archive_recovery::has_spool(db, id) {
+        return Ok(false);
+    }
     let deleted = tx.execute(
         "DELETE FROM queue_items WHERE id=?1 AND NOT EXISTS (
                  SELECT 1 FROM queue_archive_jobs WHERE item_id=?1 AND received_count > 0)",
@@ -169,11 +181,24 @@ pub fn remove_queue_item(db: &StudioDb, id: &str) -> StudioResult<bool> {
 pub fn clear_finished_queue_items(db: &StudioDb) -> StudioResult<usize> {
     let mut conn = db.connection();
     let tx = conn.transaction()?;
-    let deleted = tx.execute(
-        "DELETE FROM queue_items WHERE status IN ('Completed', 'Failed', 'Cancelled')
-         AND NOT EXISTS (SELECT 1 FROM queue_archive_jobs WHERE item_id=queue_items.id AND received_count > 0)",
-        [],
-    )?;
+    let candidates = {
+        let mut stmt = tx.prepare(
+            "SELECT q.id, a.item_id IS NOT NULL FROM queue_items q
+             LEFT JOIN queue_archive_jobs a ON a.item_id=q.id
+             WHERE q.status IN ('Completed', 'Failed', 'Cancelled')
+             AND (a.received_count IS NULL OR a.received_count=0)",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut deleted = 0;
+    for (id, reserved) in candidates {
+        if !reserved || !archive_recovery::has_spool(db, &id) {
+            deleted += tx.execute("DELETE FROM queue_items WHERE id=?1", [id])?;
+        }
+    }
     if deleted > 0 {
         sweeps::prune_abandoned(&tx)?;
     }
@@ -212,6 +237,18 @@ pub fn transition_status_bulk(
 pub fn recover_interrupted_items(db: &StudioDb) -> StudioResult<Vec<QueueItem>> {
     let mut conn = db.connection();
     let tx = conn.transaction()?;
+    // A crash between SQLite commit and journal unlink can leave a duplicate.
+    // Only clean journals superseded by a fully committed staging transaction.
+    {
+        let mut stmt = tx.prepare(
+            "SELECT a.item_id FROM queue_archive_jobs a WHERE a.received_count > 0
+             AND a.received_count=(SELECT count(*) FROM queue_archive_samples s WHERE s.item_id=a.item_id)",
+        )?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for id in ids {
+            archive_recovery::discard_spool(db, &id?);
+        }
+    }
     let interrupted: Vec<QueueItem> = {
         let mut stmt = tx.prepare(
             "SELECT q.item_json, a.item_id IS NOT NULL, a.received_count
@@ -224,7 +261,10 @@ pub fn recover_interrupted_items(db: &StudioDb) -> StudioResult<Vec<QueueItem>> 
             let mut item = parse_item(&row.get::<_, String>(0)?)?;
             let staged = row.get::<_, bool>(1)?;
             let received = row.get::<_, Option<usize>>(2)?;
-            if (!staged || received == Some(item.archived_image_ids.len()))
+            if (!staged
+                || (sweeps::has_archived_cell(&item)
+                    && received == Some(item.archived_image_ids.len())
+                    && archive_recovery::verified_for_xy(&tx, &item)?))
                 && sweeps::recover_archived_cell(&tx, &mut item)?
             {
                 tx.execute(
@@ -236,11 +276,16 @@ pub fn recover_interrupted_items(db: &StudioDb) -> StudioResult<Vec<QueueItem>> 
             }
             if staged {
                 item.status = QueueStatus::MaybeProcessed;
-                item.error = Some(if received.is_some_and(|n| n > 0) {
-                    RECEIVED.into()
-                } else {
-                    UNAVAILABLE.into()
-                });
+                item.error = Some(
+                    if received.is_some_and(|n| n > 0)
+                        || (received.is_none()
+                            && archive_recovery::spool_count(db, &item.id).is_some())
+                    {
+                        RECEIVED.into()
+                    } else {
+                        UNAVAILABLE.into()
+                    },
+                );
             } else if item.status == QueueStatus::Running
                 && (item.estimated_anlas > 0 || !item.archived_image_ids.is_empty())
             {
