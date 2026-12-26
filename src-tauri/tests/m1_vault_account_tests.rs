@@ -283,7 +283,7 @@ async fn failed_refresh_drops_stale_balance_and_never_assumes_free_usage() {
 }
 
 #[test]
-fn all_seven_tables_and_non_secret_settings_survive_restarts() {
+fn exact_schema_tables_and_non_secret_settings_survive_restarts() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("studio.sqlite");
     let archive = dir.path().join("图库 PNG");
@@ -302,10 +302,13 @@ fn all_seven_tables_and_non_secret_settings_survive_restarts() {
         [
             "archived_images",
             "character_cards",
+            "queue_archive_jobs",
+            "queue_archive_samples",
             "queue_items",
             "settings",
             "snippets",
             "vibe_cache",
+            "vibe_encode_reservations",
             "wildcards"
         ]
     );

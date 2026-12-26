@@ -1,9 +1,12 @@
 //! One worker owns each claim from Pending through settlement. Only an explicit
 //! 429 may be retried; in particular, a lost paid Vibe response stops dependents.
-use super::{store, CompletedSweep, GenerationQueue, QueueState};
+use super::{
+    archive_recovery::{self, ArchiveJob, RECEIVED, UNAVAILABLE},
+    store, CompletedSweep, GenerationQueue, QueueState,
+};
 use crate::{
-    archive::archive_png_as,
-    domain::{GenerationRecipe, QueueItem, QueueStatus, ResolvedPrompt},
+    archive::{archive_png_as, read_indexed_png},
+    domain::{GenerationRecipe, ModelId, QueueItem, QueueStatus, ResolvedPrompt},
     gateway::PreviewCallback,
     library::apply_snippets_and_wildcards,
     protocol::request::prepare_generation_request,
@@ -13,7 +16,12 @@ use crate::{
     StudioError, StudioResult,
 };
 use rand::{rngs::StdRng, SeedableRng};
-use std::{future::Future, path::Path, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use uuid::Uuid;
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
@@ -21,7 +29,9 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 impl GenerationQueue {
     pub(super) fn start_worker_if_idle(&self, core: StudioCore) {
         let mut state = self.state.lock();
-        if state.paused || state.worker_active {
+        if state.worker_active
+            || (state.paused && !matches!(store::next_pending_archive(core.db()), Ok(Some(_))))
+        {
             return;
         }
         state.worker_active = true;
@@ -61,14 +71,17 @@ impl Worker {
     fn claim(&mut self) -> StudioResult<Option<(QueueItem, Uuid)>> {
         let queue = self.core.queue();
         let mut state = queue.state.lock();
-        if !state.paused {
-            if let Some(mut item) = store::next_pending_queue_item(self.core.db())? {
-                item.status = QueueStatus::Running;
-                item.error = None;
-                store::update_queue_item(self.core.db(), &item)?;
-                state.cancel_requested = None;
-                return Ok(Some((item, self.core.credential_scope())));
-            }
+        let next = if state.paused {
+            store::next_pending_archive(self.core.db())?
+        } else {
+            store::next_pending_queue_item(self.core.db())?
+        };
+        if let Some(mut item) = next {
+            item.status = QueueStatus::Running;
+            item.error = None;
+            store::update_queue_item(self.core.db(), &item)?;
+            state.cancel_requested = None;
+            return Ok(Some((item, self.core.credential_scope())));
         }
         // Release atomically with the empty check. A successor can start as soon
         // as the lock is dropped; our Drop must not clear that worker's slot.
@@ -89,11 +102,13 @@ impl Worker {
         while let Some((mut item, scope)) = self.claim()? {
             let core = &self.core;
             core.event_sink().emit_queue(core.list_queue()?);
-            let result = execute(core, &mut item, scope).await;
+            let job = archive_recovery::lookup(core.db(), &item.id)?;
+            let local_only = job.is_some();
+            let result = execute(core, &mut item, scope, job).await;
             let pause = match result {
-                Ok(()) => {
+                Ok(pause_remaining) => {
                     item.status = QueueStatus::Completed;
-                    false
+                    pause_remaining
                 }
                 Err(failure) => {
                     item.status = failure.status;
@@ -103,7 +118,11 @@ impl Worker {
             };
             let items = {
                 let mut state = core.queue().state.lock();
-                store::update_queue_item(core.db(), &item)?;
+                if item.status == QueueStatus::Completed {
+                    store::finish_archived_item(core.db(), &item)?;
+                } else {
+                    store::update_queue_item(core.db(), &item)?;
+                }
                 state.cancel_requested = None;
                 if pause {
                     let items = store::transition_status_bulk(
@@ -119,7 +138,8 @@ impl Worker {
             };
             let more = items.iter().any(|i| i.status == QueueStatus::Pending);
             core.event_sink().emit_queue(items);
-            if item.status == QueueStatus::Completed
+            if !local_only
+                && item.status == QueueStatus::Completed
                 && item.estimated_anlas > 0
                 && scope == core.credential_scope()
             {
@@ -160,6 +180,9 @@ impl Failure {
 
 impl From<StudioError> for Failure {
     fn from(error: StudioError) -> Self {
+        if let StudioError::MaybeProcessed(message) = error {
+            return Self::uncertain(message, true);
+        }
         Self {
             status: QueueStatus::Failed,
             pause_remaining: matches!(
@@ -262,7 +285,11 @@ async fn refresh_quota(core: &StudioCore) -> Result<(), Failure> {
         })
 }
 
-async fn execute(core: &StudioCore, item: &mut QueueItem, scope: Uuid) -> Result<(), Failure> {
+async fn generate_and_stage(
+    core: &StudioCore,
+    item: &mut QueueItem,
+    scope: Uuid,
+) -> Result<(PathBuf, ModelId, usize), Failure> {
     let token = core.require_token()?;
     let archive_dir = core
         .writable_archive_dir()
@@ -330,49 +357,69 @@ async fn execute(core: &StudioCore, item: &mut QueueItem, scope: Uuid) -> Result
     let sink = core.event_sink();
     let preview: PreviewCallback = Arc::new(move |frame| sink.emit_denoising_frame(frame));
     let stream = core.settings().stream_previews;
+    archive_recovery::begin(core.db(), &item.id, compiled.effective_model)?;
     let artifact = request
         .send(false, || {
             core.gateway()
                 .generate_image(&token, compiled.request.clone(), stream, preview.clone())
         })
-        .await?;
+        .await;
+    let artifact = match artifact {
+        Ok(artifact) => artifact,
+        Err(failure) => {
+            archive_recovery::forget_failed_request(core.db(), &item.id)
+                .map_err(|_| Failure::uncertain(UNAVAILABLE, true))?;
+            return Err(failure);
+        }
+    };
+    // A response already received must be staged even if cancellation raced it.
+    archive_recovery::stage(core.db(), &item.id, &artifact.images)
+        .map_err(|err| Failure::uncertain(format!("{UNAVAILABLE} 本地暂存失败：{err}"), true))?;
+    Ok((archive_dir, compiled.effective_model, artifact.images.len()))
+}
 
-    // A response already received must be archived even if cancellation raced it.
-    for bytes in &artifact.images {
-        let archived = archive_png_as(
-            core.db(),
-            &archive_dir,
-            bytes,
-            &item.recipe,
-            &compiled.resolved,
-            compiled.effective_model,
-            None,
-        )
-        .map_err(|err| {
-            Failure::uncertain(
-                format!("已收到生成结果，但归档失败，请检查本地目录和余额：{err}"),
-                true,
-            )
-        })?;
-        item.archived_image_ids.push(archived.id.clone());
-        core.event_sink().emit_archive_indexed(archived);
-    }
-    if artifact.images.len() != item.recipe.n_samples as usize {
+async fn execute(
+    core: &StudioCore,
+    item: &mut QueueItem,
+    scope: Uuid,
+    job: Option<ArchiveJob>,
+) -> Result<bool, Failure> {
+    let (dir, model, count) = match job {
+        Some(ArchiveJob::Received { model, count }) => (None, model, count),
+        Some(ArchiveJob::Attempted) => return Err(Failure::uncertain(UNAVAILABLE, true)),
+        None => {
+            let (dir, model, count) = generate_and_stage(core, item, scope).await?;
+            (Some(dir), model, count)
+        }
+    };
+    if count == 0 {
         return Err(Failure::uncertain(
-            "返回图片数量与请求不符，已保留收到的图片。请核对余额。",
+            "服务未返回图片；不会重新发送此队列项，请核对余额。",
             true,
         ));
     }
-    if let (Some(sweep_id), Some(png)) =
-        (item.sweep_id.as_deref(), artifact.images.into_iter().next())
+    archive_recovery::archive_received(core, item, dir.as_deref(), model, count)
+        .map_err(|err| Failure::uncertain(format!("{RECEIVED} 归档失败：{err}"), true))?;
+    let wrong_count = count != item.recipe.n_samples as usize;
+    if wrong_count {
+        item.error = Some("返回图片数量与请求不符，已保留收到的全部图片。请核对余额。".into());
+    }
+    if let (Some(sweep_id), Some(image_id)) =
+        (item.sweep_id.as_deref(), item.archived_image_ids.first())
     {
-        if let Some(done) = core.queue().record_sweep_cell(sweep_id, &item.id, png) {
-            if let Err(err) = archive_grid(core, &archive_dir, done) {
-                item.error = Some(format!("单图已保存，XY 拼图失败：{err}"));
+        let grid = (|| -> StudioResult<()> {
+            let png = read_indexed_png(core.db(), image_id)?;
+            if let Some(done) = core.queue().record_sweep_cell(sweep_id, &item.id, png) {
+                let dir = dir.map_or_else(|| core.writable_archive_dir(), Ok)?;
+                archive_grid(core, &dir, done)?;
             }
+            Ok(())
+        })();
+        if let Err(err) = grid {
+            item.error = Some(format!("单图已保存，XY 拼图失败：{err}"));
         }
     }
-    Ok(())
+    Ok(wrong_count)
 }
 
 fn archive_grid(core: &StudioCore, dir: &Path, done: CompletedSweep) -> StudioResult<()> {

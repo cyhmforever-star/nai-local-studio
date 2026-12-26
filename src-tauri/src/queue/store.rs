@@ -1,3 +1,4 @@
+use super::archive_recovery::{RECEIVED, UNAVAILABLE};
 use crate::{
     db::StudioDb,
     domain::{QueueItem, QueueStatus},
@@ -57,6 +58,19 @@ pub fn next_pending_queue_item(db: &StudioDb) -> StudioResult<Option<QueueItem>>
     json.as_deref().map(parse_item).transpose()
 }
 
+pub(super) fn next_pending_archive(db: &StudioDb) -> StudioResult<Option<QueueItem>> {
+    let json: Option<String> = db
+        .connection()
+        .query_row(
+            "SELECT q.item_json FROM queue_items q JOIN queue_archive_jobs a ON a.item_id=q.id
+         WHERE q.status='Pending' AND a.received_count > 0 ORDER BY q.rowid ASC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    json.as_deref().map(parse_item).transpose()
+}
+
 pub fn insert_queue_items(db: &StudioDb, items: &[QueueItem]) -> StudioResult<()> {
     if items.is_empty() {
         return Ok(());
@@ -83,6 +97,19 @@ pub fn insert_queue_items(db: &StudioDb, items: &[QueueItem]) -> StudioResult<()
 
 pub fn update_queue_item(db: &StudioDb, item: &QueueItem) -> StudioResult<()> {
     update_queue_items(db, std::iter::once(item))
+}
+
+/// Never release the raw bytes before the successful queue state is durable.
+pub(super) fn finish_archived_item(db: &StudioDb, item: &QueueItem) -> StudioResult<()> {
+    let mut conn = db.connection();
+    let tx = conn.transaction()?;
+    write_items(&tx, [item])?;
+    tx.execute(
+        "DELETE FROM queue_archive_jobs WHERE item_id=?1",
+        [&item.id],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Resume must commit the new spending limits and status together, or neither.
@@ -112,15 +139,18 @@ fn write_items<'a>(
 }
 
 pub fn remove_queue_item(db: &StudioDb, id: &str) -> StudioResult<bool> {
-    let deleted = db
-        .connection()
-        .execute("DELETE FROM queue_items WHERE id=?1", [id])?;
+    let deleted = db.connection().execute(
+        "DELETE FROM queue_items WHERE id=?1 AND NOT EXISTS (
+                 SELECT 1 FROM queue_archive_jobs WHERE item_id=?1 AND received_count > 0)",
+        [id],
+    )?;
     Ok(deleted > 0)
 }
 
 pub fn clear_finished_queue_items(db: &StudioDb) -> StudioResult<usize> {
     let deleted = db.connection().execute(
-        "DELETE FROM queue_items WHERE status IN ('Completed', 'Failed', 'Cancelled')",
+        "DELETE FROM queue_items WHERE status IN ('Completed', 'Failed', 'Cancelled')
+         AND NOT EXISTS (SELECT 1 FROM queue_archive_jobs WHERE item_id=queue_items.id AND received_count > 0)",
         [],
     )?;
     Ok(deleted)
@@ -152,19 +182,31 @@ pub fn transition_status_bulk(
 }
 
 /// Unsent work belongs to the previous session. Never let a new enqueue
-/// silently submit it. Only paid requests that had started may have been billed.
+/// silently submit it. Staged outputs are local-only; an unfinished send may
+/// have been billed or returned images that were not yet durably staged.
 pub fn recover_interrupted_items(db: &StudioDb) -> StudioResult<Vec<QueueItem>> {
     let mut conn = db.connection();
     let tx = conn.transaction()?;
     let interrupted: Vec<QueueItem> = {
         let mut stmt = tx.prepare(
-            "SELECT item_json FROM queue_items WHERE status IN ('Running','Pending') ORDER BY rowid ASC",
+            "SELECT q.item_json, a.item_id IS NOT NULL, a.received_count
+             FROM queue_items q LEFT JOIN queue_archive_jobs a ON a.item_id=q.id
+             WHERE q.status IN ('Running','Pending') ORDER BY q.rowid ASC",
         )?;
         let mut rows = stmt.query([])?;
         let mut list = Vec::new();
         while let Some(row) = rows.next()? {
             let mut item = parse_item(&row.get::<_, String>(0)?)?;
-            if item.status == QueueStatus::Running && item.estimated_anlas > 0 {
+            if row.get::<_, bool>(1)? {
+                item.status = QueueStatus::MaybeProcessed;
+                item.error = Some(if row.get::<_, Option<usize>>(2)?.is_some_and(|n| n > 0) {
+                    RECEIVED.into()
+                } else {
+                    UNAVAILABLE.into()
+                });
+            } else if item.status == QueueStatus::Running
+                && (item.estimated_anlas > 0 || !item.archived_image_ids.is_empty())
+            {
                 item.status = QueueStatus::MaybeProcessed;
                 item.error = Some(
                     "Studio closed while this paid request was in progress; verify Anlas balance before retrying"
