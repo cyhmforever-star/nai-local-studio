@@ -192,9 +192,7 @@ def history_contents(commit):
         yield scope, test, content
 
 
-def check_sensitive(commit):
-    if any(sensitive_path(path) for path in git("ls-files", "-z").stdout.split(b"\0")):
-        raise ReleaseError("Sensitive/local files are tracked in the index")
+def signing_markers():
     # Include tests in key scans. Match both raw minisign boxes and Tauri's base64 wrapping.
     markers = ["-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----", "RWRTY0Iy[A-Za-z0-9+/]{120,}",
                r"TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?[[:space:]]*=[[:space:]]*['\"]?[^$'\"[:space:]]"]
@@ -202,27 +200,66 @@ def check_sensitive(commit):
         for qualifier in ("encrypted ", ""):
             header = f"untrusted comment: {tool} {qualifier}secret key"
             markers.extend((header, base64.b64encode(header.encode()).decode().rstrip("=")[:-1]))
-    signing = "|".join(markers)
-    token = "pst-[A-Za-z0-9_-]{20,}"
+    return "|".join(markers)
+
+
+SIGNING = signing_markers()
+TOKEN = "pst-[A-Za-z0-9_-]{20,}"
+KEY_PATTERN = re.compile(SIGNING.replace("[:space:]", r"\s").encode())
+TOKEN_PATTERN = re.compile(TOKEN.encode())
+
+
+def check_content(scope, test, content):
+    if KEY_PATTERN.search(content):
+        raise ReleaseError(f"Potential signing secret detected in the {scope} (redacted)")
+    for match in TOKEN_PATTERN.finditer(content):
+        # Only marked fixtures and the sequential dummy in the test trees are exempt.
+        if test and (re.fullmatch(rb"pst-(?:[a-z0-9]+-)*(?:test|fixture)(?:-[a-z0-9]+)+", match[0])
+                     or len(match[0]) == 44 and b"0123456789" in match[0]):
+            continue
+        raise ReleaseError(f"NovelAI Persistent API Token detected in the {scope} (pst-<REDACTED>)")
+
+
+def check_sensitive(commit):
+    if git("rev-parse", "--is-shallow-repository").stdout.strip() != b"false":
+        raise ReleaseError("Push and signing checks require a non-shallow repository")
+    if any(sensitive_path(path) for path in git("ls-files", "-z").stdout.split(b"\0")):
+        raise ReleaseError("Sensitive/local files are tracked in the index")
     for scope, opts in (("worktree", []), ("index", ["--cached"])):
         grep = ("grep", *opts, "-q", "-a", "-E", "-e")
-        if git(*grep, signing, "--", ".", allow_no_match=True).returncode == 0:
+        if git(*grep, SIGNING, "--", ".", allow_no_match=True).returncode == 0:
             raise ReleaseError(f"Potential signing secret detected in the {scope} (redacted)")
-        result = git(*grep, token, "--", ".",
+        result = git(*grep, TOKEN, "--", ".",
                      ":(exclude)src/__tests__/**", ":(exclude)src-tauri/tests/**", allow_no_match=True)
         if result.returncode == 0:
             raise ReleaseError(f"NovelAI Persistent API Token detected in the {scope} (pst-<REDACTED>)")
-    key_pattern = re.compile(signing.replace("[:space:]", r"\s").encode())
-    token_pattern = re.compile(token.encode())
     for scope, test, content in history_contents(commit):
-        if key_pattern.search(content):
-            raise ReleaseError(f"Potential signing secret detected in the {scope} (redacted)")
-        for match in token_pattern.finditer(content):
-            # Only marked fixtures and the sequential dummy in the test trees are exempt.
-            if test and (re.fullmatch(rb"pst-(?:[a-z0-9]+-)*(?:test|fixture)(?:-[a-z0-9]+)+", match[0])
-                         or len(match[0]) == 44 and b"0123456789" in match[0]):
-                continue
-            raise ReleaseError(f"NovelAI Persistent API Token detected in the {scope} (pst-<REDACTED>)")
+        check_content(scope, test, content)
+
+
+def local_tag(commit, tag, *, optional=False):
+    tag_version(tag)
+    ref = f"refs/tags/{tag}"
+    refs = git("for-each-ref", "--format=%(refname) %(objectname)", ref).stdout.splitlines()
+    oid = dict(line.split() for line in refs).get(ref.encode(), b"").decode("ascii")
+    if optional and not oid:
+        return None, None
+    if not oid or git("cat-file", "-t", oid).stdout.strip() != b"tag":
+        raise ReleaseError("Expected a local annotated release tag")
+    # Read by immutable ID, without replacements. Include the tagger, message and any signature.
+    raw = git("cat-file", "tag", oid).stdout
+    check_content("release tag", False, raw)
+    prefix = f"object {commit}\ntype commit\ntag {tag}\n".encode()
+    if not raw.startswith(prefix):
+        raise ReleaseError("Release tag must have the expected name and point directly to the release commit")
+    header, separator, _ = raw[len(prefix):].partition(b"\n\n")
+    tagger = re.fullmatch(rb"tagger [^<>\0\n]+ <[^<>\0\n]+> ([1-9][0-9]{0,11}) [+-](?:[01][0-9]|2[0-3])[0-5][0-9]", header)
+    if separator and tagger:
+        try:
+            return oid, datetime.fromtimestamp(int(tagger[1]), UTC)
+        except (ValueError, OverflowError, OSError):
+            pass
+    raise ReleaseError("Missing or invalid Git tagger or timestamp")
 
 
 def checked_out_commit():
@@ -351,18 +388,10 @@ def api(path="", *args):
     return json.loads(gh("api", endpoint, *args), object_pairs_hook=unique_keys)
 
 
-def remote_commit(tag):
-    tag_version(tag)
+def require_tag_ref(tag, oid):
     obj = api(f"git/ref/tags/{tag}")["object"]
-    seen = set()
-    while SHA.fullmatch(obj["sha"]) and obj["sha"] not in seen and len(seen) < 16:
-        if obj["type"] == "commit":
-            return obj["sha"]
-        if obj["type"] != "tag":
-            break
-        seen.add(obj["sha"])
-        obj = api(f"git/tags/{obj['sha']}")["object"]
-    raise ReleaseError("Remote release tag does not resolve to a commit")
+    if not SHA.fullmatch(oid) or obj["type"] != "tag" or obj["sha"] != oid:
+        raise ReleaseError("GitHub release tag is not the verified annotated tag")
 
 
 def actions_time(value):
@@ -372,7 +401,7 @@ def actions_time(value):
             return datetime.fromisoformat(value)
         except ValueError:
             pass
-    raise ReleaseError("Missing or invalid GitHub Actions timestamp")
+    raise ReleaseError("Missing or invalid GitHub timestamp")
 
 
 def release_created_at(commit):
@@ -412,8 +441,10 @@ def require_green_main(commit, cutoff):
             or any(job["head_sha"] != commit or job["status"] != "completed" or job["conclusion"] != "success"
                    for job in jobs)):
         raise ReleaseError("Both macOS and Windows CI jobs must have succeeded")
-    if cutoff is not None and any(actions_time(job.get("completed_at")) > cutoff for job in jobs):
-        raise ReleaseError("Both CI jobs must have finished before the original release run")
+    completed = max(actions_time(job.get("completed_at")) for job in jobs)
+    if completed >= cutoff.replace(microsecond=0):
+        raise ReleaseError("Both CI jobs must finish strictly before tagging and the original release run")
+    return completed
 
 
 def matching_releases(tag):
@@ -436,13 +467,27 @@ def matching_releases(tag):
     return matches
 
 
-def authorize(commit, tag, *, before_tag=False):
+def require_unreleased(tag):
     if matching_releases(tag):
         raise ReleaseError("Release or draft already exists; refusing to overwrite it")
-    cutoff = None if before_tag else release_created_at(commit)
+
+
+def authorize(commit, tag, oid, tagged_at=None):
+    require_unreleased(tag)
+    created = release_created_at(commit)
+    require_tag_ref(tag, oid)
+    annotation = api(f"git/tags/{oid}")
+    target = annotation["object"]
+    if (annotation.get("sha") != oid or annotation.get("tag") != tag
+            or target["type"] != "commit" or target["sha"] != commit):
+        raise ReleaseError("Expected an annotated GitHub release tag directly on the source commit")
+    tagger = annotation.get("tagger")
+    timestamp = actions_time(tagger.get("date") if isinstance(tagger, dict) else None)
+    if tagged_at is not None and tagged_at != timestamp:
+        raise ReleaseError("GitHub tagger date does not match the scanned tag")
+    # A tagger can set their clock, but cannot backdate a successful CI job on GitHub.
+    cutoff = min(created, timestamp)
     require_green_main(commit, cutoff)
-    if not before_tag and remote_commit(tag) != commit:
-        raise ReleaseError("GitHub tag does not point to the installer source commit")
     return cutoff
 
 
@@ -460,7 +505,8 @@ def publish(repo, tag, commit, directory):
     # and require canonical bytes (also rejects duplicate keys and unknown fields).
     if (directory / LATEST).read_bytes() != verified_latest(directory, release):
         raise ReleaseError("Unexpected latest.json; refusing to upload")
-    cutoff = authorize(commit, tag)
+    oid = os.environ.get("RELEASE_TAG_OID", "")
+    cutoff = authorize(commit, tag, oid)
     expected = {(name, (directory / name).stat().st_size, f"sha256:{digests[name]}", "uploaded") for name in names}
     # Failed uploads intentionally leave a draft for inspection. Never use --clobber.
     url = gh("release", "create", tag, "--repo", repo, "--verify-tag", "--draft", "--target", commit,
@@ -469,8 +515,7 @@ def publish(repo, tag, commit, directory):
     # Uploads may be slow. Recheck the live sources against the same immutable cutoff,
     # then fetch the exact draft as the last read before promotion by numeric ID.
     require_green_main(commit, cutoff)
-    if remote_commit(tag) != commit:
-        raise ReleaseError("GitHub tag moved while uploading; draft will not be published")
+    require_tag_ref(tag, oid)
     drafts = matching_releases(tag)
     if (len(drafts) != 1 or drafts[0]["draft"] is not True or drafts[0]["html_url"] != url
             or type(drafts[0]["id"]) is not int or drafts[0]["id"] <= 0):
@@ -501,6 +546,11 @@ def main():
     pretag = tasks.add_parser("pretag")
     pretag.add_argument("commit")
     pretag.add_argument("tag")
+    verify = tasks.add_parser("verify-tag")
+    verify.add_argument("commit")
+    verify.add_argument("tag")
+    verify.add_argument("completed_at")
+    verify.add_argument("previous_oid")
     tasks.add_parser("authorize")
     tasks.add_parser("check")
     staging = tasks.add_parser("stage")
@@ -516,15 +566,23 @@ def main():
     if args.task == "preflight":
         if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", args.commit):
             raise ReleaseError("Expected a full Git commit SHA")
-        # Only a local push needs a complete history. Actions authorizes an already
-        # pushed SHA and may check out just the tip; never fetch implicitly here.
-        if git("rev-parse", "--is-shallow-repository").stdout.strip() != b"false":
-            raise ReleaseError("Local push preflight requires a non-shallow repository")
         check_sensitive(args.commit)
         if args.tag is not None:
             committed_release(args.commit, args.tag)
+            oid, _ = local_tag(args.commit, args.tag, optional=True)
+            if oid:
+                sys.stdout.write(oid)  # No CRLF in Git Bash command substitution.
     elif args.task == "pretag":
-        authorize(args.commit, args.tag, before_tag=True)
+        require_unreleased(args.tag)
+        completed = require_green_main(args.commit, datetime.now(UTC))
+        sys.stdout.write(completed.isoformat().replace("+00:00", "Z"))
+    elif args.task == "verify-tag":
+        oid, tagged_at = local_tag(args.commit, args.tag)
+        if args.previous_oid and oid != args.previous_oid:
+            raise ReleaseError("Local tag changed during preflight")
+        if actions_time(args.completed_at) >= tagged_at:
+            raise ReleaseError("Both CI jobs must finish strictly before the local tagger date")
+        sys.stdout.write(oid)
     else:
         commit = checked_out_commit()
         if args.task in ("check", "stage"):
@@ -541,7 +599,9 @@ def main():
         if args.task == "authorize":
             check_sensitive(commit)
             committed_release(commit, tag)
-            authorize(commit, tag)
+            oid, tagged_at = local_tag(commit, tag)
+            authorize(commit, tag, oid, tagged_at)
+            print(oid)
         elif args.task == "assemble":
             assemble(args.macos, args.windows, args.destination, committed_release(commit, tag))
         elif args.task == "publish":

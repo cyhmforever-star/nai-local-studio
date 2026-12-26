@@ -66,7 +66,7 @@ done
 [[ -n "$python" ]] || fail 'Python 3.11+ is required; set PYTHON to its executable'
 preflight=(preflight "$commit")
 if [[ -n "$tag" ]]; then preflight+=(--tag "$tag"); fi
-"$python" -B scripts/release.py "${preflight[@]}"
+local_tag=$("$python" -B scripts/release.py "${preflight[@]}")
 
 # Disable optional index writes and external fsmonitor invocation even on a dirty tree.
 if [[ "$allow_dirty" -eq 0 ]]; then
@@ -74,19 +74,8 @@ if [[ "$allow_dirty" -eq 0 ]]; then
   [[ -z "$tracked" ]] || fail 'Tracked uncommitted changes; commit or stash them first (or pass --allow-dirty)'
 fi
 
-local_tag=''
 remote_tag=''
-if [[ -n "$tag" ]]; then
-  tag_ref="refs/tags/$tag"
-  # for-each-ref exits successfully for absent refs, but propagates repository errors.
-  refs=$(git for-each-ref --format='%(objectname) %(refname)' "$tag_ref")
-  while read -r object ref; do
-    if [[ "$ref" == "$tag_ref" ]]; then local_tag=$object; fi
-  done <<< "$refs"
-  if [[ -n "$local_tag" && "$(git rev-parse --verify --quiet "$local_tag^{commit}")" != "$commit" ]]; then
-    fail 'Local release tag points to a different commit (or is not a commit tag)'
-  fi
-fi
+tag_ref="refs/tags/$tag"
 
 push_url=origin
 if [[ "$dry_run" -eq 0 ]]; then
@@ -112,8 +101,8 @@ if [[ "$dry_run" -eq 0 ]]; then
       esac
     done <<< "$listing"
     if [[ -n "$peeled" && -z "$remote_tag" ]]; then fail 'Unexpected remote tag response'; fi
-    if [[ -n "$remote_tag" && "${peeled:-$remote_tag}" != "$commit" ]]; then
-      fail 'Remote release tag points to a different commit; no changes made'
+    if [[ -n "$remote_tag" && ( "$peeled" != "$commit" || ( -n "$local_tag" && "$remote_tag" != "$local_tag" ) ) ]]; then
+      fail 'Remote release tag is not the expected annotated tag; no changes made'
     fi
   fi
 
@@ -123,24 +112,29 @@ if [[ "$dry_run" -eq 0 ]]; then
   fi
   if [[ -n "$tag" && -z "$remote_tag" ]]; then
     # Never create even a local tag before checking remote main, both jobs and release ordering.
-    "$python" -B scripts/release.py pretag "$commit" "$tag"
+    completed_at=$("$python" -B scripts/release.py pretag "$commit" "$tag")
   fi
 elif [[ -n "$tag" ]]; then
   echo '[dry-run] Remote tag not queried; real mode also requires official main and successful dual-platform CI.'
 fi
 
 echo "==> Verified branch commit: $commit"
-push=(git push --atomic --no-force --no-follow-tags --recurse-submodules=no -- "$push_url" "$commit:$branch_ref")
+# Force object expressions: a bare OID in a push refspec can match a same-named local ref.
+push=(git push --atomic --no-force --no-follow-tags --recurse-submodules=no -- "$push_url" "$commit^{commit}:$branch_ref")
 if [[ -n "$tag" && -z "$remote_tag" ]]; then
   if [[ -z "$local_tag" ]]; then
-    run_cmd git tag -a -m "NAI Local Studio $tag" "$tag" "$commit"
+    create=(git tag -a -m "NAI Local Studio $tag" "$tag" "$commit")
+    if [[ "$dry_run" -eq 1 ]]; then
+      run_cmd "${create[@]}"
+    else
+      "${create[@]}" >/dev/null 2>&1 || fail 'Could not create the annotated release tag'
+    fi
   fi
   if [[ "$dry_run" -eq 0 ]]; then
-    local_tag=$(git rev-parse --verify "$tag_ref")
-    [[ "$(git rev-parse --verify "$local_tag^{commit}")" == "$commit" ]] || fail 'Local tag changed during preflight'
+    local_tag=$("$python" -B scripts/release.py verify-tag "$commit" "$tag" "$completed_at" "$local_tag")
+    [[ "$local_tag" =~ ^[0-9a-f]{40}$ ]] || fail 'Missing verified tag object'
   fi
-  # Pin the tag object just as the branch commit is pinned. Never rewrite an existing tag.
-  push+=("${local_tag:-$tag_ref}:$tag_ref")
+  push+=("${local_tag:-$tag_ref}^{tag}:$tag_ref")
 elif [[ -n "$remote_tag" ]]; then
   echo '==> Remote tag already identifies this commit; leaving it unchanged.'
 fi

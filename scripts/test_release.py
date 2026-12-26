@@ -63,19 +63,20 @@ class GitPreflightTests(unittest.TestCase):
 
         bin_dir = self.root / "bin"
         self.raw = "a" * 40
+        self.checks = ci_responses(self.sha, "2020-01-01T00:00:01Z")
         self.shim_env = {**self.env, "GIT_SHIM_REAL": Path(GIT).as_posix(), "GIT_SHIM_LOG": self.log.as_posix(),
-                         "GIT_SHIM_RAW": self.raw, "GIT_SHIM_TARGET": self.sha, "TEST_PYTHON": self.env["PYTHON"],
-                         "PYTHON": "python-shim"}
-        # Never invoke any real tag, remote probe, push or GitHub command, even in the temp repo.
+                         "GIT_SHIM_ORIGIN": ORIGIN, "TEST_PYTHON": self.env["PYTHON"], "PYTHON": "python-shim"}
+        # Real Git objects in the temporary repo. Only the disposable bare fixture can receive a push.
         self.shim(bin_dir, "git", r'''
 case "$1" in
-  push) echo "$*" >> "$GIT_SHIM_LOG"; exit 0 ;;
+  push)
+    echo "$*" >> "$GIT_SHIM_LOG"
+    if [[ -n ${GIT_SHIM_BARE:-} ]]; then
+      GIT_ALLOW_PROTOCOL=file exec "$GIT_SHIM_REAL" -c "url.$GIT_SHIM_BARE.insteadOf=$GIT_SHIM_ORIGIN" "$@"
+    fi
+    exit 0 ;;
   ls-remote) echo ls-remote >> "$GIT_SHIM_LOG"; printf '%s' "${GIT_SHIM_REMOTE:-}"; exit "${PROBE_EXIT:-0}" ;;
-  tag) echo tag >> "$GIT_SHIM_LOG"; exit 0 ;;
-  for-each-ref) printf '%s' "${GIT_SHIM_LOCAL:-}"; exit 0 ;;
-  rev-parse)
-    if [[ "${!#}" == refs/tags/* ]]; then echo "$GIT_SHIM_RAW"; exit 0; fi
-    if [[ "${!#}" == "$GIT_SHIM_RAW^{commit}" ]]; then echo "$GIT_SHIM_TARGET"; exit 0; fi ;;
+  tag) echo tag >> "$GIT_SHIM_LOG" ;;
 esac
 exec "$GIT_SHIM_REAL" "$@"
 ''')
@@ -83,11 +84,22 @@ exec "$GIT_SHIM_REAL" "$@"
 echo "gh $*" >> "$GIT_SHIM_LOG"
 case "$1" in auth|workflow) exit "${AUTH_EXIT:-0}" ;; *) exit 99 ;; esac
 ''')
-        # Native Windows Python could bypass a Bash gh shim. Stub this boundary and test
-        # the actual pretag API requests separately with mock responses below.
+        # Native Windows Python could bypass a Bash gh shim. Run the real pretag with an offline API.
         self.shim(bin_dir, "python-shim", r'''
 if [[ "$3" == pretag ]]; then
-  echo "pretag $4 $5" >> "$GIT_SHIM_LOG"; exit "${PRETAG_EXIT:-0}"
+  echo "pretag $4 $5" >> "$GIT_SHIM_LOG"
+  if [[ -n ${SWAP_TAG:-} ]]; then "$GIT_SHIM_REAL" update-ref "refs/tags/$5" "$SWAP_TAG" || exit 98; fi
+  exec "$TEST_PYTHON" -B -c '
+import json, os, sys
+sys.path.insert(0, "scripts")
+import release
+replies = iter(json.loads(os.environ["PRETAG_REPLIES"]))
+release.api = lambda *args: next(replies)
+try:
+    release.main()
+except release.ReleaseError as error:
+    sys.exit(str(error))
+' "${@:3}"
 fi
 exec "$TEST_PYTHON" "$@"
 ''')
@@ -120,6 +132,7 @@ exec "$TEST_PYTHON" "$@"
             source "$0"
         '''
         command = [BASH, "--noprofile", "--norc", "-c", launch, "scripts/publish-github.sh", *options]
+        self.shim_env["PRETAG_REPLIES"] = json.dumps([[[]], *self.checks])
         result = subprocess.run(command, cwd=self.repo, env=self.shim_env, text=True, capture_output=True)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, expected, output)
@@ -138,7 +151,7 @@ exec "$TEST_PYTHON" "$@"
         output = self.script("--dry-run", "--tag", "v0.3.0", "--trigger-release")
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.commands(), [])
-        self.assertIn(f"{self.sha}:refs/heads/main", output)
+        self.assertIn(f"{self.sha}^{{commit}}:refs/heads/main", output.replace("\\", ""))
         self.assertIn("gh workflow run", output)
         self.assertIn("Remote tag not queried", output)
 
@@ -156,7 +169,7 @@ exec "$TEST_PYTHON" "$@"
         self.write("package.json", '{"version":"0.4.0"}\n')
         self.git("commit", "-qam", "different version in checked out branch")
         output = self.script("-n", "--tag", "v0.3.0")
-        self.assertIn(f"{self.sha}:refs/heads/main", output)
+        self.assertIn(f"{self.sha}^{{commit}}:refs/heads/main", output.replace("\\", ""))
         self.assertIn("require main", self.script("-n", "--branch", "other", "--tag", "v0.3.0", expected=1))
 
     def test_uncommitted_edit_cannot_satisfy_version(self):
@@ -184,19 +197,48 @@ exec "$TEST_PYTHON" "$@"
         self.assertEqual(self.commands(), [])
 
     def test_local_annotated_matching(self):
-        self.shim_env["GIT_SHIM_LOCAL"] = f"{self.raw} refs/tags/v0.3.0\n"
+        self.git("tag", "-am", "safe retry", "v0.3.0")
         before = self.snapshot()
         output = self.script("-n", "--tag", "v0.3.0")
         self.assertNotIn("git tag", output)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.commands(), [])
 
+    def test_existing_tag_scans_raw_signature_despite_replace_and_rejects_nested_secret(self):
+        marker = "-----BEGIN " + "PRIVATE KEY-----"
+        self.git("tag", "-am", "safe", "v0.3.0")
+        replacement = self.git("rev-parse", "refs/tags/v0.3.0").strip()
+        self.git("tag", "-fam", "release\n\n-----BEGIN PGP SIGNATURE-----\n" + marker, "v0.3.0")
+        self.git("replace", "refs/tags/v0.3.0", replacement)
+        for options in (("-n",), ()):
+            output = self.script(*options, "--tag", "v0.3.0", expected=1)
+            self.assertIn("signing secret detected in the release tag", output)
+            self.assertNotIn(marker, output)
+        self.git("tag", "-am", marker, "inner")
+        self.git("-c", "advice.nestedTag=false", "tag", "-fam", "safe outer", "v0.3.0", "inner")
+        output = self.script("--tag", "v0.3.0", expected=1)
+        self.assertIn("point directly", output)
+        self.assertNotIn(marker, output)
+        self.assertEqual(self.commands(), [])
+
+    def test_local_tag_requires_its_own_name_and_valid_tagger_date(self):
+        for name, stamp in (("other", "1600000000 +0000"), ("v0.3.0", ""), ("v0.3.0", "bogus +0000"),
+                            ("v0.3.0", "1600000000 +9960"), ("v0.3.0", "999999999999 +0000")):
+            raw = f"object {self.sha}\ntype commit\ntag {name}\ntagger CI <ci@example.invalid> {stamp}\n\nrelease\n"
+            oid = subprocess.check_output([GIT, "hash-object", "-w", "-t", "tag", "--literally", "--stdin"],
+                                          cwd=self.repo, env=self.env, input=raw.encode()).decode().strip()
+            self.git("update-ref", "refs/tags/v0.3.0", oid)
+            output = self.script("-n", "--tag", "v0.3.0", expected=1)
+            self.assertIn("expected name" if name == "other" else "tagger", output)
+        self.assertEqual(self.commands(), [])
+
     def test_conflicting_local_lightweight_and_annotated_tags(self):
         other = self.other_commit()
-        for raw in (self.raw, self.sha):
-            with self.subTest(raw=raw):
-                self.shim_env.update(GIT_SHIM_LOCAL=f"{raw} refs/tags/v0.3.0\n", GIT_SHIM_TARGET=self.sha)
-                self.assertIn("Local release tag points to a different commit", self.script("--tag", "v0.3.0", expected=1))
+        for args, message in ((["v0.3.0", self.sha], "annotated"), (["v0.3.0"], "annotated"),
+                              (["-am", "wrong", "v0.3.0", self.sha], "point directly")):
+            with self.subTest(args=args):
+                self.git("tag", "-f", *args)
+                self.assertIn(message, self.script("--tag", "v0.3.0", expected=1))
                 self.assertEqual(self.git("rev-parse", "HEAD").strip(), other)
         self.assertEqual(self.commands(), [])
 
@@ -205,12 +247,13 @@ exec "$TEST_PYTHON" "$@"
         self.git("remote", "add", "origin", "https://example.invalid/fetch.git")
         self.git("remote", "set-url", "--push", "origin", ORIGIN)
         # A correct local tag must not mask a conflicting tag at the push destination.
-        self.shim_env["GIT_SHIM_LOCAL"] = f"{other} refs/tags/v0.3.0\n"
-        for listing in (f"{self.sha}\trefs/tags/v0.3.0", f"{self.raw}\trefs/tags/v0.3.0\n{self.sha}\trefs/tags/v0.3.0^{{}}"):
+        self.git("tag", "-am", "ok", "v0.3.0", other)
+        for listing in (f"{self.sha}\trefs/tags/v0.3.0", f"{other}\trefs/tags/v0.3.0",
+                        f"{self.raw}\trefs/tags/v0.3.0\n{self.sha}\trefs/tags/v0.3.0^{{}}"):
             with self.subTest(listing=listing):
                 self.shim_env["GIT_SHIM_REMOTE"] = listing
-                self.assertIn("Remote release tag points to a different commit", self.script("--tag", "v0.3.0", expected=1))
-        self.assertEqual(self.commands(), ["ls-remote", "ls-remote"])
+                self.assertIn("Remote release tag is not", self.script("--tag", "v0.3.0", expected=1))
+        self.assertEqual(self.commands(), ["ls-remote"] * 3)
 
     def test_matching_annotated_remote_tag_is_not_recreated_or_pushed(self):
         self.git("remote", "add", "origin", ORIGIN)
@@ -227,14 +270,66 @@ exec "$TEST_PYTHON" "$@"
         self.assertIn("Could not verify remote", self.script("--tag", "v0.3.0", expected=1))
         self.assertEqual(self.commands(), ["ls-remote"])
 
-    def test_new_release_uses_one_pinned_atomic_push(self):
+    def bare_origin(self):
         self.git("remote", "add", "origin", ORIGIN)
+        self.git("init", "--bare", "-q", "../remote.git")
+        self.shim_env["GIT_SHIM_BARE"] = "../remote.git"
+
+    def test_new_release_pushes_main_then_one_pinned_atomic_tag(self):
+        self.bare_origin()
+        self.script()
+        self.assertEqual(self.git("--git-dir=../remote.git", "rev-parse", "refs/heads/main").strip(), self.sha)
+        self.assertFalse(self.git("--git-dir=../remote.git", "tag"))
         self.script("--tag", "v0.3.0")
-        probe, auth, gate, tag, push = self.commands()
+        oid = self.git("rev-parse", "refs/tags/v0.3.0").strip()
+        self.assertEqual(self.git("--git-dir=../remote.git", "rev-parse", "refs/tags/v0.3.0").strip(), oid)
+        main, probe, auth, gate, tag, push = self.commands()
+        self.assertNotIn("refs/tags/", main)
         self.assertEqual((probe, auth, gate, tag), ("ls-remote", "gh auth status --hostname github.com",
                                                   f"pretag {self.sha} v0.3.0", "tag"))
         self.assertIn("push --atomic --no-force --no-follow-tags", push)
-        self.assertIn(f"{ORIGIN} {self.sha}:refs/heads/main {self.raw}:refs/tags/v0.3.0", push)
+        self.assertIn(f"{ORIGIN} {self.sha}^{{commit}}:refs/heads/main {oid}^{{tag}}:refs/tags/v0.3.0", push)
+
+    def test_new_tag_scans_actual_tagger_before_push(self):
+        self.bare_origin()
+        secret = "pst-" + "tagger" * 7
+        self.shim_env["GIT_COMMITTER_NAME"] = secret
+        output = self.script("--tag", "v0.3.0", expected=1)
+        self.assertIn("release tag (pst-<REDACTED>)", output)
+        self.assertNotIn(secret, output)
+        self.assertEqual(self.commands()[-1], "tag")
+        self.assertFalse(self.git("--git-dir=../remote.git", "tag"))
+
+    def test_existing_tag_must_follow_both_jobs_and_match_preflight_oid(self):
+        self.bare_origin()
+        self.checks[-1]["jobs"][0]["completed_at"] = "2020-01-01T00:00:05Z"
+        for second in (4, 5):
+            self.env["GIT_COMMITTER_DATE"] = f"2020-01-01T00:00:0{second}Z"
+            self.git("tag", "-fam", "early", "v0.3.0")
+            self.assertIn("before the local tagger date", self.script("--tag", "v0.3.0", expected=1))
+        self.env["GIT_COMMITTER_DATE"] = "2020-01-01T00:00:06Z"
+        self.git("tag", "-fam", "other", "v0.3.0")
+        self.shim_env["SWAP_TAG"] = self.git("rev-parse", "refs/tags/v0.3.0").strip()
+        self.git("tag", "-fam", "original", "v0.3.0")
+        self.assertIn("changed during preflight", self.script("--tag", "v0.3.0", expected=1))
+        self.assertFalse(any(line.startswith("push") for line in self.commands()))
+        self.assertFalse(self.git("--git-dir=../remote.git", "tag"))
+
+    def test_safe_retry_pushes_only_scanned_objects_despite_hex_refs_and_pre_push_hook(self):
+        self.bare_origin()
+        other = self.other_commit()
+        self.git("reset", "--hard", self.sha)
+        self.git("branch", self.sha, other)
+        self.git("tag", "-am", "safe retry", "v0.3.0")
+        oid = self.git("rev-parse", "refs/tags/v0.3.0").strip()
+        self.git("tag", "-am", "pst-" + "unsafe" * 6, oid)
+        bad = self.git("rev-parse", f"refs/tags/{oid}").strip()
+        self.shim(self.repo / ".git/hooks", "pre-push", f'"$GIT_SHIM_REAL" update-ref refs/tags/v0.3.0 {bad}\n')
+        self.script("--tag", "v0.3.0")
+        self.assertNotIn("tag", self.commands())
+        self.assertEqual(self.git("rev-parse", "refs/tags/v0.3.0").strip(), bad)
+        self.assertEqual(self.git("--git-dir=../remote.git", "rev-parse", "refs/tags/v0.3.0").strip(), oid)
+        self.assertEqual(self.git("--git-dir=../remote.git", "rev-parse", "refs/heads/main").strip(), self.sha)
 
     def test_dirty_tree_requires_opt_in(self):
         self.write("package.json", '{"version":"0.3.0"}\n')
@@ -344,16 +439,45 @@ exec "$TEST_PYTHON" "$@"
         self.assertIn("commit message", output)
         self.assertNotIn(secret, output)
 
-    def test_shallow_checkout_cannot_push_but_can_authorize_an_already_pushed_tag(self):
+    def gate(self, *responses, task="authorize"):
+        env = {**self.env, "GITHUB_EVENT_NAME": "push", "GITHUB_REF_TYPE": "tag", "GITHUB_REF": "refs/tags/v0.3.0",
+               "GITHUB_REPOSITORY": OFFICIAL, "GITHUB_SHA": self.sha, "GITHUB_RUN_ID": RUN_ID}
+        with chdir(self.repo), patch.dict(os.environ, env, clear=True), patch.object(release, "api", side_effect=responses), \
+                patch.object(sys, "argv", ["release.py", task]), patch("builtins.print") as output:
+            release.main()
+        return output.call_args.args[0]
+
+    def test_shallow_checkout_allows_check_but_not_push_or_signing(self):
         self.write(".git/shallow", self.sha + "\n")
         self.assertIn("non-shallow", self.script("--tag", "v0.3.0", expected=1))
         self.assertEqual(self.commands(), [])
-        env = {**self.env, "GITHUB_EVENT_NAME": "push", "GITHUB_REF_TYPE": "tag", "GITHUB_REF": "refs/tags/v0.3.0",
-               "GITHUB_REPOSITORY": OFFICIAL, "GITHUB_SHA": self.sha}
-        with chdir(self.repo), patch.dict(os.environ, env, clear=True), patch.object(release, "authorize") as gate, \
-                patch.object(sys, "argv", ["release.py", "authorize"]):
-            release.main()
-            gate.assert_called_once_with(self.sha, "v0.3.0")
+        self.assertIn("Verified v0.3.0", self.gate(task="check"))
+        with self.assertRaisesRegex(release.ReleaseError, "non-shallow"):
+            self.gate()
+
+    def test_gate_scans_tag_and_history_and_binds_git_and_api_timestamps(self):
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-26T12:03:41+08:00"
+        self.git("tag", "-am", "release", "v0.3.0")
+        oid = self.git("rev-parse", "refs/tags/v0.3.0").strip()
+        ref, annotation = tag_responses(self.sha, oid)
+        replies = [[[]], release_run(self.sha), ref, annotation, *ci_responses(self.sha)]
+        replies[-1]["jobs"][0]["completed_at"] = "2026-12-26T03:53:04Z"
+        self.assertEqual(self.gate(*replies), oid)
+        annotation["tagger"]["date"] = CREATED
+        with self.assertRaisesRegex(release.ReleaseError, "tagger date"):
+            self.gate(*replies)
+        self.git("tag", "-fam", "-----BEGIN " + "PRIVATE KEY-----", "v0.3.0")
+        with self.assertRaisesRegex(release.ReleaseError, "release tag"):
+            self.gate()
+        self.write("gone.txt", "pst-" + "history" * 6)
+        self.git("add", "--", "gone.txt")
+        self.git("commit", "-qm", "temporary file")
+        self.git("rm", "-q", "gone.txt")
+        self.git("commit", "-qm", "clean tip")
+        self.sha = self.git("rev-parse", "HEAD").strip()
+        self.git("tag", "-fam", "clean", "v0.3.0")
+        with self.assertRaisesRegex(release.ReleaseError, "commit history"):
+            self.gate()
 
     def test_reject_wrong_key_endpoint_policy_and_duplicate_json(self):
         config = json.dumps(self.config)
@@ -388,12 +512,14 @@ exec "$TEST_PYTHON" "$@"
 
     def test_failed_auth_or_ci_must_not_create_a_local_tag_or_push(self):
         self.git("remote", "add", "origin", ORIGIN)
-        self.shim_env.update(AUTH_EXIT="1", PRETAG_EXIT="1")
+        self.shim_env.update(AUTH_EXIT="1")
+        self.checks[-1]["jobs"][1]["conclusion"] = "failure"
         self.script("--tag", "v0.3.0", expected=1)
         self.shim_env["AUTH_EXIT"] = "0"
         self.script("--tag", "v0.3.0", expected=1)
         self.assertEqual(self.commands(), ["ls-remote", "gh auth status --hostname github.com"] * 2 +
                          [f"pretag {self.sha} v0.3.0"])
+        self.assertFalse(self.git("tag"))
 
     def test_token_guard_redacts_worktree_index_and_target(self):
         token = "pst-" + "A1" * 20
@@ -417,45 +543,58 @@ exec "$TEST_PYTHON" "$@"
 
 
 COMMIT = "1" * 40
+TAG_OID = "2" * 40
 RUN_ID = "9876543210"
-CREATED = "2026-12-26T02:00:00Z"
+COMPLETED = "2026-12-26T03:54:51Z"
+TAGGED = "2026-12-26T04:03:41Z"
+CREATED = "2026-12-26T04:03:47Z"
 
 
-def release_run():
-    return {"id": int(RUN_ID), "event": "push", "path": ".github/workflows/release.yml", "head_sha": COMMIT,
+def release_run(commit=COMMIT):
+    return {"id": int(RUN_ID), "event": "push", "path": ".github/workflows/release.yml", "head_sha": commit,
             "head_repository": {"full_name": OFFICIAL}, "created_at": CREATED, "run_attempt": 2,
-            "run_started_at": "2026-12-26T04:00:00Z", "updated_at": "2026-12-26T05:00:00Z"}
+            "head_commit": {"timestamp": "2026-12-26T03:16:16Z"},
+            "run_started_at": "2026-12-26T05:00:00Z", "updated_at": "2026-12-26T06:00:00Z"}
 
 
-def ci_responses():
-    run = {"id": 7, "head_sha": COMMIT, "head_branch": "main", "event": "push", "head_repository": {"full_name": OFFICIAL},
+def ci_responses(commit=COMMIT, completed=COMPLETED):
+    run = {"id": 7, "head_sha": commit, "head_branch": "main", "event": "push", "head_repository": {"full_name": OFFICIAL},
            "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}
-    jobs = [{"name": f"Verify ({name})", "status": "completed", "head_sha": COMMIT, "conclusion": "success",
-             "completed_at": CREATED}
+    jobs = [{"name": f"Verify ({name})", "status": "completed", "head_sha": commit, "conclusion": "success",
+             "completed_at": completed}
             for name in ("macos-15", "windows-2025")]
-    return [{"full_name": OFFICIAL, "visibility": "public"}, {"object": {"type": "commit", "sha": COMMIT}},
+    return [{"full_name": OFFICIAL, "visibility": "public"}, {"object": {"type": "commit", "sha": commit}},
             {"workflow_runs": [run]}, {"total_count": 2, "jobs": jobs}]
 
 
+def tag_responses(commit=COMMIT, oid=TAG_OID):
+    return [{"object": {"type": "tag", "sha": oid}}, {"sha": oid, "tag": "v0.3.0", "tagger": {"date": TAGGED},
+                                                       "object": {"type": "commit", "sha": commit}}]
+
+
 def approval_replies():
-    return ["[[]]", *map(json.dumps, (release_run(), *ci_responses(), {"object": {"type": "commit", "sha": COMMIT}}))]
+    return ["[[]]", *map(json.dumps, (release_run(), *tag_responses(), *ci_responses()))]
 
 
 class PolicyTests(unittest.TestCase):
     def test_tag_rerun_cannot_wait_for_late_ci_or_use_untrusted_timestamps(self):
-        for field in ("created_at", "macos", "windows"):
-            for value in (None, "2026-02-30T01:00:00Z", "2026-12-26T01:00:00", "invalid", 123,
-                          "2026-12-26T01:59:59Z" if field == "created_at" else "2026-12-26T02:00:00.001Z"):
+        for field in ("created_at", "tagger", "macos", "windows"):
+            late = (TAGGED, CREATED, "2026-12-26T04:03:48Z") if field in ("macos", "windows") else (
+                COMPLETED, "2026-12-26T03:54:50Z", "2026-12-26T03:54:51.001Z")
+            for value in (None, "2026-02-30T01:00:00Z", "2026-12-26T01:00:00", "invalid", 123, *late):
                 run = release_run()
+                ref, annotation = tag_responses()
                 checks = ci_responses()
                 if field == "created_at":
                     run[field] = value
+                elif field == "tagger":
+                    annotation["tagger"]["date"] = value
                 else:
                     checks[-1]["jobs"][0 if field == "macos" else 1]["completed_at"] = value
-                replies = ["[[]]", *map(json.dumps, (run, *checks))]
+                replies = ["[[]]", *map(json.dumps, (run, ref, annotation, *checks))]
                 with self.subTest(field=field, value=value), patch.dict(os.environ, GITHUB_RUN_ID=RUN_ID), \
                         patch.object(release, "gh", side_effect=replies) as gh, self.assertRaises(release.ReleaseError):
-                    release.authorize(COMMIT, "v0.3.0")
+                    release.authorize(COMMIT, "v0.3.0", TAG_OID)
                 self.assertEqual(gh.call_args_list[1].args, ("api", f"repos/{OFFICIAL}/actions/runs/{RUN_ID}"))
                 self.assertTrue(all(call.args[0] == "api" and "PATCH" not in call.args for call in gh.call_args_list))
 
@@ -463,26 +602,28 @@ class PolicyTests(unittest.TestCase):
         for run_id in ("", "0", "1/attempts/2", "1?other=1"):
             with patch.dict(os.environ, GITHUB_RUN_ID=run_id), patch.object(release, "gh", return_value="[[]]") as gh, \
                     self.assertRaisesRegex(release.ReleaseError, "GITHUB_RUN_ID"):
-                release.authorize(COMMIT, "v0.3.0")
+                release.authorize(COMMIT, "v0.3.0", TAG_OID)
             self.assertEqual(gh.call_count, 1)
         for change in ({"id": 42}, {"event": "workflow_dispatch"}, {"head_sha": "2" * 40},
                        {"head_repository": {"full_name": "other/repo"}}, {"path": ".github/workflows/ci.yml"}):
             with patch.dict(os.environ, GITHUB_RUN_ID=RUN_ID), \
                     patch.object(release, "gh", side_effect=["[[]]", json.dumps({**release_run(), **change})]), \
                     self.assertRaisesRegex(release.ReleaseError, "release workflow run"):
-                release.authorize(COMMIT, "v0.3.0")
+                release.authorize(COMMIT, "v0.3.0", TAG_OID)
 
     def test_only_official_public_repository_can_issue_tags(self):
         for repo in ({"full_name": OFFICIAL, "visibility": "private"}, {"full_name": OFFICIAL, "visibility": "internal"},
                      {"full_name": OFFICIAL}, {"full_name": "other/repo", "visibility": "public"}):
             with patch.object(release, "gh", side_effect=["[[]]", json.dumps(repo)]) as gh, \
+                    patch.object(sys, "argv", ["release.py", "pretag", COMMIT, "v0.3.0"]), \
                     self.assertRaisesRegex(release.ReleaseError, "official public"):
-                release.authorize(COMMIT, "v0.3.0", before_tag=True)
+                release.main()
             self.assertEqual(gh.call_args.args, ("api", f"repos/{OFFICIAL}"))
 
     def test_pretag_requires_latest_main_push_and_both_jobs(self):
-        for fault in ("main", "event", "branch", "fork", "missing", "cancelled", "skipped", "wrong-sha", "duplicate", None):
-            repo, main, runs, response = ci_responses()
+        for fault in ("main", "event", "branch", "fork", "missing", "cancelled", "skipped", "wrong-sha", "duplicate",
+                      "missing-date", "future-date", None):
+            repo, main, runs, response = ci_responses(completed="2020-01-01T00:00:01Z")
             run, jobs = runs["workflow_runs"][0], response["jobs"]
             if fault == "main":
                 main["object"]["sha"] = "2" * 40
@@ -502,6 +643,10 @@ class PolicyTests(unittest.TestCase):
                 jobs[0]["head_sha"] = "2" * 40
             elif fault == "duplicate":
                 jobs[1] = jobs[0]
+            elif fault == "missing-date":
+                jobs[0].pop("completed_at")
+            elif fault == "future-date":
+                jobs[1]["completed_at"] = "9999-12-31T23:59:59Z"
             replies = ["[[]]", *map(json.dumps, (repo, main, runs, response))]
             with self.subTest(fault=fault), patch.object(release, "gh", side_effect=replies) as gh, \
                     patch.dict(os.environ, GITHUB_RUN_ID=""), \
@@ -510,7 +655,9 @@ class PolicyTests(unittest.TestCase):
                     with self.assertRaises(release.ReleaseError):
                         release.main()
                 else:
-                    release.main()
+                    with patch.object(sys.stdout, "write") as output:
+                        release.main()
+                    output.assert_called_once_with("2020-01-01T00:00:01Z")
                     self.assertEqual(gh.call_count, 5)
                     self.assertIn(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={COMMIT}&per_page=1",
                                   gh.call_args_list[3].args[1])
@@ -528,6 +675,9 @@ class PolicyTests(unittest.TestCase):
             if file == "ci.yml":
                 self.assertNotIn("secrets.", text)
         steps = text.split("      - name: ")
+        checkout, = (step for step in steps if "ref: refs/heads/main" in step)
+        self.assertIn("fetch-depth: 0", checkout)
+        self.assertIn("RELEASE_TAG_OID: ${{ needs.authorize.outputs.tag_oid }}", text)
         signed = [step for step in steps if "secrets." in step]
         self.assertEqual(len(signed), 1)
         self.assertEqual(text.count("secrets."), 2)
@@ -634,7 +784,7 @@ class InstallerTests(unittest.TestCase):
         self.repo, self.tag, self.commit = OFFICIAL, "v0.3.0", COMMIT
         self.endpoint = f"repos/{self.repo}/releases/123"
         self.draft = {"id": 123, "draft": True, "prerelease": False, "tag_name": self.tag, "html_url": "https://example.invalid/draft"}
-        self.enterContext(patch.dict(os.environ, GITHUB_RUN_ID=RUN_ID))
+        self.enterContext(patch.dict(os.environ, GITHUB_RUN_ID=RUN_ID, RELEASE_TAG_OID=TAG_OID))
         self.enterContext(patch.object(release, "gh", side_effect=AssertionError("Unexpected GitHub call")))
         self.enterContext(patch.object(release, "committed_release", side_effect=lambda *_: self.info))
 
@@ -818,16 +968,22 @@ class InstallerTests(unittest.TestCase):
                 release.publish(self.repo, self.tag, self.commit, self.out)
             gh.assert_called_once_with("api", f"repos/{self.repo}/releases?per_page=100", "--paginate", "--slurp")
 
-    def test_remote_tag_peels_annotated_objects(self):
-        with patch.object(release, "gh", side_effect=[
-            json.dumps({"object": {"type": "tag", "sha": "2" * 40}}),
-            json.dumps({"object": {"type": "commit", "sha": self.commit}}),
-        ]) as gh:
-            self.assertEqual(release.remote_commit(self.tag), self.commit)
-        self.assertEqual(gh.call_args.args, ("api", f"repos/{self.repo}/git/tags/" + "2" * 40))
+    def test_remote_tag_requires_exact_scanned_object_name_and_direct_commit(self):
+        ref, annotation = tag_responses()
+        for change in ({"sha": "3" * 40}, {"tag": "v0.2.0"}, {"tagger": None},
+                       {"object": {"type": "commit", "sha": "3" * 40}}, {"object": {"type": "tag", "sha": COMMIT}}):
+            with self.subTest(change=change), patch.object(release, "api", side_effect=[
+                [[]], release_run(), ref, {**annotation, **change},
+            ]) as api, self.assertRaises(release.ReleaseError):
+                release.authorize(COMMIT, self.tag, TAG_OID)
+            api.assert_called_with(f"git/tags/{TAG_OID}")
+        for obj in ({"type": "commit", "sha": COMMIT}, {"type": "tag", "sha": "3" * 40}):
+            with patch.object(release, "api", side_effect=[[[]], release_run(), {"object": obj}]), \
+                    self.assertRaisesRegex(release.ReleaseError, "verified annotated tag"):
+                release.authorize(COMMIT, self.tag, TAG_OID)
 
     def mock_publication(self, assets, moved=False, *, body=NOTES, recheck=None):
-        tag = {"object": {"type": "commit", "sha": "2" * 40 if moved else self.commit}}
+        tag = {"object": {"type": "tag", "sha": "3" * 40 if moved else TAG_OID}}
         return patch.object(release, "gh", side_effect=[
             *approval_replies(), self.draft["html_url"] + "\n", *map(json.dumps, recheck or ci_responses()),
             json.dumps(tag), json.dumps([[self.draft]]), json.dumps({**self.draft, "body": body, "assets": assets}),
@@ -874,7 +1030,7 @@ class InstallerTests(unittest.TestCase):
             elif change == "job":
                 response["jobs"][0]["conclusion"] = "failure"
             else:
-                response["jobs"][1]["completed_at"] = "2026-12-26T02:00:01Z"
+                response["jobs"][1]["completed_at"] = TAGGED
             with self.subTest(change=change), self.mock_publication(assets, recheck=checks) as gh, \
                     self.assertRaises(release.ReleaseError):
                 release.publish(self.repo, self.tag, self.commit, self.out)
@@ -885,7 +1041,7 @@ class InstallerTests(unittest.TestCase):
         self.assemble()
         newer = {**self.draft, "draft": False, "tag_name": "v0.10.0"}
         after = [*approval_replies(), self.draft["html_url"], *map(json.dumps, ci_responses()),
-                 json.dumps({"object": {"type": "commit", "sha": self.commit}})]
+                 json.dumps(tag_responses()[0])]
         for prefix in ([], after):
             with patch.object(release, "gh", side_effect=[*prefix, json.dumps([[self.draft], [newer]])]) as gh:
                 with self.assertRaisesRegex(release.ReleaseError, "replace latest"):

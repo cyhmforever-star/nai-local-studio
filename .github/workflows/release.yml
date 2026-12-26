@@ -23,6 +23,7 @@ jobs:
     outputs:
       verified: ${{ steps.gate.outputs.verified }}
       version: ${{ steps.gate.outputs.version }}
+      tag_oid: ${{ steps.gate.outputs.tag_oid }}
     steps:
       - name: Manual runs only produce ordinary installers, even on tags
         if: github.event_name == 'workflow_dispatch'
@@ -34,6 +35,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: refs/heads/main
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Python for the gate
@@ -48,7 +50,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python -B scripts/release.py authorize
+          tag_oid=$(python -B scripts/release.py authorize)
+          [[ $tag_oid =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "tag_oid=$tag_oid" >> "$GITHUB_OUTPUT"
           # authorize matched this exact vX.Y.Z tag to all four committed manifests.
           echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
           echo 'verified=true' >> "$GITHUB_OUTPUT"
@@ -293,5 +297,6 @@ jobs:
       - name: Create and verify a complete draft before publishing
         run: python -B scripts/release.py publish release-assets
         env:
+          RELEASE_TAG_OID: ${{ needs.authorize.outputs.tag_oid }}
           GH_TOKEN: ${{ github.token }}
           GH_PROMPT_DISABLED: '1'
