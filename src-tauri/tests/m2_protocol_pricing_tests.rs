@@ -485,7 +485,7 @@ fn prompt_rules_cover_furry_transparent_quality_uc_nsfw_and_v5_auto_text() {
     let v5 = compile_generation_request_with_rng(&v5_recipe, &mut rng).unwrap();
     assert_eq!(
         v5.resolved.prompt,
-        "fur dataset, wolf girl, don't blink, \"Welcome home\" , background, transparent background, \
+        "fur dataset, wolf girl, don't blink, \"Welcome home\" , transparent background, \
          very aesthetic, amazing quality, no text, teXt: Welcome home\n\nHello there\n\nGood evening| second segment \"ignored\""
     );
     assert_eq!(

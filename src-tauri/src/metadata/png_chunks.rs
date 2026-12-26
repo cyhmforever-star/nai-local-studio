@@ -124,6 +124,13 @@ pub(crate) fn png_text_chunks(png: &[u8]) -> RawMetadata {
     out
 }
 
+pub(super) fn png_source(png: &[u8]) -> Option<String> {
+    chunks(png)
+        .filter(|chunk| keyword(chunk) == Some(b"Source"))
+        .filter_map(|chunk| text_body(&chunk, 4096))
+        .last()
+}
+
 /// Vibe import uses the first naidata, including when there is no Comment.
 pub(crate) fn first_naidata(png: &[u8]) -> Option<String> {
     chunks(png)
