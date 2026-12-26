@@ -20,7 +20,7 @@
 ### 应用内一键更新（0.3.0 起）
 
 1. 打开右上角 **令牌与设置 → 检查更新**，查看当前版本、新版本和更新说明。只有你主动检查才会访问 GitHub；检查不需要 NovelAI 令牌，也不会发起生成请求。
-2. 保存未完成的编辑，备份重要数据，等待正在生成或排队的任务结束。更新不会代你取消、重发或恢复任务。对结果不明的任务，先核对账户与已收到的图片。
+2. 保存未完成的编辑，备份重要数据，等待正在生成或排队的任务结束。如果读取队列失败，先重试读取；未确认队列状态时不能安装。更新不会代你取消、重发或恢复任务。对结果不明的任务，先核对账户与已收到的图片。
 3. 选择 **一键更新**。应用显示下载进度，校验安装包的 Ed25519 签名及其签署的版本号，验证通过后安装并重启。Windows 使用对应的安装程序；遇到系统权限提示，请先确认来源。重启后可在设置中核对版本。
 
 离线或无法访问 GitHub 时，可以继续使用本地功能，稍后重试或手动下载。若签名或版本校验失败，请停止安装，不要绕过验证。浏览器预览不会检查、安装或重启桌面应用。
@@ -188,11 +188,11 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 - [`.github/workflows/release.yml`](.github/workflows/release.yml)：手动触发只构建常规安装包，不发布更新。正式版使用与 `main` 上已验证提交对应的稳定标签 `vX.Y.Z`，在两个原生运行器上构建。
   - `windows-2025`（`x86_64-pc-windows-msvc`）：NSIS EXE、WiX MSI 及各自的更新签名。Tauri 按安装类型选择包，`windows-x86_64` 使用 EXE，`windows-x86_64-msi` 使用 MSI。
   - `macos-15`（`aarch64-apple-darwin`）：供用户安装的 DMG，以及 `darwin-aarch64` 更新使用的 `.app.tar.gz` 和 `.sig`。
-  - 汇总任务校验版本、安装包和签名，生成 Tauri v2 `latest.json` 及覆盖其他附件的 `SHA256SUMS`。所有附件先上传到同一草稿，核对名称、大小、SHA-256 与标签提交后再公开。不会自动覆盖已有 Release 或同名草稿。
+  - 汇总任务校验版本、安装包和签名，生成 Tauri v2 `latest.json` 及覆盖其他八个附件的 `SHA256SUMS`。九个附件先上传到同一草稿，核对更新说明、文件名、大小、SHA-256 和标签提交后再公开。不会自动覆盖已有 Release 或同名草稿。
 
 ### 维护者与分支项目
 
-官方发布使用 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，有密码时另设 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥只应离线保管并备份到安全位置，不能放进仓库、构建产物、日志或 `VITE_*` 环境变量。遗失私钥后，已安装的客户端无法信任一把新密钥，需要用户手动安装带新公钥的版本。
+编译和打包不需要更新私钥。正式发布时，只有独立的签名步骤读取 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，有密码时另设 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥应离线保管并备份到安全位置，不能放进仓库、构建产物、日志或 `VITE_*` 环境变量。遗失私钥后，已安装的客户端无法信任一把新密钥，需要用户手动安装带新公钥的版本。
 
 独立分发的 fork 应使用自己的仓库地址、更新清单和密钥对，同时更新原生端的下载地址校验、`scripts/release.py` 中的公钥指纹和工作流的仓库限制，不能沿用官方更新通道。参阅 [Tauri 更新签名文档](https://v2.tauri.app/plugin/updater/)。
 
@@ -208,7 +208,7 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 ./scripts/publish-github.sh --trigger-release
 ```
 
-正式发布前，确认 `main` 与远端一致、该提交的双平台 CI 通过、更新签名密钥已配置，并且版本号尚未发布。最后一行会推送标签并触发公开发布。
+正式发布前，确认仓库公开、`main` 与远端一致、更新签名密钥已配置，并且版本号尚未发布。**先等 `main` 同一提交的 macOS 和 Windows CI 都成功，再推送标签。** 提前打标后重跑原发布任务不能替代这一步。最后一行会推送标签并触发公开发布。
 
 ```bash
 tag="v$(node -p "require('./package.json').version")"
