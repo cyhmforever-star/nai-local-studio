@@ -53,10 +53,8 @@ export function RightInspector({
 }: RightInspectorProps) {
   const eff = computeEffectiveState(recipe)
   const activeSnippets = snippets.filter((s) => recipe.snippetIds.includes(s.id))
-  const activeQueueCount = queue.rows.filter((q) =>
-    ['Running', 'Pending', 'Paused', 'MaybeProcessed'].includes(q.status),
-  ).length
-  const queueCount = activeQueueCount > 0 ? `${activeQueueCount}/${queue.rows.length}` : queue.rows.length
+  const queueCount = queue.activeCount === null ? (queue.status === 'failed' ? '读取失败' : '…')
+    : queue.activeCount > 0 ? `${queue.activeCount}/${queue.rows.length}` : queue.rows.length
 
   return (
     <aside className="right-inspector" aria-label="双语提示词、多角色舞台与队列">
@@ -77,7 +75,7 @@ export function RightInspector({
           className={tab === 'queue' ? 'active' : ''}
           onClick={() => onTabChange('queue')}
         >
-          <ListOrdered /> 生成队列 ({queue.status === 'ready' ? queueCount : queue.status === 'failed' ? '读取失败' : '…'})
+          <ListOrdered /> 生成队列 ({queueCount})
         </button>
       </div>
 

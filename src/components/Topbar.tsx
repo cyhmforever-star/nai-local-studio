@@ -21,7 +21,7 @@ interface Props {
   busy: boolean
   refreshing: boolean
   view: View
-  activeQueueCount?: number
+  activeQueueCount: number | null
   onView: (view: View) => void
   onSettings: () => void
   onToggleGuardrail: () => void
@@ -57,7 +57,7 @@ export function Topbar({
   busy,
   refreshing,
   view,
-  activeQueueCount = 0,
+  activeQueueCount,
   onView,
   onSettings,
   onToggleGuardrail,
@@ -94,14 +94,15 @@ export function Topbar({
         </button>
       </nav>
       <div className="meters" aria-live="polite">
-        {activeQueueCount > 0 && (
+        {activeQueueCount !== 0 && (
           <button
             type="button"
             className="queue-meter-pill"
             onClick={onOpenQueue}
             title="查看生成队列任务"
+            aria-label={activeQueueCount === null ? '队列任务数未知' : undefined}
           >
-            <ListOrdered /> 队列 <b>{activeQueueCount}</b>
+            <ListOrdered /> 队列 <b>{activeQueueCount ?? '—'}</b>
           </button>
         )}
         <span className={`connection ${account?.stale ? 'stale' : account ? 'online' : ''}`}

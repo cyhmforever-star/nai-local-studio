@@ -787,10 +787,12 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
   const refreshAccount = () => void run('refresh', refresh)
 
-  const queueView: QueueView = { rows: queue, status: queueRead, retryRead: readQueue }
-  const activeQueueCount = queue.filter((q) =>
-    ['Running', 'Pending', 'Paused', 'MaybeProcessed'].includes(q.status),
-  ).length
+  const queueView: QueueView = {
+    rows: queue, status: queueRead, read: readQueue,
+    activeCount: queueRead === 'ready' ? queue.filter((q) =>
+      ['Running', 'Pending', 'Paused', 'MaybeProcessed'].includes(q.status),
+    ).length : null,
+  }
   const runningCount = queue.filter((q) => q.status === 'Running').length
 
   return (
@@ -806,7 +808,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         busy={busy}
         refreshing={operation === 'refresh'}
         view={view}
-        activeQueueCount={activeQueueCount}
+        activeQueueCount={queueView.activeCount}
         onView={setView}
         onSettings={showSettings}
         onOpenQueue={() => {

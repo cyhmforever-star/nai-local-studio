@@ -38,7 +38,7 @@ export function UpdatePanel({ update, queue, preview, busy, tokenDraft, hasToken
   const { state, checking, locked } = update
   const panel = useRef<HTMLElement>(null)
   const [progress, setProgress] = useState<UpdateProgress>({ stage: 'downloading', downloaded: 0, total: null })
-  const active = queue.rows.some(({ status }) => status === 'Running' || status === 'Pending')
+  const active = queue.status === 'ready' && queue.rows.some(({ status }) => status === 'Running' || status === 'Pending')
   const paused = queue.rows.some(({ status }) => status === 'Paused')
   const uncertain = queue.rows.some(({ status }) => status === 'MaybeProcessed')
   const blocked = busy || tokenDraft || queue.status !== 'ready' || active
@@ -87,7 +87,14 @@ export function UpdatePanel({ update, queue, preview, busy, tokenDraft, hasToken
             <div id="update-warning" aria-live="polite">
               <p>安装后将自动重启，未保存的工作会丢失。请先保存。</p>
               <QueueReadNotice queue={queue} forUpdate />
-              {active && <p>生成队列有运行中或等待中的任务，结束后才能更新。</p>}
+              {active && (
+                <>
+                  <p>生成队列有运行中或等待中的任务，结束后才能更新。</p>
+                  <button type="button" className="outline sm" onClick={queue.read}>
+                    <RefreshCw /> 刷新队列
+                  </button>
+                </>
+              )}
               {paused && <p>队列有已暂停的任务，更新不会自动继续。</p>}
               {uncertain && <p>有任务可能已计费，请先核对，更新不会自动重发。</p>}
               {tokenDraft && <p>令牌尚未保存，请先保存或清空输入框。</p>}

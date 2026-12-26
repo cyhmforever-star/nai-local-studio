@@ -17,7 +17,8 @@ import { computeEffectiveState, modelDisplayName } from '../lib/recipe'
 export interface QueueView {
   rows: QueueRow[]
   status: 'loading' | 'failed' | 'ready'
-  retryRead: () => void
+  activeCount: number | null
+  read: () => void
 }
 
 export function QueueReadNotice({ queue, forUpdate = false }: { queue: QueueView; forUpdate?: boolean }) {
@@ -26,7 +27,7 @@ export function QueueReadNotice({ queue, forUpdate = false }: { queue: QueueView
   return (
     <>
       <p role="alert">生成队列读取失败，{forUpdate ? '暂不能安装更新。' : '无法确认全部任务的状态。'}</p>
-      <button type="button" className="outline sm" onClick={queue.retryRead}>
+      <button type="button" className="outline sm" onClick={queue.read}>
         <RefreshCw /> 重试读取队列
       </button>
     </>
