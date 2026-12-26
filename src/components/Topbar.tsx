@@ -11,6 +11,7 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import logo from '../studio.svg'
+import { VIBE_FILES } from '../lib/importRecipe'
 import type { BootstrapState, UsageBatteryState } from '../types/domain'
 
 export type View = 'workbench' | 'gallery'
@@ -122,7 +123,7 @@ export function Topbar({
             <input
               type="file"
               aria-label="导入图片 / Vibe 逆向解析"
-              accept=".png,.webp,.naiv4vibe,.naiv4vibebundle,image/png,image/webp,application/json"
+              accept={`${VIBE_FILES},.webp,image/webp`}
               onChange={handleFileChange}
             />
           </label>

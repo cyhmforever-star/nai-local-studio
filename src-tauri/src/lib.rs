@@ -4,6 +4,7 @@ pub mod data;
 pub mod db;
 pub mod domain;
 pub mod error;
+mod export;
 pub mod gateway;
 pub mod imaging;
 pub mod library;
@@ -74,6 +75,7 @@ pub fn run() {
             commands::prepare_vibe_from_image,
             commands::import_vibe_file,
             commands::export_vibe_bundle,
+            export::save_vibe_bundle,
             commands::reverse_import_image,
             commands::list_archived_images,
             commands::read_archived_image_data_url,

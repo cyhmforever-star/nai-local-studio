@@ -403,7 +403,14 @@ impl StudioCore {
     ) -> StudioResult<Vec<VibeItem>> {
         let bytes = decode_base64_input(&bytes_base64)?;
         let model = self.default_v45_model();
-        let mut items = import_vibes(&bytes, model)?;
+        // An ordinary dropped PNG must not implicitly become a paid encoding source.
+        let mut items = if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+            import_vibes(&bytes, model)?
+        } else {
+            let data = crate::metadata::first_naidata(&bytes)
+                .ok_or_else(|| StudioError::NoMetadata("Missing PNG naidata".into()))?;
+            crate::vibe::decode_naidata(&data, model)?
+        };
         if items.len() == 1 && items[0].name == "Vibe" {
             if let Some(stem) = Path::new(&file_name)
                 .file_stem()

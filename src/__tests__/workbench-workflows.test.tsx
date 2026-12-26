@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
+import { ALL_FIELDS, applyImport } from '../lib/importRecipe'
 import { createPreviewIpc, PREVIEW_PNG_BASE64, type StudioIpc } from '../lib/ipc'
 import {
   adjustTagWeightPure,
@@ -444,6 +445,69 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     // Automatically returns to Workbench with the archived image's recipe restored
     expect(await screen.findByLabelText('正向提示词 (Base Prompt)')).toHaveValue('__sky_mood__, ')
     expect(screen.getByText(/已从归档作品/)).toBeVisible()
+  })
+
+  it('applies the same local conditioning and snippet policy before and after changing imported fields', () => {
+    const before = createDefaultRecipe()
+    before.seed = 27
+    before.snippetIds = ['pinned']
+    before.img2img = { imageBase64: 'base', strength: 0.7, noise: 0.1 }
+    before.preciseReferences = [{
+      imageBase64: 'private', kind: 'style', strength: 0.5, fidelity: 0.9, preferSameOutfit: false, enabled: true,
+    }]
+    const source = { ...createDefaultRecipe(), seed: 58, prompt: 'orchard', snippetIds: ['foreign'] }
+    const initial = applyImport(before, source, ALL_FIELDS)
+    expect(initial).toMatchObject({ seed: 58, prompt: 'orchard', snippetIds: ['pinned'], img2img: null, preciseReferences: before.preciseReferences })
+    expect(applyImport(before, source, { ...ALL_FIELDS, seed: false })).toEqual({ ...initial, seed: 27 })
+    expect(applyImport(before, source, { ...ALL_FIELDS, settings: false }).img2img).toEqual(before.img2img)
+  })
+
+  it('distinguishes Vibe documents, cards and ordinary PNG drops without creating paid sources', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+    const reverse = vi.spyOn(client, 'reverseImportImage')
+    const prepare = vi.spyOn(client, 'prepareVibeFromImage')
+    const { container } = render(<App client={client} />)
+    const input = await screen.findByLabelText('导入 Vibe 文件')
+    const root = container.querySelector('.studio')!
+    const drop = (file: File) => fireEvent.drop(root, { dataTransfer: { types: ['Files'], files: [file] } })
+    const payload = (name: string) => JSON.stringify({
+      identifier: 'novelai-vibe-transfer', version: 1, type: 'encoding', name,
+      encodings: { v45full: { h1: { encoding: 'VECTOR' } } },
+    })
+    await user.upload(input, new File([payload('json-one')], 'one.JSON'))
+    expect(await screen.findByText('json-one')).toBeVisible()
+    const Comment = JSON.stringify({ prompt: 'imported landscape', steps: 26 })
+    await user.upload(input, buildPngWithTextChunks({ Comment, naidata: btoa(payload('only-vibe')) }))
+    expect(await screen.findByText('only-vibe')).toBeVisible()
+    for (const name of ['sample.naiv4vibe.png', 'bundle.naiv4vibebundle.png']) {
+      drop(buildPngWithTextChunks({ Comment, naidata: btoa(payload(name)) }, name))
+      expect(await screen.findByText(name, { selector: '.conditioning-card *' })).toBeVisible()
+    }
+    expect(reverse).not.toHaveBeenCalled()
+    drop(buildPngWithTextChunks({ naidata: btoa(payload('standalone-card')) }))
+    expect(await screen.findByText('standalone-card')).toBeVisible()
+    drop(makeDummyPngFile('nothing.png'))
+    expect(await screen.findByText(/未在该图片中检测到/)).toBeVisible()
+    expect(prepare).not.toHaveBeenCalled()
+    drop(buildPngWithTextChunks({ Comment, naidata: btoa(payload('attached')) }))
+    expect(await screen.findByText('attached')).toBeVisible()
+    expect(screen.getByLabelText('正向提示词 (Base Prompt)')).toHaveValue('imported landscape')
+    expect(screen.queryByText('standalone-card')).not.toBeInTheDocument()
+    drop(new File([JSON.stringify({ vibes: Array.from({ length: 16 }, () => JSON.parse(payload('overflow'))) })], 'over.json'))
+    expect(await screen.findByText(/超出上限，本次未导入/)).toBeVisible()
+    expect(screen.queryByText('overflow')).not.toBeInTheDocument()
+  })
+
+  it('uses native save on desktop and never falls back to a download after cancellation', async () => {
+    const user = userEvent.setup()
+    const client = { ...createPreviewIpc(opusAccount), preview: false, saveVibeBundle: vi.fn().mockResolvedValue(false) }
+    const download = vi.spyOn(client, 'exportVibeBundle')
+    render(<App client={client} />)
+    await user.upload(await screen.findByLabelText('上传图片提取 Vibe'), makeDummyPngFile())
+    await user.click(await screen.findByRole('button', { name: /导出 Vibe 包/ }))
+    expect(client.saveVibeBundle).toHaveBeenCalledOnce()
+    expect(download).not.toHaveBeenCalled()
   })
 
   it('supports window-wide OS drag-and-drop overlay for PNG reverse import and selective field toggles', async () => {

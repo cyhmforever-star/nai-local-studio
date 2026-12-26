@@ -77,6 +77,8 @@ export interface StudioIpc {
   ): Promise<VibeItem>
   importVibeFile(bytesBase64: string, fileName: string): Promise<VibeItem[]>
   exportVibeBundle(vibes: VibeItem[], asBundle: boolean): Promise<string>
+  saveVibeBundle(vibes: VibeItem[]): Promise<boolean>
+  saveArchivedVibePng(id: string): Promise<boolean>
   reverseImportImage(bytesBase64: string): Promise<ReverseImportResult>
   listArchivedImages(params?: ArchiveQueryParams): Promise<ArchivedImage[]>
   readArchivedImageDataUrl(id: string): Promise<string>
@@ -149,6 +151,8 @@ const desktop: StudioIpc = {
   ),
   importVibeFile: (bytesBase64, fileName) => invoke('import_vibe_file', { bytesBase64, fileName }),
   exportVibeBundle: (vibes, asBundle) => invoke('export_vibe_bundle', { vibes, asBundle }),
+  saveVibeBundle: (vibes) => invoke('save_vibe_bundle', { vibes }),
+  saveArchivedVibePng: (id) => invoke('save_archived_vibe_png', { id }),
   reverseImportImage: (bytesBase64) => invoke('reverse_import_image', { bytesBase64 }),
   listArchivedImages: (params = {}) => invoke('list_archived_images', {
     searchQuery: params.searchQuery ?? null,
@@ -423,12 +427,20 @@ function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
 }
 
 function parseVibeBytes(bytes: Uint8Array, fileName: string): VibeItem[] {
+  const png = extractPngTextChunks(bytes)
+  if (png) {
+    if (!png.chunks.naidata) throw { code: 'NoMetadata', data: 'Missing naidata' } satisfies StudioError
+    bytes = decodeBase64Bytes(png.chunks.naidata)
+  }
   const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim()
   let parsed: Record<string, unknown>
   try {
     parsed = JSON.parse(text) as Record<string, unknown>
   } catch {
     throw { code: 'Validation', data: 'Invalid .naiv4vibe JSON format' } satisfies StudioError
+  }
+  if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.vibes) && !parsed.encodings && !parsed.image && !parsed.imageBase64)) {
+    throw { code: 'Validation', data: 'Invalid Vibe document' } satisfies StudioError
   }
   const rawList = Array.isArray(parsed.vibes) ? parsed.vibes : [parsed]
   if (rawList.length === 0) {
@@ -820,6 +832,8 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       const bytes = decodeBase64Bytes(bytesBase64)
       return parseVibeBytes(bytes, fileName)
     },
+    async saveVibeBundle() { throw { code: 'PreviewOnly' } satisfies StudioError },
+    async saveArchivedVibePng() { throw { code: 'PreviewOnly' } satisfies StudioError },
     async exportVibeBundle(vibes, asBundle) {
       if (vibes.length === 0) {
         throw { code: 'Validation', data: 'At least one Vibe is required to export' } satisfies StudioError

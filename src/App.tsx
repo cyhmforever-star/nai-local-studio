@@ -3,8 +3,8 @@ import { FileUp, Monitor } from 'lucide-react'
 import {
   CenterStage,
   type ReverseImportNotice,
-  type ReverseImportSelection,
 } from './components/CenterStage'
+import { ALL_FIELDS, applyImport, readImport, type ReverseImportSelection } from './lib/importRecipe'
 import { GalleryView } from './components/GalleryView'
 import { GuardrailModal } from './components/GuardrailModal'
 import { LeftInspector } from './components/LeftInspector'
@@ -21,6 +21,7 @@ import {
   createDefaultRecipe,
   fileToBase64,
   isV5Model,
+  MAX_REFERENCES,
 } from './lib/recipe'
 import type {
   ArchivedImage,
@@ -81,6 +82,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const recentRevision = useRef(0)
   const submitting = useRef(false)
   const dragDepthRef = useRef(0)
+  const importing = useRef(false)
   const promptInserterRef = useRef<((token: string) => void) | null>(null)
   const loadedUrlIdsRef = useRef<Set<string>>(new Set())
   const inFlightUrlIdsRef = useRef(new Map<string, symbol>())
@@ -393,16 +395,23 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
 
   // Reverse import & Vibe import (used by both OS Drag & Drop and File Input button)
-  async function handleIncomingImportFile(file: File) {
+  async function handleIncomingImportFile(file: File, vibeOnly = false) {
+    if (importing.current) return
+    importing.current = true
     setError('')
     try {
       const base64 = await fileToBase64(file)
-      const lower = file.name.toLowerCase()
-      if (lower.endsWith('.naiv4vibe') || lower.endsWith('.naiv4vibebundle')) {
-        const importedVibes = await client.importVibeFile(base64, file.name)
+      const result = await readImport(client, base64, file.name, vibeOnly)
+      if ('vibes' in result) {
+        const importedVibes = result.vibes
+        if (recipe.vibes.length + importedVibes.length > MAX_REFERENCES) {
+          setError(`最多挂载 ${MAX_REFERENCES} 个 Vibe，超出上限，本次未导入。`)
+          return
+        }
+        importBackupRef.current = null
         setRecipe((prev) => ({
           ...prev,
-          vibes: [...prev.vibes, ...importedVibes].slice(0, 16),
+          vibes: [...prev.vibes, ...importedVibes],
         }))
         setView('workbench')
         setImportNotice({
@@ -411,29 +420,25 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           warnings: [],
         })
       } else {
-        const result = await client.reverseImportImage(base64)
-        const selection: ReverseImportSelection = {
-          prompts: true,
-          characters: true,
-          settings: true,
-          seed: true,
-          vibes: true,
-        }
-        importBackupRef.current = {
-          before: structuredClone(recipe),
-          imported: structuredClone(result.recipe),
-        }
-        setRecipe(result.recipe)
+        const selection = ALL_FIELDS
+        importBackupRef.current = { before: recipe, imported: result.recipe }
+        setRecipe(applyImport(recipe, result.recipe, selection))
         setView('workbench')
         setImportNotice({
           title: '已从图片元数据完整还原生成配方',
           source: result.source || 'PNG Comment',
-          warnings: result.warnings,
+          warnings: [
+            ...result.warnings,
+            ...(recipe.preciseReferences.length || recipe.snippetIds.length ? ['保留当前精准参考和片段，请在生成前核对。'] : []),
+            ...(recipe.img2img ? ['导入参数时已移除原重绘底图。'] : []),
+          ],
           selection,
         })
       }
     } catch (err) {
       setError(errorMessage(err))
+    } finally {
+      importing.current = false
     }
   }
 
@@ -445,18 +450,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       [field]: !importNotice.selection[field],
     }
     setImportNotice({ ...importNotice, selection: nextSel })
-    const { before, imported } = snap
-    setRecipe({
-      ...(nextSel.settings ? imported : before),
-      prompt: nextSel.prompts ? imported.prompt : before.prompt,
-      negativePrompt: nextSel.prompts ? imported.negativePrompt : before.negativePrompt,
-      characters: nextSel.characters ? imported.characters : before.characters,
-      useCoords: nextSel.characters ? imported.useCoords : before.useCoords,
-      seed: nextSel.seed ? imported.seed : before.seed,
-      vibes: nextSel.vibes ? imported.vibes : before.vibes,
-      preciseReferences: before.preciseReferences,
-      snippetIds: before.snippetIds,
-    })
+    setRecipe(applyImport(snap.before, snap.imported, nextSel))
   }
 
   function handleWindowDragEnter(e: DragEvent<HTMLDivElement>) {
@@ -490,6 +484,12 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   // Modular Library & Vibe handlers
   async function handlePrepareVibeFromImage(file: File) {
+    if (importing.current) return
+    if (recipe.vibes.length >= MAX_REFERENCES) {
+      setError(`最多挂载 ${MAX_REFERENCES} 个 Vibe，请先移除一个。`)
+      return
+    }
+    importing.current = true
     setError('')
     try {
       const base64 = await fileToBase64(file)
@@ -502,16 +502,22 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       )
       setRecipe((prev) => ({
         ...prev,
-        vibes: [...prev.vibes, item].slice(0, 16),
+        vibes: [...prev.vibes, item],
       }))
     } catch (err) {
       setError(errorMessage(err))
+    } finally {
+      importing.current = false
     }
   }
 
   async function handleExportVibes() {
     setError('')
     try {
+      if (!client.preview) {
+        await client.saveVibeBundle(recipe.vibes)
+        return
+      }
       const json = await client.exportVibeBundle(recipe.vibes, recipe.vibes.length > 1)
       const ext = recipe.vibes.length > 1 ? 'naiv4vibebundle' : 'naiv4vibe'
       const date = new Date().toISOString().slice(0, 10)
@@ -523,8 +529,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       if (/jsdom/i.test(navigator.userAgent)) {
         link.onclick = (e) => e.preventDefault()
       }
-      link.click()
-      URL.revokeObjectURL(url)
+      document.body.append(link)
+      try {
+        link.click()
+      } finally {
+        link.remove()
+        window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
+      }
     } catch (err) {
       setError(errorMessage(err))
     }
@@ -814,7 +825,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             wildcards={wildcards}
             onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
             onPrepareVibeFromImage={handlePrepareVibeFromImage}
-            onImportVibeFile={handleIncomingImportFile}
+            onImportVibeFile={(file) => handleIncomingImportFile(file, true)}
             onExportVibes={handleExportVibes}
             onChooseDirectory={() => directory()}
             onInsertPromptToken={handleInsertPromptToken}
@@ -844,7 +855,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             batchCount={batchCount}
             importNotice={importNotice}
             onToggleImportSelection={handleToggleImportSelection}
-            onDismissImportNotice={() => setImportNotice(null)}
+            onDismissImportNotice={() => { importBackupRef.current = null; setImportNotice(null) }}
             onSelectRecentImage={(img) => {
               setActiveImageId(img.id)
               ensureImageUrl(img.id)

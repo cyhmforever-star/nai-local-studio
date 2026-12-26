@@ -151,6 +151,17 @@ fn paid_confirmation(err: StudioError) -> String {
 }
 
 #[tokio::test]
+async fn plain_png_is_not_a_vibe_card_or_implicit_encoding_request() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    let plain = STANDARD.encode(make_png(32, 32, [1, 2, 3, 255]));
+    assert!(matches!(
+        core.import_vibe_file(plain, "plain.png".into()),
+        Err(StudioError::NoMetadata(_))
+    ));
+    assert!(gateway.calls().is_empty());
+}
+
+#[tokio::test]
 async fn pricing_and_encoder_agree_when_source_has_a_parameterless_vector() {
     let (core, gateway, _, _temp) = setup_studio().await;
     let mut vibe = core

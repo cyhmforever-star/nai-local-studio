@@ -1,4 +1,5 @@
 import { type ChangeEvent } from 'react'
+import { VIBE_FILES } from '../lib/importRecipe'
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -893,10 +894,10 @@ export function LeftInspector({
             />
           </label>
           <label className="chip-btn file-chip">
-            <FileUp /> 导入 .naiv4vibe
+            <FileUp /> 导入 Vibe 文件或 PNG 卡
             <input
               type="file"
-              accept=".naiv4vibe,.naiv4vibebundle,application/json"
+              accept={VIBE_FILES}
               aria-label="导入 Vibe 文件"
               onChange={(e) => void handleVibeFileInput(e)}
             />
@@ -905,6 +906,7 @@ export function LeftInspector({
             <button
               type="button"
               className="chip-btn"
+              title="导出的 Vibe 包可能含参考原图和遮罩，请谨慎分享。"
               onClick={() => void onExportVibes()}
             >
               <Download /> 导出 Vibe 包

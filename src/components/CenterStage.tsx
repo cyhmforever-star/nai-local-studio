@@ -22,13 +22,7 @@ import type {
 } from '../types/domain'
 import { computeEffectiveState, modelDisplayName } from '../lib/recipe'
 
-export interface ReverseImportSelection {
-  prompts: boolean
-  characters: boolean
-  settings: boolean
-  seed: boolean
-  vibes: boolean
-}
+import type { ReverseImportSelection } from '../lib/importRecipe'
 
 export interface ReverseImportNotice {
   title: string
