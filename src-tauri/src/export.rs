@@ -71,6 +71,7 @@ pub async fn save_vibe_bundle(
     app: AppHandle,
     core: State<'_, StudioCore>,
     vibes: Vec<VibeItem>,
+    include_sources: Option<bool>,
 ) -> StudioResult<bool> {
     let core = core.inner().clone();
     let bundle = vibes.len() > 1;
@@ -80,7 +81,7 @@ pub async fn save_vibe_bundle(
         "naiv4vibe"
     };
     save_dialog(app, extension, move || {
-        core.export_vibe_bundle(vibes, bundle)
+        core.export_vibe_bundle_with_sources(vibes, bundle, include_sources.unwrap_or(false))
             .map(String::into_bytes)
     })
     .await
@@ -103,7 +104,59 @@ pub async fn save_archived_vibe_png(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::{
+        db::StudioDb,
+        domain::{EncodedVibePayload, ModelId},
+        gateway::FakeNovelAiGateway,
+        vault::MemoryCredentialVault,
+        vibe::{image_vibe, import_naiv4vibe, params_key},
+    };
+    use std::{fs, io::Cursor, sync::Arc};
+
+    #[test]
+    fn missing_active_vector_requires_explicit_source_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.naiv4vibe");
+        let gateway = Arc::new(FakeNovelAiGateway::default());
+        let core = StudioCore::new(
+            StudioDb::in_memory().unwrap(),
+            Arc::new(MemoryCredentialVault::default()),
+            gateway.clone(),
+        )
+        .unwrap();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let model = ModelId::V45Full;
+        let mut vibe = image_vibe("Synthetic".into(), model, png.get_ref()).unwrap();
+        vibe.mask = Some("bWFzaw==".into());
+        for with_inactive_vector in [false, true] {
+            if with_inactive_vector {
+                vibe.encodings.push(EncodedVibePayload {
+                    model,
+                    params_sha256: params_key(0.99, vibe.mask.as_deref()),
+                    encoding: "other-settings".into(),
+                });
+            }
+            let res = save_new(Some(path.clone()), "naiv4vibe", || {
+                core.export_vibe_bundle(vec![vibe.clone()], false)
+                    .map(String::into_bytes)
+            });
+            assert!(
+                matches!(res, Err(StudioError::Validation(err)) if err.contains("向量") && err.contains("素材导出模式"))
+            );
+            assert!(!path.exists());
+        }
+        assert!(save_new(Some(path.clone()), "naiv4vibe", || {
+            core.export_vibe_bundle_with_sources(vec![vibe.clone()], false, true)
+                .map(String::into_bytes)
+        })
+        .unwrap());
+        let saved = import_naiv4vibe(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved, vibe);
+        assert!(gateway.calls().is_empty());
+    }
 
     #[test]
     fn cancel_and_invalid_paths_do_not_render_or_write() {
