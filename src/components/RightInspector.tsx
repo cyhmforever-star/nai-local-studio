@@ -4,12 +4,11 @@ import { computeEffectiveState } from '../lib/recipe'
 import type {
   CharacterPrompt,
   GenerationRecipe,
-  QueueRow,
   Snippet,
 } from '../types/domain'
 import { CharacterStage } from './CharacterStage'
 import { PromptEditor } from './PromptEditor'
-import { QueuePanel } from './QueuePanel'
+import { QueuePanel, type QueueView } from './QueuePanel'
 
 export type RightTab = 'prompts' | 'queue'
 
@@ -18,7 +17,7 @@ interface RightInspectorProps {
   onTabChange: (tab: RightTab) => void
   recipe: GenerationRecipe
   snippets: Snippet[]
-  queue: QueueRow[]
+  queue: QueueView
   client: StudioIpc
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
   onSaveCharacterAsCard: (name: string, character: CharacterPrompt) => Promise<boolean>
@@ -54,9 +53,10 @@ export function RightInspector({
 }: RightInspectorProps) {
   const eff = computeEffectiveState(recipe)
   const activeSnippets = snippets.filter((s) => recipe.snippetIds.includes(s.id))
-  const activeQueueCount = queue.filter((q) =>
+  const activeQueueCount = queue.rows.filter((q) =>
     ['Running', 'Pending', 'Paused', 'MaybeProcessed'].includes(q.status),
   ).length
+  const queueCount = activeQueueCount > 0 ? `${activeQueueCount}/${queue.rows.length}` : queue.rows.length
 
   return (
     <aside className="right-inspector" aria-label="双语提示词、多角色舞台与队列">
@@ -77,7 +77,7 @@ export function RightInspector({
           className={tab === 'queue' ? 'active' : ''}
           onClick={() => onTabChange('queue')}
         >
-          <ListOrdered /> 生成队列 ({activeQueueCount > 0 ? `${activeQueueCount}/${queue.length}` : queue.length})
+          <ListOrdered /> 生成队列 ({queue.status === 'ready' ? queueCount : queue.status === 'failed' ? '读取失败' : '…'})
         </button>
       </div>
 

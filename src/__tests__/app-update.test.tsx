@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Channel } from '@tauri-apps/api/core'
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
@@ -23,6 +23,25 @@ function desktop() {
     checkForUpdate: vi.fn<StudioIpc['checkForUpdate']>().mockResolvedValue(release),
     installUpdate: vi.fn<StudioIpc['installUpdate']>().mockResolvedValue(undefined),
   }
+}
+
+function rows(...statuses: QueueStatus[]): QueueRow[] {
+  return statuses.map((status, i) => ({
+    id: String(i), model: 'nai-diffusion-5-full', prompt: '', status,
+    estimatedAnlas: 0, error: null, sweepId: null, archivedImageIds: [], createdAt: 0,
+  }))
+}
+
+function observeQueue(client: StudioIpc) {
+  const listen = client.listen
+  let publish!: (items: QueueRow[]) => void
+  vi.spyOn(client, 'listen').mockImplementation(async (event, handler) => {
+    if (event === 'QueueUpdated') publish = handler as typeof publish
+    return listen(event, handler)
+  })
+  const mutations = (['pauseQueue', 'cancelQueueItem', 'resumeQueue', 'retryQueueItem', 'enqueueGeneration',
+    'enqueueXySweep', 'removeQueueItem', 'clearFinishedQueue'] as const).map((key) => vi.spyOn(client, key))
+  return { publish: (items: QueueRow[]) => act(() => publish(items)), mutations }
 }
 
 async function settings(client: StudioIpc) {
@@ -165,37 +184,124 @@ describe('manual application updates', () => {
     expect(button('一键更新')).toBeEnabled()
   })
 
+  it('keeps a failed first read blocked across dismissal and failed retries until a confirmed empty snapshot', async () => {
+    const client = desktop()
+    const { mutations } = observeQueue(client)
+    const retry = deferred<QueueRow[]>()
+    const list = vi.spyOn(client, 'listQueue').mockRejectedValueOnce(new Error('private detail'))
+      .mockReturnValueOnce(retry.promise).mockResolvedValueOnce([])
+    const { user, open, button } = await settings(client)
+    await user.click(button('检查更新'))
+    expect(button('一键更新')).toBeDisabled()
+    expect(button('一键更新')).toHaveAccessibleDescription(/生成队列读取失败/)
+    expect(document.body).not.toHaveTextContent('private detail')
+    await user.click(button('一键更新'))
+    await user.click(button('完成'))
+    await user.click(screen.getByRole('tab', { name: /生成队列/ }))
+    expect(screen.queryByText(/队列空闲/)).toBeNull()
+    expect(screen.getByRole('button', { name: '重试读取队列' })).toBeEnabled()
+    await user.click(open)
+    const reopened = within(screen.getByRole('dialog'))
+    await user.click(reopened.getByRole('button', { name: '检查更新' }))
+    const install = reopened.getByRole('button', { name: '一键更新' })
+    expect(install).toBeDisabled()
+    expect(list).toHaveBeenCalledOnce()
+    await user.dblClick(reopened.getByRole('button', { name: '重试读取队列' }))
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(install).toBeDisabled()
+    expect(install).toHaveAccessibleDescription(/正在读取生成队列/)
+    await user.click(install)
+    await act(async () => retry.reject('private detail'))
+    expect(install).toBeDisabled()
+    expect(reopened.getByRole('alert')).toHaveTextContent(/生成队列读取失败/)
+    await user.click(reopened.getByRole('button', { name: '重试读取队列' }))
+    expect(list).toHaveBeenCalledTimes(3)
+    expect(install).toBeEnabled()
+    expect(reopened.queryByRole('alert')).toBeNull()
+    expect(screen.getByText(/队列空闲/)).toBeVisible()
+    expect(client.checkForUpdate).toHaveBeenCalledTimes(2)
+    expect(client.installUpdate).not.toHaveBeenCalled()
+    mutations.forEach((command) => expect(command).not.toHaveBeenCalled())
+  })
+
+  it.each([
+    { items: rows('Running', 'Pending', 'Paused', 'MaybeProcessed'), busy: true },
+    { items: rows('Paused', 'MaybeProcessed'), busy: false },
+  ])('restores warnings from a successful reread (busy: $busy)', async ({ items, busy }) => {
+    const client = desktop()
+    vi.spyOn(client, 'listQueue').mockRejectedValueOnce('unavailable').mockResolvedValueOnce(items)
+    const { user, button } = await settings(client)
+    await user.click(button('检查更新'))
+    await user.click(button('重试读取队列'))
+    const install = button('一键更新')
+    expect(install).toHaveAccessibleDescription(/已暂停的任务.*可能已计费/)
+    if (busy) {
+      expect(install).toBeDisabled()
+      expect(install).toHaveAccessibleDescription(/运行中或等待中/)
+    } else {
+      expect(install).toBeEnabled()
+    }
+    expect(client.installUpdate).not.toHaveBeenCalled()
+  })
+
+  it.each(['resolve', 'reject'])('ignores a late queue retry (%s) after a newer worker event', async (result) => {
+    const client = desktop()
+    const { publish } = observeQueue(client)
+    const retry = deferred<QueueRow[]>()
+    vi.spyOn(client, 'listQueue').mockRejectedValueOnce('unavailable').mockReturnValueOnce(retry.promise)
+    const { user, button, modal } = await settings(client)
+    await user.click(button('检查更新'))
+    await user.click(button('重试读取队列'))
+    publish(rows('Running', 'MaybeProcessed'))
+    await act(async () => result === 'resolve' ? retry.resolve([]) : retry.reject('unavailable'))
+    expect(button('一键更新')).toBeDisabled()
+    expect(button('一键更新')).toHaveAccessibleDescription(/运行中或等待中.*可能已计费/)
+    expect(modal.queryByRole('alert')).toBeNull()
+    publish([])
+    expect(button('一键更新')).toBeEnabled()
+    expect(client.installUpdate).not.toHaveBeenCalled()
+  })
+
+  it('does not treat a partial enqueue as a snapshot or let an old empty read clear a newer failure', async () => {
+    const client = desktop()
+    const initial = deferred<QueueRow[]>()
+    const list = vi.spyOn(client, 'listQueue').mockReturnValueOnce(initial.promise).mockRejectedValueOnce('unavailable')
+    vi.spyOn(client, 'enqueueGeneration').mockResolvedValueOnce(rows('Paused'))
+    const user = userEvent.setup()
+    render(<App client={client} />)
+    const submit = await screen.findByRole('button', { name: '生成 / 加入队列' })
+    await waitFor(() => expect(submit).toBeEnabled())
+    await user.click(submit)
+    await user.click(screen.getByRole('button', { name: '令牌与设置' }))
+    await user.click(screen.getByRole('button', { name: '检查更新' }))
+    const install = screen.getByRole('button', { name: '一键更新' })
+    expect(install).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '重试读取队列' }))
+    expect(list).toHaveBeenCalledTimes(2)
+    await act(async () => initial.resolve([]))
+    expect(install).toBeDisabled()
+    expect(install).toHaveAccessibleDescription(/生成队列读取失败.*已暂停的任务/)
+    expect(client.installUpdate).not.toHaveBeenCalled()
+  })
+
   it('follows live queue changes without ever mutating, retrying or resuming jobs', async () => {
     const client = desktop()
-    const listeners = client.listen
-    let publish!: (rows: QueueRow[]) => void
-    vi.spyOn(client, 'listen').mockImplementation(async (event, handler) => {
-      if (event === 'QueueUpdated') publish = handler as typeof publish
-      return listeners(event, handler)
-    })
-    const mutations = (['pauseQueue', 'cancelQueueItem', 'resumeQueue', 'retryQueueItem', 'enqueueGeneration'] as const)
-      .map((key) => vi.spyOn(client, key))
-    function rows(...statuses: QueueStatus[]): QueueRow[] {
-      return statuses.map((status, i) => ({
-        id: String(i), model: 'nai-diffusion-5-full', prompt: '', status,
-        estimatedAnlas: 0, error: null, sweepId: null, archivedImageIds: [], createdAt: 0,
-      }))
-    }
+    const { publish, mutations } = observeQueue(client)
     const snapshot = deferred<QueueRow[]>()
     vi.spyOn(client, 'listQueue').mockReturnValueOnce(snapshot.promise)
     const { user, modal, button } = await settings(client)
     await user.click(button('检查更新'))
     expect(modal.getByText(/正在读取生成队列/)).toBeVisible()
     expect(button('一键更新')).toBeDisabled()
-    act(() => publish(rows('Pending')))
+    publish(rows('Pending'))
     await act(async () => snapshot.resolve([]))
     expect(button('一键更新')).toBeDisabled()
     expect(modal.getByText(/生成队列有运行中/)).toBeVisible()
-    act(() => publish(rows('Completed')))
+    publish(rows('Completed'))
     expect(button('一键更新')).toBeEnabled()
-    act(() => publish(rows('Running', 'Paused')))
+    publish(rows('Running', 'Paused'))
     expect(button('一键更新')).toBeDisabled()
-    act(() => publish(rows('Paused', 'MaybeProcessed')))
+    publish(rows('Paused', 'MaybeProcessed'))
     expect(modal.getByText(/已暂停的任务/)).toBeVisible()
     expect(modal.getByText(/可能已计费/)).toBeVisible()
     expect(button('一键更新')).toBeEnabled()

@@ -11,6 +11,7 @@ import { PRICE_DEBOUNCE_MS, useCostRecipe } from './lib/useCostRecipe'
 import { GalleryView } from './components/GalleryView'
 import { GuardrailModal } from './components/GuardrailModal'
 import { LeftInspector } from './components/LeftInspector'
+import type { QueueView } from './components/QueuePanel'
 import { RightInspector, type RightTab } from './components/RightInspector'
 import { Topbar, type View } from './components/Topbar'
 import { VaultModal } from './components/VaultModal'
@@ -68,7 +69,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null)
   const [estimateError, setEstimateError] = useState('')
   const [queue, setQueue] = useState<QueueRow[]>([])
-  const [loadingQueue, setLoadingQueue] = useState(true)
+  const [queueRead, setQueueRead] = useState<QueueView['status']>('loading')
   const [liveFrame, setLiveFrame] = useState<DenoisingFrame | null>(null)
   const [snippets, setSnippets] = useState<Snippet[]>([])
   const [characterCards, setCharacterCards] = useState<CharacterCard[]>([])
@@ -134,9 +135,23 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     return () => { active = false }
   }, [client, archiveDir, archiveRevision])
 
+  const readQueue = useCallback(async () => {
+    const revision = ++queueRevision.current
+    setQueueRead('loading')
+    try {
+      const items = await client.listQueue()
+      if (revision !== queueRevision.current) return
+      setQueue(items)
+      setQueueRead('ready')
+    } catch {
+      if (revision === queueRevision.current) setQueueRead('failed')
+    }
+  }, [client])
+
   // Primary bootstrap + live event subscriptions
   useEffect(() => {
     let active = true
+    const initialRevision = queueRevision.current
 
     const unlisteners: Promise<(() => void) | undefined>[] = [
       client.listen('AccountUpdated', (account) => {
@@ -152,7 +167,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         if (!active) return
         queueRevision.current += 1
         setQueue(items)
-        setLoadingQueue(false)
+        setQueueRead('ready')
         const anyRunning = items.some((i) => i.status === 'Running')
         if (!anyRunning) {
           setLiveFrame(null)
@@ -189,11 +204,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       }
 
       // Non-blocking hydration of local SQLite collections
-      const queueSnapshot = queueRevision.current
-      void client.listQueue().then((items) => {
-        if (active && queueRevision.current === queueSnapshot) setQueue(items)
-      }).catch((err) => { if (active) setError(errorMessage(err)) })
-        .finally(() => { if (active) setLoadingQueue(false) })
+      if (!active) return
+      if (queueRevision.current === initialRevision) void readQueue()
       void client.listSnippets().then((items) => { if (active) setSnippets(items) }).catch(() => {})
       void client.listCharacterCards().then((items) => { if (active) setCharacterCards(items) }).catch(() => {})
       void client.listWildcards().then((items) => { if (active) setWildcards(items) }).catch(() => {})
@@ -202,11 +214,12 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     void load()
     return () => {
       active = false
+      queueRevision.current += 1
       for (const p of unlisteners) {
         void p.then((stop) => stop?.())
       }
     }
-  }, [client, attempt])
+  }, [client, attempt, readQueue])
 
   // Native prices include per-batch cache hits. Never guess a free price on IPC failure.
   const costRecipe = useCostRecipe(recipe)
@@ -329,18 +342,27 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
   }
 
+  // A partial enqueue or a failed command cannot certify an incomplete queue.
+  // If it supersedes a pending read, leave a retry instead of a stuck spinner.
+  function invalidateQueueRead() {
+    setQueueRead((status) => status === 'loading' ? 'failed' : status)
+    return ++queueRevision.current
+  }
+
   // A live event can arrive before its IPC response. Only apply the response
   // if neither a newer command nor a worker event has replaced the snapshot.
   async function updateQueue(command: () => Promise<QueueRow[]>) {
-    const revision = ++queueRevision.current
+    const revision = invalidateQueueRead()
     const next = await command()
-    if (revision === queueRevision.current) setQueue(next)
+    if (revision !== queueRevision.current) return
+    setQueue(next)
+    setQueueRead('ready')
   }
 
   // Enqueue responses contain only newly added rows. Never replace a live
   // Running/Completed event with the earlier Pending snapshot.
   function mergeEnqueued(items: QueueRow[]) {
-    queueRevision.current += 1
+    invalidateQueueRead()
     setQueue((prev) => {
       const existing = new Set(prev.map((item) => item.id))
       const missing = items.filter((item) => !existing.has(item.id))
@@ -765,6 +787,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
   const refreshAccount = () => void run('refresh', refresh)
 
+  const queueView: QueueView = { rows: queue, status: queueRead, retryRead: readQueue }
   const activeQueueCount = queue.filter((q) =>
     ['Running', 'Pending', 'Paused', 'MaybeProcessed'].includes(q.status),
   ).length
@@ -872,7 +895,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onTabChange={setRightTab}
             recipe={recipe}
             snippets={snippets}
-            queue={queue}
+            queue={queueView}
             client={client}
             onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
             onSaveCharacterAsCard={handleSaveCharacterFromStage}
@@ -938,7 +961,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         <VaultModal
           state={state}
           update={appUpdate}
-          queue={loadingQueue ? null : queue}
+          queue={queueView}
           preview={client.preview}
           busy={busy}
           error={error}

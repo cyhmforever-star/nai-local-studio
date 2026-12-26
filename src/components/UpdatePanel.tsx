@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowDownToLine, Check, RefreshCw } from 'lucide-react'
 import { version } from '../../package.json'
 import type { UpdateController } from '../lib/useAppUpdate'
-import type { QueueRow, UpdateProgress } from '../types/domain'
+import type { UpdateProgress } from '../types/domain'
+import { QueueReadNotice, type QueueView } from './QueuePanel'
 
 interface Props {
   update: UpdateController
-  queue: QueueRow[] | null
+  queue: QueueView
   preview: boolean
   busy: boolean
   tokenDraft: boolean
@@ -37,10 +38,10 @@ export function UpdatePanel({ update, queue, preview, busy, tokenDraft, hasToken
   const { state, checking, locked } = update
   const panel = useRef<HTMLElement>(null)
   const [progress, setProgress] = useState<UpdateProgress>({ stage: 'downloading', downloaded: 0, total: null })
-  const active = queue?.some(({ status }) => status === 'Running' || status === 'Pending')
-  const paused = queue?.some(({ status }) => status === 'Paused')
-  const uncertain = queue?.some(({ status }) => status === 'MaybeProcessed')
-  const blocked = busy || tokenDraft || !queue || active
+  const active = queue.rows.some(({ status }) => status === 'Running' || status === 'Pending')
+  const paused = queue.rows.some(({ status }) => status === 'Paused')
+  const uncertain = queue.rows.some(({ status }) => status === 'MaybeProcessed')
+  const blocked = busy || tokenDraft || queue.status !== 'ready' || active
 
   useEffect(() => {
     // Keep the result in view after the triggering button disappears or is disabled.
@@ -85,7 +86,7 @@ export function UpdatePanel({ update, queue, preview, busy, tokenDraft, hasToken
           <div className="update-actions">
             <div id="update-warning" aria-live="polite">
               <p>安装后将自动重启，未保存的工作会丢失。请先保存。</p>
-              {!queue && <p>正在读取生成队列，请稍候。</p>}
+              <QueueReadNotice queue={queue} forUpdate />
               {active && <p>生成队列有运行中或等待中的任务，结束后才能更新。</p>}
               {paused && <p>队列有已暂停的任务，更新不会自动继续。</p>}
               {uncertain && <p>有任务可能已计费，请先核对，更新不会自动重发。</p>}

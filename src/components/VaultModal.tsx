@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Check, FolderOpen, KeyRound, LockKeyhole, RefreshCw, Trash2, X } from 'lucide-react'
-import type { BootstrapState, QueueRow } from '../types/domain'
+import type { BootstrapState } from '../types/domain'
 import type { UpdateController } from '../lib/useAppUpdate'
+import type { QueueView } from './QueuePanel'
 import { UpdatePanel } from './UpdatePanel'
 
 interface Props {
   state: BootstrapState
-  queue: QueueRow[] | null
+  queue: QueueView
   update: UpdateController
   busy: boolean
   preview: boolean

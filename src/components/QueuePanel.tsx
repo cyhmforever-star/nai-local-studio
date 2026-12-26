@@ -14,8 +14,27 @@ import {
 import type { QueueRow, QueueStatus } from '../types/domain'
 import { computeEffectiveState, modelDisplayName } from '../lib/recipe'
 
+export interface QueueView {
+  rows: QueueRow[]
+  status: 'loading' | 'failed' | 'ready'
+  retryRead: () => void
+}
+
+export function QueueReadNotice({ queue, forUpdate = false }: { queue: QueueView; forUpdate?: boolean }) {
+  if (queue.status === 'ready') return null
+  if (queue.status === 'loading') return <p role="status">正在读取生成队列，请稍候。</p>
+  return (
+    <>
+      <p role="alert">生成队列读取失败，{forUpdate ? '暂不能安装更新。' : '无法确认全部任务的状态。'}</p>
+      <button type="button" className="outline sm" onClick={queue.retryRead}>
+        <RefreshCw /> 重试读取队列
+      </button>
+    </>
+  )
+}
+
 interface QueuePanelProps {
-  queue: QueueRow[]
+  queue: QueueView
   onPauseQueue: () => void
   onResumeQueue: () => void
   onCancelItem: (id: string) => void
@@ -46,7 +65,7 @@ function statusMeta(status: QueueStatus): { label: string; tone: string } {
 }
 
 export function QueuePanel({
-  queue,
+  queue: view,
   onPauseQueue,
   onResumeQueue,
   onCancelItem,
@@ -56,6 +75,7 @@ export function QueuePanel({
   onRefreshAccount,
   onOpenXyModal,
 }: QueuePanelProps) {
+  const queue = view.rows
   const hasPaused = queue.some((q) => q.status === 'Paused')
   const hasPending = queue.some((q) => q.status === 'Pending')
   const hasFinished = queue.some((q) =>
@@ -65,7 +85,7 @@ export function QueuePanel({
   return (
     <section className="panel-section queue-panel" aria-label="生成队列管理">
       <div className="section-header">
-        <h3>生成队列 ({queue.length})</h3>
+        <h3>生成队列{view.status === 'ready' && ` (${queue.length})`}</h3>
         <button type="button" className="chip-btn" onClick={onOpenXyModal}>
           <Grid /> 新建 XY 矩阵
         </button>
@@ -98,11 +118,13 @@ export function QueuePanel({
         </button>
       </div>
 
-      {queue.length === 0 ? (
+      <QueueReadNotice queue={view} />
+      {view.status === 'ready' && queue.length === 0 && (
         <p className="empty-hint">
           队列空闲。点击下方「生成 / 加入队列」或启动「XY 变量矩阵」可顺序执行后台批量任务。
         </p>
-      ) : (
+      )}
+      {queue.length > 0 && (
         <ul className="queue-list">
           {queue.map((item) => {
             const localRetry = 'localRetryOnly' in item && item.localRetryOnly
