@@ -2,12 +2,12 @@
 
 ## 0.2.0 release candidate — 2026-12-26, macOS arm64
 
-**166 local test passes, no failures:** 108 default Rust tests + 1 opt-in Rust stress test + 32 Vitest tests + 25 Python release tests. Tests used temporary storage, memory credentials, fake gateways, loopback HTTP and mock IPC. No live NovelAI requests, paid Anlas, personal archives, real vault entries, installed clients or production databases were used.
+**168 local test passes, no failures:** 108 default Rust tests + 1 opt-in Rust stress test + 34 Vitest tests + 25 Python release tests. Tests used temporary storage, memory credentials, fake gateways, loopback HTTP and mock IPC. No live NovelAI requests, paid Anlas, personal archives, real vault entries, installed clients or production databases were used.
 
 | Check | Result and scope |
 | --- | --- |
 | Rust stable 1.101.0 | `cargo fmt --check`, locked offline tests and all-target Clippy with warnings denied passed. Coverage includes v1/v2 → v3 migrations, session-bound quotes, uncertain Vibe requests, partial responses, local-only recovery, emergency spooling, replaced files, restartable XY sheets, cache reuse and private-source export boundaries. The opt-in high-entropy sheet passed preview and reindex in 91.42 s. |
-| UI | 32 passes in 2 files, including settings version vs Tauri metadata. TypeScript and Vite 8.4.6 production build passed. |
+| UI | 34 passes in 2 files, including settings version vs Tauri metadata. Isolated library, XY → filtered Gallery restore and PNG/Vibe import scenarios passed three consecutive runs with a 1.2 s per-test limit locally. The standard CI timeout is unchanged. TypeScript and Vite 8.4.6 production build passed. |
 | Chromium preview | At 920×620 and 1440×920: version visible in settings, no horizontal dialog overflow, footers in view, focus inside dialogs. Cancelled the 8-run quote (208 simulated Anlas); rejected 42 cells, cancelled and reopened a 2×2 quote with inputs intact, then confirmed exactly 4 mock jobs (104 simulated Anlas). No off-origin requests or page errors. |
 | Release tooling | Python 3.14.2, 25 passes. Temporary Git repositories and local shims exercise version and tag mismatches, sensitive paths including recovery files, partial artifacts, draft digest checks and refusal to overwrite. Tests check the shim paths **after** Bash startup because Git for Windows can prepend its binaries. Shell syntax and `git diff --check` passed. |
 | Tauri CLI 2.13.1 | `.app` 21.72 MiB; `com.cyhm.nai-desktop-studio` 0.2.0, Mach-O arm64, 16 system links only. DMG 8,188,402 bytes; `hdiutil verify` VALID. The initial linker-only signature failed strict bundle verification. Explicit ad-hoc signing sealed the resources; `codesign --verify --deep --strict` passed both on disk and inside the read-only mounted DMG. |

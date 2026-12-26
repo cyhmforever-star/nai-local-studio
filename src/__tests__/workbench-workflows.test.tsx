@@ -322,14 +322,13 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(await screen.findByRole('dialog', { name: /支出保护确认/ })).toBeVisible()
   })
 
-  it('manages Modular Library, validates & runs XY Matrix Sweeps, reverse-imports PNG & Vibe files, and restores recipes from Gallery', async () => {
+  it('creates and applies snippets, wildcards and character cards from the Modular Library', async () => {
     const user = userEvent.setup()
     const client = createPreviewIpc(opusAccount)
     render(<App client={client} />)
 
-    // 1. Modular Library: Snippet, Wildcard & Character Card
     await user.type(await screen.findByLabelText('词条名称'), '赛博光影')
-    await user.type(screen.getByLabelText('词条内容'), 'neon_lights, depth_of_field')
+    fireEvent.change(screen.getByLabelText('词条内容'), { target: { value: 'neon_lights, depth_of_field' } })
     await user.click(screen.getByRole('button', { name: /新建词条/ }))
     expect(await screen.findByText('赛博光影')).toBeVisible()
     await user.click(screen.getByRole('button', { name: '挂载至配方' }))
@@ -338,7 +337,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     // Wildcard creation & 1-click insertion into active prompt
     await user.click(screen.getByRole('tab', { name: /通配符/ }))
     await user.type(screen.getByLabelText('通配符名称'), 'sky_mood')
-    await user.type(screen.getByLabelText('通配符候选项'), 'starry_sky\nsunset')
+    fireEvent.change(screen.getByLabelText('通配符候选项'), { target: { value: 'starry_sky\nsunset' } })
     await user.click(screen.getByRole('button', { name: /新建通配符/ }))
     await user.click(await screen.findByRole('button', { name: '插入 __sky_mood__' }))
 
@@ -349,34 +348,41 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     // Character Card creation & instantiation
     await user.click(screen.getByRole('tab', { name: /角色卡/ }))
     await user.type(screen.getByLabelText('角色卡名称'), '白发魔女')
-    await user.type(screen.getByLabelText('角色卡正向词'), '1girl, white_hair, witch_hat')
+    fireEvent.change(screen.getByLabelText('角色卡正向词'), { target: { value: '1girl, white_hair, witch_hat' } })
     await user.click(screen.getByRole('button', { name: /保存角色卡/ }))
     await user.click(await screen.findByRole('button', { name: /载入角色/ }))
     expect((await screen.findByLabelText('角色 #1 正向提示词') as HTMLTextAreaElement).value).toBe(
       '1girl, white_hair, witch_hat',
     )
+  })
 
-    // 2. XY Matrix Sweep: > 40 cells rejection + valid 2x2 Opus-free sweep submission
+  it('rejects oversized XY sweeps and restores a starred 2x2 sweep recipe from the filtered Gallery', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+    await client.upsertSnippet({ id: 'lighting', name: '赛博光影', text: 'neon_lights, depth_of_field' })
+    await client.upsertWildcard({ id: 'sky', name: 'sky_mood', entries: ['starry_sky', 'sunset'] })
+    const query = vi.spyOn(client, 'listArchivedImages')
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('button', { name: '挂载至配方' }))
+    await user.click(screen.getByRole('tab', { name: /通配符/ }))
+    await user.click(await screen.findByRole('button', { name: '插入 __sky_mood__' }))
+
     await user.click(screen.getByRole('button', { name: /XY 变量矩阵/ }))
     const xyDialog = await screen.findByRole('dialog')
 
     const xInput = within(xyDialog).getByLabelText('X 轴取值列表')
     const yInput = within(xyDialog).getByLabelText('Y 轴取值列表')
-    await user.clear(xInput)
-    await user.type(xInput, '1-10:1')
+    fireEvent.change(xInput, { target: { value: '1-10:1' } })
     await user.selectOptions(within(xyDialog).getByLabelText('Y 轴变量'), 'steps')
-    await user.clear(yInput)
-    await user.type(yInput, '10-14:1')
+    fireEvent.change(yInput, { target: { value: '10-14:1' } })
 
     // 10 * 5 = 50 cells > 40 limit -> rejected with alert and disabled submit button
     expect(within(xyDialog).getByRole('alert')).toHaveTextContent('最多允许 40 个单元格')
     expect(within(xyDialog).getByRole('button', { name: /提交 XY 矩阵扫描/ })).toBeDisabled()
 
     // Valid 2x2 sweep (4 cells, Opus free)
-    await user.clear(xInput)
-    await user.type(xInput, '5.5, 7.0')
-    await user.clear(yInput)
-    await user.type(yInput, '20, 24')
+    fireEvent.change(xInput, { target: { value: '5.5, 7.0' } })
+    fireEvent.change(yInput, { target: { value: '20, 24' } })
     expect(within(xyDialog).queryByRole('alert')).not.toBeInTheDocument()
 
     const submitXyBtn = within(xyDialog).getByRole('button', { name: /提交 XY 矩阵扫描 \(4 格\)/ })
@@ -389,7 +395,32 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
       expect(imgs.length).toBeGreaterThanOrEqual(5)
     }, { timeout: 3000 })
 
-    // 3. Reverse Import: PNG with tEXt Comment chunk + .naiv4vibe file
+    // Change the active recipe first: a no-op restore must not pass this test.
+    await user.click(screen.getByRole('tab', { name: /提示词与多角色/ }))
+    const prompt = screen.getByLabelText('正向提示词 (Base Prompt)')
+    fireEvent.change(prompt, { target: { value: 'different draft' } })
+    expect(prompt).toHaveValue('different draft')
+    await user.click(screen.getByRole('button', { name: '图库' }))
+    expect(await screen.findByRole('heading', { name: '本地图库' })).toBeVisible()
+    expect(await screen.findByText('XY 对比矩阵')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: '加入收藏' }))
+    await user.click(screen.getByRole('button', { name: /仅看收藏/ }))
+    const galleryGrid = screen.getByRole('list', { name: '归档作品网格' })
+    await waitFor(() => expect(within(galleryGrid).getAllByRole('listitem')).toHaveLength(1))
+    fireEvent.change(screen.getByLabelText('搜索归档图片'), { target: { value: 'neon_lights' } })
+    await waitFor(() => expect(query).toHaveBeenCalledWith(expect.objectContaining({
+      searchQuery: 'neon_lights', starredOnly: true,
+    })))
+    expect(within(galleryGrid).getAllByRole('listitem')).toHaveLength(1)
+    await user.click(screen.getByRole('button', { name: /一键回填至工作台/ }))
+    expect(await screen.findByLabelText('正向提示词 (Base Prompt)')).toHaveValue('__sky_mood__, ')
+    expect(screen.getByText(/已从归档作品/)).toBeVisible()
+  })
+
+  it('reverse-imports PNG metadata and Vibe files through the same input', async () => {
+    const user = userEvent.setup()
+    render(<App client={createPreviewIpc(opusAccount)} />)
     const importedComment = JSON.stringify({
       model: 'nai-diffusion-4-5-full',
       prompt: '1girl, cherry_blossoms, backlighting, very aesthetic, masterpiece, no text',
@@ -410,7 +441,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
       'reverse-fixture.png',
     )
 
-    const reverseInput = screen.getByLabelText('导入图片 / Vibe 逆向解析')
+    const reverseInput = await screen.findByLabelText('导入图片 / Vibe 逆向解析')
     await user.upload(reverseInput, pngFile)
 
     expect(await screen.findByText('已从图片元数据完整还原生成配方')).toBeVisible()
@@ -439,33 +470,6 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     const vibeFile = new File([vibePayload], 'nocturnal.naiv4vibe', { type: 'application/json' })
     await user.upload(reverseInput, vibeFile)
     expect(await screen.findByText('Nocturnal Ink Vibe')).toBeVisible()
-
-    // 4. Fullscreen Gallery: Search, Star filter, XY badge & 1-click "一键回填至工作台"
-    await user.click(screen.getByRole('button', { name: '图库' }))
-    expect(await screen.findByRole('heading', { name: '本地图库' })).toBeVisible()
-    expect(await screen.findByText('XY 对比矩阵')).toBeVisible()
-
-    // Star the currently inspected artwork, toggle starredOnly filter, then restore to workbench
-    await user.click(screen.getByRole('button', { name: '加入收藏' }))
-    await user.click(screen.getByRole('button', { name: /仅看收藏/ }))
-    const galleryGrid = screen.getByRole('list', { name: '归档作品网格' })
-    await waitFor(() => {
-      expect(within(galleryGrid).getAllByRole('listitem')).toHaveLength(1)
-    })
-
-    const searchInput = screen.getByLabelText('搜索归档图片')
-    await user.type(searchInput, 'neon_lights')
-    await waitFor(() => {
-      expect(within(galleryGrid).getAllByRole('listitem')).toHaveLength(1)
-    })
-
-    await act(async () => {
-      await user.click(screen.getByRole('button', { name: /一键回填至工作台/ }))
-    })
-
-    // Automatically returns to Workbench with the archived image's recipe restored
-    expect(await screen.findByLabelText('正向提示词 (Base Prompt)')).toHaveValue('__sky_mood__, ')
-    expect(screen.getByText(/已从归档作品/)).toBeVisible()
   })
 
   it('applies the same local conditioning and snippet policy before and after changing imported fields', () => {
