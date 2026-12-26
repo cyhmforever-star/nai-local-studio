@@ -14,6 +14,11 @@ Thumbs.db
 !.vscode/extensions.json
 
 # Local runtime / secrets
+*.key
+*.key.*
+*.pem
+*.p12
+*.pfx
 .env
 .env.*
 *.local
