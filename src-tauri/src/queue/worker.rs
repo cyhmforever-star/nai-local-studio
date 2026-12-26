@@ -386,8 +386,17 @@ async fn generate_and_stage(
         }
     };
     // A response already received must be staged even if cancellation raced it.
-    archive_recovery::stage(core.db(), &item.id, &response.artifact.images)
-        .map_err(|err| Failure::uncertain(format!("{UNAVAILABLE} 本地暂存失败：{err}"), true))?;
+    archive_recovery::stage(core.db(), &item.id, &response.artifact.images).map_err(|message| {
+        // A full disk can also prevent the following status checkpoint. Show
+        // the staging error without claiming a durable status change yet.
+        if let Ok(mut items) = core.list_queue() {
+            if let Some(row) = items.iter_mut().find(|row| row.id == item.id) {
+                row.error = Some(message.clone());
+                core.event_sink().emit_queue(items);
+            }
+        }
+        Failure::uncertain(message, true)
+    })?;
     Ok((
         archive_dir,
         compiled.effective_model,
