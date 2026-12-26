@@ -208,7 +208,7 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 ./scripts/publish-github.sh --trigger-release
 ```
 
-正式发布前，确认仓库公开、`main` 与远端一致、更新签名密钥已配置，并且版本号尚未发布。**先等 `main` 同一提交的 macOS 和 Windows CI 都成功，再推送标签。** 提前打标后重跑原发布任务不能替代这一步。最后一行会推送标签并触发公开发布。
+正式发布前，使用完整克隆，确认仓库公开、`main` 与远端一致、更新签名密钥已配置，并且版本号尚未发布。**先等 `main` 同一提交的 macOS 和 Windows CI 都成功，再由脚本创建并推送附注标签。** 标签时间必须晚于两项检查的完成时间，同秒也不接受。请勿预先打标、使用轻量或嵌套标签，或用重跑发布任务代替这项检查。最后一行会触发公开发布。
 
 ```bash
 tag="v$(node -p "require('./package.json').version")"
