@@ -39,6 +39,7 @@
     "createUpdaterArtifacts": true,
     "targets": ["app", "dmg", "nsis", "msi"],
     "macOS": { "signingIdentity": "-" },
+    "windows": { "allowDowngrades": false },
     "category": "GraphicsAndDesign",
     "shortDescription": "Native desktop studio for NovelAI V5 & V4.5 image generation",
     "longDescription": "Cross-platform Tauri v2 desktop client for NovelAI V5 and V4.5 with Anlas Guardrail, Generation Queue, Modular Preset Library, Bilingual Tag Autocomplete, Open PNG Archive, and XY Matrix Sweep.",

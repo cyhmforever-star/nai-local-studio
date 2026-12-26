@@ -1,0 +1,2 @@
+# Windows runners invoke these scripts through Git Bash.
+scripts/*.sh text eol=lf
