@@ -10,8 +10,50 @@ permissions:
   contents: read
 
 jobs:
+  authorize:
+    name: Check official main, successful CI and immutable tag
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.repository == 'cyhmforever-star/nai-local-studio' && github.event_name == 'push' &&
+       github.ref_type == 'tag' && github.event.created && !github.event.deleted && !github.event.forced)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      verified: ${{ steps.gate.outputs.verified }}
+    steps:
+      - name: Manual runs only produce ordinary installers, even on tags
+        if: github.event_name == 'workflow_dispatch'
+        run: echo 'Build only'
+
+      # Do not execute code from a candidate tag to decide whether it is trusted.
+      - name: Checkout the official main branch for the gate
+        if: github.event_name == 'push'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Setup Python for the gate
+        if: github.event_name == 'push'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Require the exact main SHA and both successful push CI jobs
+        id: gate
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -B scripts/release.py authorize
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+
   bundle:
     name: Bundle (${{ matrix.label }})
+    needs: authorize
+    if: github.event_name == 'workflow_dispatch' || needs.authorize.outputs.verified == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -36,6 +78,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Setup Python for release checks
@@ -45,10 +88,6 @@ jobs:
 
       - name: Verify the checked-out commit versions
         run: python -B scripts/release.py check
-
-      - name: Run offline release script regression
-        shell: bash
-        run: python -B scripts/test_release.py
 
       - name: Install pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
@@ -60,6 +99,10 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+
+      - name: Run offline release script regression
+        shell: bash
+        run: python -B scripts/test_release.py
 
       - name: Setup Rust stable toolchain (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -88,13 +131,44 @@ jobs:
       - name: Run Rust Core & Integration Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
-      # The macOS app has an ad-hoc resource seal, not a Developer ID signature.
-      - name: Build native Tauri v2 desktop installers (${{ matrix.target }})
+      - name: Compile without any signing credentials
         shell: bash
         env:
           # Do not allow a Cargo cache to satisfy staging with stale installers.
           CARGO_TARGET_DIR: ${{ runner.temp }}/nai-tauri-package
-        run: pnpm tauri build --ci --target ${{ matrix.target }} --bundles "${{ matrix.bundles }}" -- --locked
+        run: pnpm tauri build --ci --no-bundle --target ${{ matrix.target }} -- --locked
+
+      # Updater signatures are separate from the macOS ad-hoc resource seal.
+      - name: Manual build without updater packages or private key
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/nai-tauri-package
+        run: >-
+          pnpm tauri bundle --ci --target ${{ matrix.target }} --bundles "${{ matrix.bundles }}"
+          --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Bundle and sign version-bound Tauri updater packages
+        if: >-
+          github.event_name == 'push' && github.ref_type == 'tag' &&
+          github.repository == 'cyhmforever-star/nai-local-studio' && needs.authorize.outputs.verified == 'true'
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/nai-tauri-package
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set +x
+          unset NODE_OPTIONS NODE_PATH
+          # Accept only inline Tauri keys, never file paths. Empty passwords are supported.
+          if [[ ! "$TAURI_SIGNING_PRIVATE_KEY" =~ ^dW50cnVzdGVkIGNvbW1lbnQ6I[A-Za-z0-9+/]{200,}={0,2}$ ]]; then
+            echo 'Missing or invalid updater signing key' >&2; exit 1
+          fi
+          # Invoke the locked CLI directly, without package-manager lifecycle hooks or logs.
+          node node_modules/@tauri-apps/cli/tauri.js bundle --ci --target ${{ matrix.target }} \
+            --bundles "${{ matrix.bundles }}" >/dev/null 2>&1 || {
+              echo 'Tauri bundling or updater signing failed' >&2; exit 1
+            }
 
       - name: Stage the exact Tauri installers for this platform
         shell: bash
@@ -137,25 +211,35 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: bundle
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [authorize, bundle]
+    if: >-
+      github.repository == 'cyhmforever-star/nai-local-studio' && github.event_name == 'push' &&
+      github.ref_type == 'tag' && needs.authorize.outputs.verified == 'true'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     concurrency:
-      group: release-publish-${{ github.ref }}
+      group: release-publish
       cancel-in-progress: false
 
     steps:
       - name: Checkout release commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Setup Python for release checks
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
+
+      - name: Setup Node.js 24 for native signature verification
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
 
       - name: Download macOS installers from this run
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -169,7 +253,7 @@ jobs:
           name: nai-local-studio-windows-x64-installers
           path: release-artifacts/windows
 
-      - name: Assemble the three installers and SHA256SUMS
+      - name: Verify three updater signatures and assemble latest.json and SHA256SUMS
         run: python -B scripts/release.py assemble release-artifacts/macos release-artifacts/windows release-assets
 
       - name: Create and verify a complete draft before publishing

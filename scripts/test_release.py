@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline regressions: temporary Git repositories and mock GitHub API responses."""
 
+import base64
 import hashlib
 import json
 import os
@@ -15,6 +16,10 @@ from unittest.mock import patch
 import release
 
 SCRIPTS = Path(__file__).resolve().parent
+OFFICIAL = "cyhmforever-star/nai-local-studio"
+ORIGIN = f"https://github.com/{OFFICIAL}.git"
+NOTES = "### 安装\n\n本版增加签名更新。"
+CHANGELOG = f"# 更新\n\n## 0.3.0 · 2026-12-26\n\n{NOTES}\n\n## 0.2.0 · 2026-12-25\n\n旧版说明\n"
 GIT = shutil.which("git")
 BASH = shutil.which("bash")
 if os.name == "nt" and GIT:
@@ -32,33 +37,59 @@ class GitPreflightTests(unittest.TestCase):
         self.log = self.root / "commands.log"
         home = self.root / "home"
         home.mkdir()
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GH_", "GITHUB_"))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GH_", "GITHUB_", "TAURI_SIGNING_"))}
         self.env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), GIT_CONFIG_NOSYSTEM="1",
-                        GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file",
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="none",
                         GIT_AUTHOR_NAME="CI", GIT_AUTHOR_EMAIL="ci@example.invalid",
                         GIT_COMMITTER_NAME="CI", GIT_COMMITTER_EMAIL="ci@example.invalid",
                         GIT_OPTIONAL_LOCKS="0", PYTHON=Path(sys.executable).as_posix())
         self.git("init", "-q", "-b", "main")
-        shutil.copytree(SCRIPTS, self.repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
-        self.write("package.json", '{"name":"nai-desktop-studio","version":"0.2.0"}\n')
-        self.write("src-tauri/Cargo.toml", '[package]\nname = "nai-desktop-studio"\nversion = "0.2.0"\n'
+        (self.repo / "scripts").mkdir()
+        for script in ("publish-github.sh", "release.py", "verify-updater.mjs", "test_release.py"):
+            shutil.copy2(SCRIPTS / script, self.repo / "scripts" / script)
+        self.write("package.json", '{"name":"nai-desktop-studio","version":"0.3.0"}\n')
+        self.write("src-tauri/Cargo.toml", '[package]\nname = "nai-desktop-studio"\nversion = "0.3.0"\n'
                    '[dependencies.example]\nversion = "9.9.9"\n')
-        self.write("src-tauri/Cargo.lock", 'version = 4\n[[package]]\nname = "nai-desktop-studio"\nversion = "0.2.0"\n'
+        self.write("src-tauri/Cargo.lock", 'version = 4\n[[package]]\nname = "nai-desktop-studio"\nversion = "0.3.0"\n'
                    '[[package]]\nname = "nai-desktop-studio"\nversion = "1.0.0"\nsource = "registry+https://example.invalid"\n')
-        self.write("src-tauri/tauri.conf.json", '{"productName":"NAI Local Studio","version":"0.2.0"}\n')
-        self.git("add", "--", "package.json", "src-tauri", "scripts")
-        self.git("commit", "-qm", "v0.2.0 fixture")
+        self.config = json.loads((SCRIPTS.parent / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+        self.config["version"] = "0.3.0"
+        self.write("src-tauri/tauri.conf.json", json.dumps(self.config))
+        self.write("CHANGELOG.md", CHANGELOG)
+        self.git("add", "--", "package.json", "src-tauri", "scripts", "CHANGELOG.md")
+        self.git("commit", "-qm", "v0.3.0 fixture")
         self.sha = self.git("rev-parse", "HEAD").strip()
 
         bin_dir = self.root / "bin"
-        self.shim_env = {**self.env, "GIT_SHIM_REAL": Path(GIT).as_posix(),
-                         "GIT_SHIM_LOG": self.log.as_posix()}
-        self.shim(bin_dir, "git", 'case "$1" in\n'
-                  'push) printf "push %s\\n" "$*" >> "$GIT_SHIM_LOG"; exit 0 ;;\n'
-                  'ls-remote) printf "ls-remote\\n" >> "$GIT_SHIM_LOG" ;;\n'
-                  'tag) printf "tag\\n" >> "$GIT_SHIM_LOG" ;;\n'
-                  'esac\nexec "$GIT_SHIM_REAL" "$@"\n')
-        self.shim(bin_dir, "gh", 'echo gh >> "$GIT_SHIM_LOG"; exit 99\n')
+        self.raw = "a" * 40
+        self.shim_env = {**self.env, "GIT_SHIM_REAL": Path(GIT).as_posix(), "GIT_SHIM_LOG": self.log.as_posix(),
+                         "GIT_SHIM_RAW": self.raw, "GIT_SHIM_TARGET": self.sha, "TEST_PYTHON": self.env["PYTHON"],
+                         "PYTHON": "python-shim"}
+        # Never invoke any real tag, remote probe, push or GitHub command, even in the temp repo.
+        self.shim(bin_dir, "git", r'''
+case "$1" in
+  push) echo "$*" >> "$GIT_SHIM_LOG"; exit 0 ;;
+  ls-remote) echo ls-remote >> "$GIT_SHIM_LOG"; printf '%s' "${GIT_SHIM_REMOTE:-}"; exit "${PROBE_EXIT:-0}" ;;
+  tag) echo tag >> "$GIT_SHIM_LOG"; exit 0 ;;
+  for-each-ref) printf '%s' "${GIT_SHIM_LOCAL:-}"; exit 0 ;;
+  rev-parse)
+    if [[ "${!#}" == refs/tags/* ]]; then echo "$GIT_SHIM_RAW"; exit 0; fi
+    if [[ "${!#}" == "$GIT_SHIM_RAW^{commit}" ]]; then echo "$GIT_SHIM_TARGET"; exit 0; fi ;;
+esac
+exec "$GIT_SHIM_REAL" "$@"
+''')
+        self.shim(bin_dir, "gh", r'''
+echo "gh $*" >> "$GIT_SHIM_LOG"
+case "$1" in auth|workflow) exit "${AUTH_EXIT:-0}" ;; *) exit 99 ;; esac
+''')
+        # Native Windows Python could bypass a Bash gh shim. Stub this boundary and test
+        # the actual pretag API requests separately with mock responses below.
+        self.shim(bin_dir, "python-shim", r'''
+if [[ "$3" == pretag ]]; then
+  echo "pretag $4 $5" >> "$GIT_SHIM_LOG"; exit "${PRETAG_EXIT:-0}"
+fi
+exec "$TEST_PYTHON" "$@"
+''')
 
     @staticmethod
     def shim(directory, name, code):
@@ -84,7 +115,7 @@ class GitPreflightTests(unittest.TestCase):
         launch = '''
             bin=$(cd ../bin && pwd -P) || exit 97
             export PATH="$bin:$PATH"
-            [[ $(command -v git) -ef "$bin/git" && $(command -v gh) -ef "$bin/gh" ]] || exit 97
+            for tool in git gh python-shim; do [[ $(command -v "$tool") -ef "$bin/$tool" ]] || exit 97; done
             source "$0"
         '''
         command = [BASH, "--noprofile", "--norc", "-c", launch, "scripts/publish-github.sh", *options]
@@ -97,18 +128,13 @@ class GitPreflightTests(unittest.TestCase):
         self.git("commit", "--allow-empty", "-qm", "other commit")
         return self.git("rev-parse", "HEAD").strip()
 
-    def bare_remote(self):
-        remote = self.root / "bare remote.git"
-        self.git("clone", "-q", "--local", "--no-hardlinks", "--bare", ".", str(remote))
-        return remote.as_posix()
-
     def snapshot(self):
         return (self.git("show-ref"), (self.repo / ".git/config").read_bytes(),
                 (self.repo / ".git/index").read_bytes(), (self.repo / ".git/index").stat().st_mtime_ns)
 
     def test_dry_run_without_origin_or_gh(self):
         before = self.snapshot()
-        output = self.script("--dry-run", "--tag", "v0.2.0", "--trigger-release")
+        output = self.script("--dry-run", "--tag", "v0.3.0", "--trigger-release")
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.commands(), [])
         self.assertIn(f"{self.sha}:refs/heads/main", output)
@@ -119,23 +145,24 @@ class GitPreflightTests(unittest.TestCase):
         self.git("remote", "add", "origin", "https://synthetic:private@example.invalid/test.git")
         self.shim_env["GIT_ALLOW_PROTOCOL"] = "none"
         before = self.snapshot()
-        output = self.script("-n", "--tag", "v0.2.0")
+        output = self.script("-n", "--tag", "v0.3.0")
         self.assertNotIn("synthetic:private", output)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.commands(), [])
 
     def test_target_branch_is_not_the_checked_out_branch(self):
-        self.git("branch", "release/0.2.0", self.sha)
-        self.write("package.json", '{"version":"0.3.0"}\n')
+        self.git("switch", "-qc", "other")
+        self.write("package.json", '{"version":"0.4.0"}\n')
         self.git("commit", "-qam", "different version in checked out branch")
-        output = self.script("-n", "--branch", "release/0.2.0", "--tag", "v0.2.0")
-        self.assertIn(f"{self.sha}:refs/heads/release/0.2.0", output)
+        output = self.script("-n", "--tag", "v0.3.0")
+        self.assertIn(f"{self.sha}:refs/heads/main", output)
+        self.assertIn("require main", self.script("-n", "--branch", "other", "--tag", "v0.3.0", expected=1))
 
     def test_uncommitted_edit_cannot_satisfy_version(self):
         self.write("package.json", '{"version":"0.1.0"}\n')
         self.git("commit", "-qam", "stale committed package version")
-        self.write("package.json", '{"version":"0.2.0"}\n')
-        self.assertIn("Version mismatch", self.script("-n", "--allow-dirty", "--tag", "v0.2.0", expected=1))
+        self.write("package.json", '{"version":"0.3.0"}\n')
+        self.assertIn("Version mismatch", self.script("-n", "--allow-dirty", "--tag", "v0.3.0", expected=1))
         self.assertEqual(self.commands(), [])
 
     def test_each_committed_manifest_mismatch_is_rejected_before_remote_check(self):
@@ -144,82 +171,78 @@ class GitPreflightTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.git("reset", "--hard", self.sha)
                 path = self.repo / name
-                self.write(name, path.read_text().replace("0.2.0", "0.1.0", 1))
+                self.write(name, path.read_text().replace("0.3.0", "0.1.0", 1))
                 self.git("commit", "-qam", "stale version")
-                self.assertIn(name, self.script("--tag", "v0.2.0", expected=1))
+                self.assertIn(name, self.script("--tag", "v0.3.0", expected=1))
         self.assertEqual(self.commands(), [])
 
     def test_strict_tag_syntax_and_windows_limits(self):
-        for tag in ("0.2.0", "v0.2", "v0.2.0-rc.1", "v0.2.0+123", "v00.2.0", "v0.256.0", "v0.2.65536"):
+        for tag in ("0.3.0", "v0.2", "v0.3.0-rc.1", "v0.3.0+123", "v00.3.0", "v0.256.0", "v0.2.65536"):
             with self.subTest(tag=tag):
                 self.script("-n", "--tag", tag, expected=1)
         self.assertEqual(self.commands(), [])
 
     def test_local_annotated_matching(self):
-        self.git("tag", "-a", "v0.2.0", "-m", "fixture", self.sha)
+        self.shim_env["GIT_SHIM_LOCAL"] = f"{self.raw} refs/tags/v0.3.0\n"
         before = self.snapshot()
-        output = self.script("-n", "--tag", "v0.2.0")
+        output = self.script("-n", "--tag", "v0.3.0")
         self.assertNotIn("git tag", output)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.commands(), [])
 
     def test_conflicting_local_lightweight_and_annotated_tags(self):
         other = self.other_commit()
-        for annotate in ([], ["-a", "-m", "fixture"]):
-            with self.subTest(annotate=annotate):
-                self.git("tag", *annotate, "-f", "v0.2.0", self.sha)
-                self.assertIn("Local release tag points to a different commit", self.script("--tag", "v0.2.0", expected=1))
+        for raw in (self.raw, self.sha):
+            with self.subTest(raw=raw):
+                self.shim_env.update(GIT_SHIM_LOCAL=f"{raw} refs/tags/v0.3.0\n", GIT_SHIM_TARGET=self.sha)
+                self.assertIn("Local release tag points to a different commit", self.script("--tag", "v0.3.0", expected=1))
                 self.assertEqual(self.git("rev-parse", "HEAD").strip(), other)
         self.assertEqual(self.commands(), [])
 
     def test_conflicting_remote_peeled_or_lightweight_tag_prevents_any_push(self):
         other = self.other_commit()
-        fetch_remote, push_remote = self.bare_remote(), (self.root / "push.git").as_posix()
-        self.git("clone", "-q", "--local", "--bare", ".", push_remote)
-        self.git("remote", "add", "origin", fetch_remote)
-        self.git("remote", "set-url", "--push", "origin", push_remote)
+        self.git("remote", "add", "origin", "https://example.invalid/fetch.git")
+        self.git("remote", "set-url", "--push", "origin", ORIGIN)
         # A correct local tag must not mask a conflicting tag at the push destination.
-        self.git("tag", "v0.2.0", other)
-        for opts in ([], ["-a", "-m", "remote fixture"]):
-            with self.subTest(opts=opts):
-                self.git("--git-dir", push_remote, "tag", *opts, "-f", "v0.2.0", self.sha)
-                self.assertIn("Remote release tag points to a different commit", self.script("--tag", "v0.2.0", expected=1))
+        self.shim_env["GIT_SHIM_LOCAL"] = f"{other} refs/tags/v0.3.0\n"
+        for listing in (f"{self.sha}\trefs/tags/v0.3.0", f"{self.raw}\trefs/tags/v0.3.0\n{self.sha}\trefs/tags/v0.3.0^{{}}"):
+            with self.subTest(listing=listing):
+                self.shim_env["GIT_SHIM_REMOTE"] = listing
+                self.assertIn("Remote release tag points to a different commit", self.script("--tag", "v0.3.0", expected=1))
         self.assertEqual(self.commands(), ["ls-remote", "ls-remote"])
 
     def test_matching_annotated_remote_tag_is_not_recreated_or_pushed(self):
-        remote = self.bare_remote()
-        self.git("remote", "add", "origin", remote)
-        self.git("tag", "-a", "v0.2.0", "-m", "distinct local fixture", self.sha)
-        self.git("--git-dir", remote, "tag", "-a", "v0.2.0", "-m", "remote fixture", self.sha)
-        self.assertIn("leaving it unchanged", self.script("--tag", "v0.2.0"))
+        self.git("remote", "add", "origin", ORIGIN)
+        self.shim_env["GIT_SHIM_REMOTE"] = f"{self.raw}\trefs/tags/v0.3.0\n{self.sha}\trefs/tags/v0.3.0^{{}}"
+        self.assertIn("leaving it unchanged", self.script("--tag", "v0.3.0"))
         probe, push = self.commands()
         self.assertEqual(probe, "ls-remote")
         self.assertNotIn("refs/tags/", push)
         self.assertIn("--no-follow-tags", push)
 
     def test_unreachable_remote_fails_closed(self):
-        self.git("remote", "add", "origin", (self.root / "does-not-exist").as_posix())
-        self.assertIn("Could not verify remote", self.script("--tag", "v0.2.0", expected=1))
+        self.git("remote", "add", "origin", ORIGIN)
+        self.shim_env["PROBE_EXIT"] = "1"
+        self.assertIn("Could not verify remote", self.script("--tag", "v0.3.0", expected=1))
         self.assertEqual(self.commands(), ["ls-remote"])
 
     def test_new_release_uses_one_pinned_atomic_push(self):
-        self.git("remote", "add", "origin", self.bare_remote())
-        self.shim_env["PATH"] = str(Path(GIT).parent) + os.pathsep + self.shim_env["PATH"]
-        self.script("--tag", "v0.2.0")
-        raw_tag = self.git("rev-parse", "refs/tags/v0.2.0").strip()
-        self.assertEqual(self.git("rev-parse", "refs/tags/v0.2.0^{}").strip(), self.sha)
-        probe, tag, push = self.commands()
-        self.assertEqual((probe, tag), ("ls-remote", "tag"))
+        self.git("remote", "add", "origin", ORIGIN)
+        self.script("--tag", "v0.3.0")
+        probe, auth, gate, tag, push = self.commands()
+        self.assertEqual((probe, auth, gate, tag), ("ls-remote", "gh auth status --hostname github.com",
+                                                  f"pretag {self.sha} v0.3.0", "tag"))
         self.assertIn("push --atomic --no-force --no-follow-tags", push)
-        self.assertIn(f"{self.sha}:refs/heads/main {raw_tag}:refs/tags/v0.2.0", push)
+        self.assertIn(f"{ORIGIN} {self.sha}:refs/heads/main {self.raw}:refs/tags/v0.3.0", push)
 
     def test_dirty_tree_requires_opt_in(self):
         self.write("package.json", '{"version":"0.3.0"}\n')
-        self.assertIn("Tracked uncommitted changes", self.script("-n", "--tag", "v0.2.0", expected=1))
-        self.script("-n", "--tag", "v0.2.0", "--allow-dirty")
+        self.assertIn("Tracked uncommitted changes", self.script("-n", "--tag", "v0.3.0", expected=1))
+        self.script("-n", "--tag", "v0.3.0", "--allow-dirty")
 
     def test_recursive_sensitive_path_guard_checks_index_and_target(self):
-        for path in ("nested/.env.local", "nested/HANDOFF.md", "nested/归档.sqlite",
+        for path in ("nested/.env.local", "nested/HANDOFF.md", "nested/归档.sqlite", "nested/signing.KEY.bak",
+                     "nested/identity.P12", "nested/.tauri/anything",
                      "nested/studio.sqlite.archive-recovery/item/0.png"):
             with self.subTest(path=path):
                 self.write(path, "fixture\n")
@@ -231,6 +254,57 @@ class GitPreflightTests(unittest.TestCase):
         self.git("branch", "unsafe")
         self.git("reset", "--hard", self.sha)
         self.assertIn("tracked in the target commit", self.script("-n", "--branch", "unsafe", expected=1))
+
+    def test_signing_secret_guard_in_test_folders(self):
+        marker = "untrusted comment: " + "minisign encrypted secret key\nnot-a-real-key"
+        path = "src/__tests__/notes.txt"
+        for text in (marker, base64.b64encode(marker.encode()).decode(), "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
+                     "TAURI_SIGNING_PRIVATE_KEY" + "=fake-marker-only"):
+            self.write(path, text)
+            self.git("add", "--", path)
+            output = self.script("-n", "--allow-dirty", expected=1)
+            self.assertIn("signing secret", output)
+            self.assertNotIn(text, output)
+
+    def test_reject_wrong_key_endpoint_policy_and_duplicate_json(self):
+        config = json.dumps(self.config)
+        key = self.config["plugins"]["updater"]["pubkey"]
+        for broken in (config.replace(key, "not-base64"), config.replace(key, key[:-4] + "AAAA"),
+                       config.replace("github.com", "example.invalid"), config.replace('"requireSignedVersion": true',
+                       '"requireSignedVersion": 1'), config.replace('"createUpdaterArtifacts": true',
+                       '"createUpdaterArtifacts": false'), '{"version":"0.3.0",' + config[1:]):
+            self.write("src-tauri/tauri.conf.json", broken)
+            self.git("commit", "-qam", "invalid config")
+            self.script("--tag", "v0.3.0", expected=1)
+        self.assertEqual(self.commands(), [])
+
+    def test_missing_current_notes_prevents_release(self):
+        self.write("CHANGELOG.md", "## 0.2.0 · 2026-12-25\n旧版说明\n")
+        self.git("commit", "-qam", "missing notes")
+        self.assertIn("CHANGELOG", self.script("-n", "--tag", "v0.3.0", expected=1))
+        self.assertEqual(release.release_notes(CHANGELOG.replace("\n", "\r\n"), "0.3.0"), NOTES)
+        for invalid in (CHANGELOG + CHANGELOG, CHANGELOG.replace(NOTES, ""), CHANGELOG.replace("12-26", "02-30")):
+            with self.assertRaises((release.ReleaseError, ValueError)):
+                release.release_notes(invalid, "0.3.0")
+
+    def test_only_official_origin_and_never_print_credentials(self):
+        self.git("remote", "add", "origin", ORIGIN)
+        for url in ("https://synthetic:private@github.com/" + OFFICIAL, ORIGIN + "/other", "git@github.com:fork/nai.git",
+                    "https://github.com.invalid/" + OFFICIAL, "file:///tmp/other"):
+            self.git("remote", "set-url", "--push", "origin", url)
+            output = self.script("--tag", "v0.3.0", expected=1)
+            self.assertIn("official GitHub", output)
+            self.assertNotIn(url, output)
+        self.assertEqual(self.commands(), [])
+
+    def test_failed_auth_or_ci_must_not_create_a_local_tag_or_push(self):
+        self.git("remote", "add", "origin", ORIGIN)
+        self.shim_env.update(AUTH_EXIT="1", PRETAG_EXIT="1")
+        self.script("--tag", "v0.3.0", expected=1)
+        self.shim_env["AUTH_EXIT"] = "0"
+        self.script("--tag", "v0.3.0", expected=1)
+        self.assertEqual(self.commands(), ["ls-remote", "gh auth status --hostname github.com"] * 2 +
+                         [f"pretag {self.sha} v0.3.0"])
 
     def test_token_guard_redacts_worktree_index_and_target(self):
         token = "pst-" + "A1" * 20
@@ -253,44 +327,191 @@ class GitPreflightTests(unittest.TestCase):
             self.assertNotIn(token, output)
 
 
+COMMIT = "1" * 40
+
+
+def ci_responses():
+    run = {"id": 7, "head_sha": COMMIT, "head_branch": "main", "event": "push", "head_repository": {"full_name": OFFICIAL},
+           "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}
+    jobs = [{"name": f"Verify ({name})", "status": "completed", "head_sha": COMMIT, "conclusion": "success"}
+            for name in ("macos-15", "windows-2025")]
+    return [{"object": {"type": "commit", "sha": COMMIT}}, {"workflow_runs": [run]}, {"total_count": 2, "jobs": jobs}]
+
+
+class PolicyTests(unittest.TestCase):
+    def test_pretag_requires_latest_main_push_and_both_jobs(self):
+        for fault in ("main", "event", "branch", "fork", "missing", "cancelled", "skipped", "wrong-sha", "duplicate", None):
+            main, runs, response = ci_responses()
+            run, jobs = runs["workflow_runs"][0], response["jobs"]
+            if fault == "main":
+                main["object"]["sha"] = "2" * 40
+            elif fault == "event":
+                run["event"] = "pull_request"
+            elif fault == "branch":
+                run["head_branch"] = "feat/x"
+            elif fault == "fork":
+                run["head_repository"]["full_name"] = "other/repo"
+            elif fault == "missing":
+                jobs.pop()
+            elif fault == "cancelled":
+                run["conclusion"] = fault
+            elif fault == "skipped":
+                jobs[1]["conclusion"] = fault
+            elif fault == "wrong-sha":
+                jobs[0]["head_sha"] = "2" * 40
+            elif fault == "duplicate":
+                jobs[1] = jobs[0]
+            replies = ["[[]]", *map(json.dumps, (main, runs, response))]
+            with self.subTest(fault=fault), patch.object(release, "gh", side_effect=replies) as gh, \
+                    patch.object(sys, "argv", ["release.py", "pretag", COMMIT, "v0.3.0"]):
+                if fault:
+                    with self.assertRaises(release.ReleaseError):
+                        release.main()
+                else:
+                    release.main()
+                    self.assertEqual(gh.call_count, 4)
+                    self.assertIn(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={COMMIT}&per_page=1",
+                                  gh.call_args_list[2].args[1])
+                self.assertTrue(all(call.args[0] == "api" and call.args[1].startswith(f"repos/{OFFICIAL}/")
+                                    for call in gh.call_args_list))
+
+    def test_workflows_pin_actions_and_scope_secrets(self):
+        workflows = SCRIPTS.parent / ".github/workflows"
+        for file in ("ci.yml", "release.yml"):
+            text = (workflows / file).read_text(encoding="utf-8")
+            for line in text.splitlines():
+                if line.strip().startswith("uses:"):
+                    self.assertRegex(line, r"uses: [\w/-]+@[a-f0-9]{40} \#")
+            self.assertLess(text.index("actions/setup-node@"), text.index("scripts/test_release.py"))
+        signed = [step for step in text.split("      - name: ") if "secrets." in step]
+        self.assertEqual(len(signed), 1)
+        for expected in ("github.event_name == 'push'", "github.ref_type == 'tag'", OFFICIAL,
+                         "needs.authorize.outputs.verified == 'true'", "tauri.js bundle --ci"):
+            self.assertIn(expected, signed[0])
+        self.assertNotIn("pnpm install", signed[0])
+        self.assertIn("--no-bundle", text)
+        self.assertIn('"createUpdaterArtifacts":false', text)
+
+
+# The private key never leaves this single Node process. Only the public box and detached
+# signatures are returned; test files are in a disposable directory, not the checkout.
+SIGN_FIXTURES = r'''
+const {generateKeyPairSync, randomBytes, createHash, sign} = require('node:crypto');
+const {readFileSync, writeFileSync} = require('node:fs');
+const {publicKey, privateKey} = generateKeyPairSync('ed25519');
+const raw = Buffer.from(publicKey.export({format:'jwk'}).x, 'base64url');
+const id = randomBytes(8);
+const label = Buffer.from(id).reverse().toString('hex').toUpperCase();
+const b64 = value => Buffer.from(value).toString('base64');
+const box = b64(Buffer.concat([Buffer.from('Ed'), id, raw]));
+const {files, version, extra, override} = JSON.parse(readFileSync(0, 'utf8'));
+for (const name of files) {
+  const digest = createHash('blake2b512').update(readFileSync(name)).digest();
+  const sig = sign(null, digest, privateKey);
+  const packet = b64(Buffer.concat([Buffer.from('ED'), id, sig]));
+  const body = `timestamp:1798300800\tfile:${override || require('node:path').basename(name)}\tversion:${version}${extra}`;
+  const global = b64(sign(null, Buffer.concat([sig, Buffer.from(body)]), privateKey));
+  writeFileSync(name + '.sig', b64(`untrusted comment: signature from tauri secret key\n${packet}\ntrusted comment: ${body}\n${global}\n`));
+}
+process.stdout.write(b64(`untrusted comment: minisign public key: ${label}\n${box}\n`));
+'''
+
+
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="nai-assets-")
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.mac, self.windows, self.out = (self.root / name for name in ("macOS", "Windows", "out"))
         self.bundle = self.root / "fake bundle"
-        for templates in release.INSTALLERS.values():
-            for path, name in templates.items():
-                source = self.bundle / path.format(base="NAI Local Studio_0.2.0")
-                source.parent.mkdir(parents=True, exist_ok=True)
-                source.write_bytes(name.encode("ascii"))
-        release.stage("macos-arm64", self.bundle, self.mac, "0.2.0")
-        release.stage("windows-x64", self.bundle, self.windows, "0.2.0")
-        self.repo, self.tag, self.commit = "owner/nai", "v0.2.0", "1" * 40
+        self.paths = {
+            release.DMG: "dmg/NAI Local Studio_0.3.0_aarch64.dmg",
+            release.APP: "macos/NAI Local Studio.app.tar.gz",
+            release.NSIS: "nsis/NAI Local Studio_0.3.0_x64-setup.exe",
+            release.MSI: "msi/NAI Local Studio_0.3.0_x64_en-US.msi",
+        }
+        contents = {release.DMG: b"dmg" + b"koly" + bytes(508), release.APP: b"\x1f\x8b\x08app",
+                    release.NSIS: b"MZnsis", release.MSI: bytes.fromhex("d0cf11e0a1b11ae1") + b"msi"}
+        for name, path in self.paths.items():
+            source = self.bundle / path
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(contents[name])
+        self.stage()
+        self.repo, self.tag, self.commit = OFFICIAL, "v0.3.0", COMMIT
         self.endpoint = f"repos/{self.repo}/releases/123"
-        self.draft = {"id": 123, "draft": True, "tag_name": self.tag, "html_url": "https://example.invalid/draft"}
+        self.draft = {"id": 123, "draft": True, "prerelease": False, "tag_name": self.tag, "html_url": "https://example.invalid/draft"}
+        self.enterContext(patch.object(release, "gh", side_effect=AssertionError("Unexpected GitHub call")))
+        self.enterContext(patch.object(release, "committed_release", side_effect=lambda *_: self.info))
+
+    def stage(self, version="0.3.0", extra="", override=""):
+        files = [str(self.bundle / path) for name, path in self.paths.items() if name != release.DMG]
+        payload = json.dumps({"files": files, "version": version, "extra": extra, "override": override})
+        env = {k: v for k, v in os.environ.items() if k.upper() in ("PATH", "SYSTEMROOT", "WINDIR")}
+        public = subprocess.check_output(["node", "-e", SIGN_FIXTURES], cwd=self.root, env=env, input=payload, text=True)
+        self.info = release.Release("0.3.0", public, NOTES, "2026-12-26T08:00:00Z")
+        for label, directory in (("macos-arm64", self.mac), ("windows-x64", self.windows)):
+            if directory.exists():
+                shutil.rmtree(directory)
+            release.stage(label, self.bundle, directory, "0.3.0", signed=True)
+
+    def rehash(self):
+        digests = {name: release.sha256(self.out / name) for name in release.ASSETS}
+        (self.out / release.SUMS).write_bytes(release.manifest(digests))
 
     def assemble(self):
-        release.assemble(self.mac, self.windows, self.out)
+        release.assemble(self.mac, self.windows, self.out, self.info)
         return [{"name": name, "size": (self.out / name).stat().st_size,
                  "digest": "sha256:" + hashlib.sha256((self.out / name).read_bytes()).hexdigest(), "state": "uploaded"}
                 for name in [*release.ASSETS, release.SUMS]]
 
     def test_assemble_exact_ascii_names_and_checksums(self):
         self.assemble()
-        self.assertEqual({p.name for p in self.out.iterdir()}, {*release.ASSETS, release.SUMS})
-        lines = [(hashlib.sha256(name.encode("ascii")).hexdigest() + f"  {name}\n") for name in release.ASSETS]
-        self.assertEqual((self.out / release.SUMS).read_bytes(), "".join(lines).encode("ascii"))
+        updates = {"darwin-aarch64": "nai-local-studio-macos-arm64.app.tar.gz",
+                   "windows-x86_64": "nai-local-studio-windows-x64-setup.exe",
+                   "windows-x86_64-msi": "nai-local-studio-windows-x64.msi"}
+        names = {"nai-local-studio-macos-arm64.dmg", "latest.json", *updates.values(), *(n + ".sig" for n in updates.values())}
+        self.assertEqual({p.name for p in self.out.iterdir()}, {*names, "SHA256SUMS"})
+        lines = [hashlib.sha256((self.out / n).read_bytes()).hexdigest() + f"  {n}\n" for n in sorted(names)]
+        self.assertEqual((self.out / "SHA256SUMS").read_bytes(), "".join(lines).encode("ascii"))
+        latest = json.loads((self.out / "latest.json").read_bytes())
+        expected = {target: {"url": f"https://github.com/{OFFICIAL}/releases/download/v0.3.0/{name}",
+                             "signature": (self.out / (name + ".sig")).read_bytes().decode("ascii")}
+                    for target, name in updates.items()}
+        self.assertEqual(latest, {"version": "0.3.0", "notes": NOTES, "pub_date": "2026-12-26T08:00:00Z", "platforms": expected})
+
+    def test_signed_staging_verifies_each_platform_before_artifact_upload(self):
+        env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF_TYPE": "tag", "GITHUB_REF": f"refs/tags/{self.tag}",
+               "GITHUB_REPOSITORY": OFFICIAL, "GITHUB_SHA": COMMIT}
+        for label, name in (("macos-arm64", release.APP), ("windows-x64", release.MSI)):
+            dest = self.root / label
+            with patch.dict(os.environ, env), patch.object(release, "checked_out_commit", return_value=COMMIT), \
+                    patch.object(release, "committed_config", return_value=("0.3.0", self.info.pubkey)), \
+                    patch.object(sys, "argv", ["release.py", "stage", label, str(self.bundle), str(dest)]):
+                release.main()
+                self.assertTrue((dest / (name + ".sig")).is_file())
+                shutil.rmtree(dest)
+                (self.bundle / (self.paths[name] + ".sig")).write_bytes(b"invalid")
+                with self.assertRaisesRegex(release.ReleaseError, "signature"):
+                    release.main()
+
+    def test_manual_staging_uses_no_updater_artifacts_even_if_present(self):
+        for label, expected in (("macos-arm64", {release.DMG}), ("windows-x64", {release.NSIS, release.MSI})):
+            dest = self.root / label
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF_TYPE": "tag",
+                                         "GITHUB_REF": f"refs/tags/{self.tag}"}), patch.object(release, "checked_out_commit", return_value=COMMIT), \
+                    patch.object(release, "committed_config", return_value=("0.3.0", "")), \
+                    patch.object(sys, "argv", ["release.py", "stage", label, str(self.bundle), str(dest)]):
+                release.main()
+            self.assertEqual({p.name for p in dest.iterdir()}, expected)
 
     def test_wrong_version_cannot_use_stale_installer(self):
         destination = self.root / "stage"
         with self.assertRaisesRegex(release.ReleaseError, "Missing, empty"):
-            release.stage("windows-x64", self.bundle, destination, "0.1.0")
+            release.stage("windows-x64", self.bundle, destination, "0.1.0", signed=True)
         self.assertFalse(destination.exists())
 
     def test_assemble_rejects_missing_extra_or_empty_assets(self):
-        installer = next(self.windows.iterdir())
+        installer = self.windows / release.NSIS
         data = installer.read_bytes()
         installer.unlink()
         with self.assertRaisesRegex(release.ReleaseError, "incomplete asset set"):
@@ -298,15 +519,97 @@ class InstallerTests(unittest.TestCase):
         installer.write_bytes(b"")
         with self.assertRaisesRegex(release.ReleaseError, "empty or non-regular"):
             self.assemble()
+        installer.write_bytes((self.windows / release.MSI).read_bytes())
+        with self.assertRaisesRegex(release.ReleaseError, "format"):
+            self.assemble()
         installer.write_bytes(data)
         (self.windows / "unexpected.exe").touch()
         with self.assertRaisesRegex(release.ReleaseError, "incomplete asset set"):
             self.assemble()
         self.assertFalse(self.out.exists())
 
+    def test_reject_parent_traversal_and_symlinks(self):
+        with self.assertRaisesRegex(release.ReleaseError, "Unsafe"):
+            release.assemble(self.mac / ".." / self.mac.name, self.windows, self.out, self.info)
+        if os.name != "nt":
+            alias = self.root / "alias"
+            alias.symlink_to(self.bundle, target_is_directory=True)
+            with self.assertRaisesRegex(release.ReleaseError, "Unsafe"):
+                release.stage("macos-arm64", alias, self.out, "0.3.0", signed=True)
+            path = self.mac / (release.APP + ".sig")
+            path.unlink()
+            path.symlink_to(self.bundle / (self.paths[release.APP] + ".sig"))
+            with self.assertRaisesRegex(release.ReleaseError, "Unsafe"):
+                self.assemble()
+
+    def test_authentic_wrong_version_name_and_duplicate_signed_fields_fail(self):
+        for changes in ({"version": "0.2.0"}, {"extra": "\tversion:0.2.0"}, {"extra": "\tfile:../other"},
+                        {"override": "../NAI Local Studio.app.tar.gz"}, {"override": "NAI Local Studio_0.3.0_x64-setup.exe"}):
+            self.stage(**changes)
+            with self.assertRaisesRegex(release.ReleaseError, "signature"):
+                self.assemble()
+            shutil.rmtree(self.out)
+
+    def test_rehashing_each_tampered_package_cannot_bypass_publish_verification(self):
+        self.assemble()
+        for name in (release.APP, release.NSIS, release.MSI):
+            path = self.out / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"changed")
+            self.rehash()
+            with self.subTest(name=name), self.assertRaisesRegex(release.ReleaseError, "signature"):
+                release.publish(self.repo, self.tag, self.commit, self.out)
+            path.write_bytes(original)
+
+    def test_global_signature_key_id_comment_and_noncanonical_base64_rejected(self):
+        self.assemble()
+        path = self.out / (release.APP + ".sig")
+        encoded = path.read_bytes()
+        decoded = base64.b64decode(encoded)
+        headers = decoded.split(b"\n")
+        packet = bytearray(base64.b64decode(headers[1]))
+        packet[2] ^= 1
+        flipped = bytearray(base64.b64decode(headers[3]))
+        flipped[0] ^= 1
+        malformed = [decoded.replace(b"timestamp:1798", b"timestamp:1799"), decoded.replace(headers[3], base64.b64encode(flipped)),
+                     decoded.replace(headers[1], base64.b64encode(packet)), decoded.replace(b"trusted comment: ", b"ignored: "),
+                     decoded + b"extra\n", decoded.replace(b"version:0.3.0", b"version:0.2.0")]
+        for bad in [encoded + b"\n", b"garbage", (self.out / (release.MSI + ".sig")).read_bytes(),
+                    *(base64.b64encode(raw) for raw in malformed)]:
+            path.write_bytes(bad)
+            self.rehash()
+            with self.assertRaisesRegex(release.ReleaseError, "signature"):
+                release.publish(self.repo, self.tag, self.commit, self.out)
+        path.write_bytes(encoded)
+        self.rehash()
+        self.stage()  # newly generated public key, same source names and version
+        with self.assertRaisesRegex(release.ReleaseError, "signature"):
+            release.publish(self.repo, self.tag, self.commit, self.out)
+
+    def test_manifest_is_rebuilt_not_trusted_after_rehash(self):
+        self.assemble()
+        path = self.out / release.LATEST
+        good = path.read_text(encoding="utf-8")
+        for broken in (good.replace("github.com", "github.com.invalid"), good.replace("nai-local-studio-macos", "../other"),
+                       good.replace("0.3.0", "0.2.0", 1), good.replace("08:00:00Z", "25:00:00+08:00"),
+                       good.replace("本版", "旧版"), good.replace("windows-x86_64-msi", "windows-x86_64"),
+                       good.replace('"url":', '"extra":true,"url":', 1), '{"version":"0.3.0",' + good[1:],
+                       good.replace('"signature": "', '"signature": "bad', 1)):
+            path.write_bytes(broken.encode("utf-8"))
+            self.rehash()
+            with self.assertRaisesRegex(release.ReleaseError, "latest.json"):
+                release.publish(self.repo, self.tag, self.commit, self.out)
+
     def test_tampered_checksum_prevents_any_api_access(self):
         self.assemble()
-        (self.out / release.ASSETS[0]).write_bytes(b"tampered")
+        with self.assertRaisesRegex(release.ReleaseError, "repository"):
+            release.publish("other/repo", self.tag, self.commit, self.out)
+        extra = self.out / "extra.sig"
+        extra.touch()
+        with self.assertRaisesRegex(release.ReleaseError, "incomplete asset set"):
+            release.publish(self.repo, self.tag, self.commit, self.out)
+        extra.unlink()
+        (self.out / release.SUMS).write_bytes(b"tampered")
         with patch.object(release, "gh") as gh, self.assertRaisesRegex(release.ReleaseError, "SHA256SUMS"):
             release.publish(self.repo, self.tag, self.commit, self.out)
         gh.assert_not_called()
@@ -325,14 +628,14 @@ class InstallerTests(unittest.TestCase):
             json.dumps({"object": {"type": "tag", "sha": "2" * 40}}),
             json.dumps({"object": {"type": "commit", "sha": self.commit}}),
         ]) as gh:
-            self.assertEqual(release.remote_commit(self.repo, self.tag), self.commit)
+            self.assertEqual(release.remote_commit(self.tag), self.commit)
         self.assertEqual(gh.call_args.args, ("api", f"repos/{self.repo}/git/tags/" + "2" * 40))
 
     def mock_publication(self, assets, moved=False):
         commit = json.dumps({"object": {"type": "commit", "sha": self.commit}})
         recheck = json.dumps({"object": {"type": "commit", "sha": "2" * 40}}) if moved else commit
         return patch.object(release, "gh", side_effect=[
-            "[[]]", commit, self.draft["html_url"] + "\n", json.dumps([[self.draft]]),
+            "[[]]", *map(json.dumps, ci_responses()), commit, self.draft["html_url"] + "\n", json.dumps([[self.draft]]),
             json.dumps({**self.draft, "assets": assets}), recheck,
             json.dumps({**self.draft, "draft": False}),
         ])
@@ -341,41 +644,54 @@ class InstallerTests(unittest.TestCase):
         assets = self.assemble()
         with self.mock_publication(assets) as gh, patch("builtins.print"):
             release.publish(self.repo, self.tag, self.commit, self.out)
-        create = gh.call_args_list[2].args
+        create = gh.call_args_list[5].args
         self.assertEqual(create[:3], ("release", "create", self.tag))
         self.assertIn("--verify-tag", create)
         self.assertIn("--draft", create)
-        self.assertEqual({Path(path).name for path in create[-4:]}, {*release.ASSETS, release.SUMS})
-        self.assertEqual(gh.call_args.args, ("api", "-X", "PATCH", self.endpoint, "-F", "draft=false"))
+        self.assertIn(f"--notes={NOTES}", create)
+        self.assertEqual({Path(path).name for path in create[-9:]}, {*release.ASSETS, release.SUMS})
+        self.assertEqual(gh.call_args.args, ("api", "-X", "PATCH", self.endpoint, "-F", "draft=false", "-f", "make_latest=true"))
+
+    def test_superseded_before_or_during_upload_never_promotes(self):
+        self.assemble()
+        newer = {**self.draft, "draft": False, "tag_name": "v0.10.0"}
+        after = ["[[]]", *map(json.dumps, ci_responses()), json.dumps(ci_responses()[0]), self.draft["html_url"]]
+        for prefix in ([], after):
+            with patch.object(release, "gh", side_effect=[*prefix, json.dumps([[self.draft], [newer]])]) as gh:
+                with self.assertRaisesRegex(release.ReleaseError, "replace latest"):
+                    release.publish(self.repo, self.tag, self.commit, self.out)
+                self.assertTrue(all("PATCH" not in call.args for call in gh.call_args_list))
 
     def test_failed_upload_does_not_promote_draft(self):
         self.assemble()
         with patch.object(release, "gh", side_effect=[
-            "[[]]", json.dumps({"object": {"type": "commit", "sha": self.commit}}),
+            "[[]]", *map(json.dumps, ci_responses()), json.dumps({"object": {"type": "commit", "sha": self.commit}}),
             subprocess.CalledProcessError(1, "mock gh release create"),
         ]) as gh, self.assertRaises(subprocess.CalledProcessError):
             release.publish(self.repo, self.tag, self.commit, self.out)
-        self.assertEqual(gh.call_count, 3)
+        self.assertEqual(gh.call_count, 6)
         self.assertIn("--draft", gh.call_args.args)
 
     def test_partial_or_moved_draft_stays_unpublished(self):
         assets = self.assemble()
-        for uploaded, moved in ((assets[:-1], False), (assets, True),
+        for uploaded, moved in ((assets[:-1], False), (assets, True), ([assets[0], *assets], False),
                                 ([{**assets[0], "digest": "sha256:wrong"}, *assets[1:]], False)):
             with self.subTest(assets=len(uploaded), moved=moved), self.mock_publication(uploaded, moved) as gh:
                 with self.assertRaises(release.ReleaseError):
                     release.publish(self.repo, self.tag, self.commit, self.out)
                 self.assertTrue(all("PATCH" not in call.args for call in gh.call_args_list))
 
-    def test_manual_dispatch_on_tag_cannot_publish(self):
-        variables = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF_TYPE": "tag", "GITHUB_REF": "refs/tags/v0.2.0"}
-        with patch.dict(os.environ, variables), patch.object(release, "checked_out_commit", return_value=self.commit), \
-             patch.object(release, "committed_version", return_value="0.2.0") as check, \
-             patch.object(sys, "argv", ["release.py", "publish", str(self.out)]), patch.object(release, "gh") as gh:
-            with self.assertRaisesRegex(release.ReleaseError, "Only GitHub tag pushes"):
-                release.main()
-            gh.assert_not_called()
-            check.assert_called_once_with(self.commit, "v0.2.0")
+    def test_manual_dispatch_forks_or_ref_mismatch_cannot_sign_or_publish(self):
+        event = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF_TYPE": "tag", "GITHUB_REF": f"refs/tags/{self.tag}",
+                 "GITHUB_REPOSITORY": OFFICIAL, "GITHUB_SHA": COMMIT}
+        for change in ({"GITHUB_EVENT_NAME": "workflow_dispatch"}, {"GITHUB_REPOSITORY": "other/repo"},
+                       {"GITHUB_REF_TYPE": "branch"}, {"GITHUB_SHA": "2" * 40}, {"GITHUB_REF": "refs/tags/v0.3.0/../x"}):
+            for task in (["authorize"], ["publish", "out"], ["assemble", "mac", "win", "out"]):
+                with patch.dict(os.environ, {**event, **change}), patch.object(release, "checked_out_commit", return_value=COMMIT), \
+                        patch.object(sys, "argv", ["release.py", *task]), patch.object(release, "gh") as gh:
+                    with self.assertRaises(release.ReleaseError):
+                        release.main()
+                    gh.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Commit and installer checks shared by the offline preflight and release CI."""
+"""Committed release policy, Tauri updater verification and draft-only GitHub uploads."""
 
 import argparse
+import base64
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
 import hashlib
 import json
 import os
@@ -13,22 +16,38 @@ import sys
 import tomllib
 
 
+REPO = "cyhmforever-star/nai-local-studio"
+RELEASES = f"https://github.com/{REPO}/releases"
+# Pin the public minisign box as well as reading it from the tagged configuration.
+# A key rotation requires an explicit review of both the publisher and old clients.
+PUBLIC_KEY_SHA256 = "6ae005a545b0e2fa50dc884a2b7fe5063ff0946170654e13009dc96af24dc729"
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
 MANIFESTS = ("package.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "src-tauri/tauri.conf.json")
+DMG = "nai-local-studio-macos-arm64.dmg"
+APP = "nai-local-studio-macos-arm64.app.tar.gz"
+NSIS = "nai-local-studio-windows-x64-setup.exe"
+MSI = "nai-local-studio-windows-x64.msi"
 INSTALLERS = {
-    "macos-arm64": {"dmg/{base}_aarch64.dmg": "nai-local-studio-macos-arm64.dmg"},
-    "windows-x64": {
-        "nsis/{base}_x64-setup.exe": "nai-local-studio-windows-x64-setup.exe",
-        "msi/{base}_x64_en-US.msi": "nai-local-studio-windows-x64.msi",
-    },
+    "macos-arm64": {"dmg/{base}_aarch64.dmg": DMG},
+    "windows-x64": {"nsis/{base}_x64-setup.exe": NSIS, "msi/{base}_x64_en-US.msi": MSI},
 }
-ASSETS = sorted(name for platform in INSTALLERS.values() for name in platform.values())
+UPDATES = {"darwin-aarch64": APP, "windows-x86_64": NSIS, "windows-x86_64-msi": MSI}
+LATEST = "latest.json"
 SUMS = "SHA256SUMS"
+ASSETS = sorted([DMG, *UPDATES.values(), *(name + ".sig" for name in UPDATES.values()), LATEST])
 
 
 class ReleaseError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Release:
+    version: str
+    pubkey: str
+    notes: str
+    pub_date: str
 
 
 def git(*args, allow_no_match=False):
@@ -48,31 +67,33 @@ def unique_keys(pairs):
     return result
 
 
+def blob(commit, path):
+    return git("cat-file", "blob", f"{commit}:{path}").stdout.decode("utf-8")
+
+
 def read_manifest(commit, path):
     try:
-        text = git("cat-file", "blob", f"{commit}:{path}").stdout.decode("utf-8")
+        text = blob(commit, path)
         return json.loads(text, object_pairs_hook=unique_keys) if path.endswith(".json") else tomllib.loads(text)
     except (ReleaseError, ValueError):
-        # Do not print parser context or matched content from a potentially sensitive file.
         raise ReleaseError(f"Missing or invalid committed manifest: {path}") from None
 
 
 def check_version(version):
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise ReleaseError("Expected a stable X.Y.Z version (no leading zeros, suffixes or metadata)")
-    # Windows WiX ProductVersion bounds apply to every cross-platform release.
     if any(len(part) > 5 or int(part) > limit for part, limit in zip(version.split("."), (255, 255, 65535))):
         raise ReleaseError("Version is outside the Windows MSI limits (255.255.65535)")
     return version
 
 
 def tag_version(tag):
-    if not tag.startswith("v"):
+    if not isinstance(tag, str) or not tag.startswith("v"):
         raise ReleaseError("Expected release tag vX.Y.Z")
     return check_version(tag[1:])
 
 
-def committed_version(commit, tag=None):
+def committed_config(commit, tag=None):
     expected = tag_version(tag) if tag is not None else None
     package, cargo, lock, tauri = (read_manifest(commit, path) for path in MANIFESTS)
     try:
@@ -81,23 +102,57 @@ def committed_version(commit, tag=None):
         if len(local_entries) != 1:
             raise ReleaseError("Cargo.lock must have exactly one local entry for the Cargo.toml package")
         values = (package["version"], crate["version"], local_entries[0]["version"], tauri["version"])
-    except (KeyError, TypeError):
-        raise ReleaseError("Missing or invalid package/version fields in committed manifests") from None
-    version = expected if expected is not None else check_version(values[0])
-    mismatches = [path for path, value in zip(MANIFESTS, values) if value != version]
-    if mismatches:
-        raise ReleaseError(f"Version mismatch for v{version}: {', '.join(mismatches)}")
-    return version
+        version = expected if expected is not None else check_version(values[0])
+        mismatches = [path for path, value in zip(MANIFESTS, values) if value != version]
+        if mismatches:
+            raise ReleaseError(f"Version mismatch for v{version}: {', '.join(mismatches)}")
+        updater = tauri["plugins"]["updater"]
+        key = updater["pubkey"]
+        box = base64.b64decode(key, validate=True)
+        if (tauri["productName"] != "NAI Local Studio" or tauri["bundle"]["createUpdaterArtifacts"] is not True
+                or tauri["build"].get("beforeBundleCommand") is not None
+                or updater["requireSignedVersion"] is not True
+                or updater["endpoints"] != [f"{RELEASES}/latest/download/latest.json"]
+                or base64.b64encode(box).decode("ascii") != key or hashlib.sha256(box).hexdigest() != PUBLIC_KEY_SHA256):
+            raise ReleaseError("Unexpected Tauri updater policy, public key or bundle hook")
+        return version, key
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ReleaseError("Missing or invalid package/version or updater configuration in committed manifests") from None
+
+
+def release_notes(text, version):
+    sections = re.split(r"(?m)^##[ \t]+", text.replace("\r\n", "\n"))[1:]
+    matches = [section for section in sections if section.split(maxsplit=1)[:1] == [version]]
+    if len(matches) != 1:
+        raise ReleaseError("Expected exactly one CHANGELOG.md section for the tagged version")
+    title, _, body = matches[0].partition("\n")
+    heading = re.fullmatch(re.escape(version) + r" · ([0-9]{4}-[0-9]{2}-[0-9]{2})", title)
+    notes = body.strip()
+    if not heading or not re.search(r"[\u4e00-\u9fff]", notes) or len(notes) > 32000 or re.search(r"[\x00-\x08\x0b-\x1f]", notes):
+        raise ReleaseError("Invalid or empty Chinese release notes in CHANGELOG.md")
+    date.fromisoformat(heading[1])
+    return notes
+
+
+def committed_release(commit, tag):
+    version, key = committed_config(commit, tag)
+    notes = release_notes(blob(commit, "CHANGELOG.md"), version)
+    # A stable UTC timestamp allows an independent, byte-for-byte regeneration before upload.
+    timestamp = int(git("show", "-s", "--format=%ct", commit).stdout)
+    pub_date = datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return Release(version, key, notes, pub_date)
 
 
 def sensitive_path(path):
     parts = path.lower().split(b"/")
-    if any(part.endswith(b".sqlite.archive-recovery") for part in parts):
-        return True  # Emergency spool files may contain received images and private recipes.
+    if any(part.endswith(b".sqlite.archive-recovery") or part in (b".ssh", b".gnupg", b".tauri") for part in parts):
+        return True
     name = parts[-1]
-    return name in (b"handoff.md", b".env") or name.startswith(b".env.") or name.endswith(
-        (b".sqlite", b".sqlite3", b".db", b".sqlite-wal", b".sqlite-shm", b".sqlite.lock")
-    )
+    return (name in (b"handoff.md", b".env", b"id_rsa", b"id_ed25519", b"id_ecdsa", b"minisign.key")
+            or name.startswith((b".env.", b"tauri_signing_private_key", b"tauri_private_key"))
+            or b".key." in name or name.endswith(
+                (b".sqlite", b".sqlite3", b".db", b".sqlite-wal", b".sqlite-shm", b".sqlite.lock",
+                 b".key", b".pem", b".p8", b".p12", b".pfx", b".jks", b".keystore", b".priv", b".pkcs8", b".sk")))
 
 
 def check_sensitive(commit):
@@ -106,11 +161,19 @@ def check_sensitive(commit):
     ):
         if any(sensitive_path(path) for path in git(*command).stdout.split(b"\0")):
             raise ReleaseError(f"Sensitive/local files are tracked in the {scope}")
+    # Include tests in key scans. Match both raw minisign boxes and Tauri's base64 wrapping.
+    markers = ["-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----", "RWRTY0Iy[A-Za-z0-9+/]{120,}",
+               r"TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?[[:space:]]*=[[:space:]]*['\"]?[^$'\"[:space:]]"]
+    for tool in ("rsign", "minisign"):
+        for qualifier in ("encrypted ", ""):
+            header = f"untrusted comment: {tool} {qualifier}secret key"
+            markers.extend((header, base64.b64encode(header.encode()).decode().rstrip("=")[:-1]))
     for scope, opts, revision in (("worktree", [], []), ("index", ["--cached"], []), ("target commit", [], [commit])):
-        result = git(
-            "grep", *opts, "-q", "-I", "-E", "-e", "pst-[A-Za-z0-9_-]{20,}", *revision, "--", ".",
-            ":(exclude)src/__tests__/**", ":(exclude)src-tauri/tests/**", allow_no_match=True,
-        )
+        grep = ("grep", *opts, "-q", "-I", "-E", "-e")
+        if git(*grep, "|".join(markers), *revision, "--", ".", allow_no_match=True).returncode == 0:
+            raise ReleaseError(f"Potential signing secret detected in the {scope} (redacted)")
+        result = git(*grep, "pst-[A-Za-z0-9_-]{20,}", *revision, "--", ".",
+                     ":(exclude)src/__tests__/**", ":(exclude)src-tauri/tests/**", allow_no_match=True)
         if result.returncode == 0:
             raise ReleaseError(f"NovelAI Persistent API Token detected in the {scope} (pst-<REDACTED>)")
 
@@ -119,35 +182,67 @@ def checked_out_commit():
     return git("rev-parse", "--verify", "HEAD^{commit}").stdout.decode("ascii").strip()
 
 
-def event_tag():
-    if os.environ.get("GITHUB_REF_TYPE") == "tag":
-        ref = os.environ.get("GITHUB_REF", "")
-        if not ref.startswith("refs/tags/"):
-            raise ReleaseError("Missing GitHub tag ref")
-        return ref.removeprefix("refs/tags/")
-    return None
+def push_tag(commit):
+    ref = os.environ.get("GITHUB_REF", "")
+    if (os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF_TYPE") != "tag"
+            or not ref.startswith("refs/tags/") or os.environ.get("GITHUB_REPOSITORY") != REPO
+            or not SHA.fullmatch(commit) or os.environ.get("GITHUB_SHA") != commit):
+        raise ReleaseError("Only GitHub tag pushes at the verified official repository commit may release")
+    tag = ref.removeprefix("refs/tags/")
+    tag_version(tag)
+    return tag
+
+
+def safe_path(path):
+    if ".." in path.parts or any(p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+                                 for p in (path, *path.parents)):
+        raise ReleaseError("Unsafe asset path or symbolic link")
 
 
 def require_files(directory, names):
-    if directory.is_symlink() or not directory.is_dir() or {p.name for p in directory.iterdir()} != set(names):
-        raise ReleaseError(f"Unexpected or incomplete asset set: {directory}")
+    safe_path(directory)
+    if not directory.is_dir() or {p.name for p in directory.iterdir()} != set(names):
+        raise ReleaseError("Unexpected or incomplete asset set")
     for name in names:
         require_asset(directory / name)
 
 
 def require_asset(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
-        raise ReleaseError(f"Missing, empty or non-regular installer asset: {path}")
+    safe_path(path)
+    if not path.is_file() or (stat := path.stat()).st_size == 0 or stat.st_nlink != 1:
+        raise ReleaseError("Missing, empty or non-regular installer asset")
+    if (path.name.endswith(".sig") and stat.st_size > 2048
+            or path.name in (LATEST, SUMS) and stat.st_size > 256 * 1024):
+        raise ReleaseError("Oversized updater metadata")
+    # Catch obvious format swaps, including the manually installed (unsigned) DMG.
+    headers = {".exe": b"MZ", ".msi": bytes.fromhex("d0cf11e0a1b11ae1"), ".gz": b"\x1f\x8b\x08", ".dmg": b"koly"}
+    if path.suffix in headers:
+        magic = headers[path.suffix]
+        with path.open("rb") as file:
+            if path.suffix == ".dmg" and stat.st_size > 512:
+                file.seek(-512, os.SEEK_END)
+            if file.read(len(magic)) != magic or (path.suffix == ".dmg" and stat.st_size <= 512):
+                raise ReleaseError("Wrong installer format")
 
 
-def stage(platform, bundle, destination, version):
-    sources = {bundle / template.format(base=f"NAI Local Studio_{version}"): name
-               for template, name in INSTALLERS[platform].items()}
-    for path in sources:
-        require_asset(path)
+def sources(platform, version, signed):
+    names = {template.format(base=f"NAI Local Studio_{version}"): name
+             for template, name in INSTALLERS[platform].items()}
+    if signed:
+        if platform == "macos-arm64":
+            names["macos/NAI Local Studio.app.tar.gz"] = APP
+        names.update({path + ".sig": name + ".sig" for path, name in names.items() if name in UPDATES.values()})
+    return names
+
+
+def stage(platform, bundle, destination, version, *, signed):
+    files = sources(platform, check_version(version), signed)
+    for path in files:
+        require_asset(bundle / path)
+    safe_path(destination)
     destination.mkdir()
-    for path, name in sources.items():
-        shutil.copyfile(path, destination / name)
+    for path, name in files.items():
+        shutil.copyfile(bundle / path, destination / name)
 
 
 def sha256(path):
@@ -159,71 +254,156 @@ def manifest(digests):
     return "".join(f"{digests[name]}  {name}\n" for name in ASSETS).encode("ascii")
 
 
-def assemble(macos, windows, destination):
+def verify_packages(directory, version, pubkey, platform=None):
+    labels = [platform] if platform else INSTALLERS
+    originals = {name: Path(path).name for label in labels
+                 for path, name in sources(label, version, True).items() if name in UPDATES.values()}
+    files, signatures = [], {}
+    for name, original in originals.items():
+        signature = (directory / (name + ".sig")).read_bytes().decode("ascii")
+        files.append({"path": str(directory / name), "original": original, "signature": signature})
+        signatures[name] = signature
+    payload = {"pubkey": pubkey, "version": version, "files": files, "scope": platform or "release"}
+    # Use only native Node crypto. Do not forward the publisher's token or NODE_OPTIONS.
+    result = subprocess.run(["node", Path(__file__).with_name("verify-updater.mjs")],
+                            input=json.dumps(payload).encode(), capture_output=True,
+                            env={k: v for k, v in os.environ.items() if k.upper() in ("PATH", "SYSTEMROOT", "WINDIR")})
+    if result.returncode:
+        raise ReleaseError("Invalid Tauri updater signature, signing key, file name or signed version")
+    return signatures
+
+
+def verified_latest(directory, release):
+    signatures = verify_packages(directory, release.version, release.pubkey)
+    platforms = {target: {"url": f"{RELEASES}/download/v{release.version}/{name}", "signature": signatures[name]}
+                 for target, name in UPDATES.items()}
+    latest = {"version": release.version, "notes": release.notes, "pub_date": release.pub_date, "platforms": platforms}
+    return (json.dumps(latest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def assemble(macos, windows, destination, release):
     inputs = {"macos-arm64": macos, "windows-x64": windows}
     for platform, directory in inputs.items():
-        require_files(directory, INSTALLERS[platform].values())
+        require_files(directory, sources(platform, release.version, True).values())
+    safe_path(destination)
     destination.mkdir()
     for platform, directory in inputs.items():
-        for name in INSTALLERS[platform].values():
+        for name in sources(platform, release.version, True).values():
             shutil.copyfile(directory / name, destination / name)
+    (destination / LATEST).write_bytes(verified_latest(destination, release))
     (destination / SUMS).write_bytes(manifest({name: sha256(destination / name) for name in ASSETS}))
 
 
 def gh(*args):
-    return subprocess.run(["gh", *args], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout
+    return subprocess.run(["gh", *args], check=True, capture_output=True, encoding="utf-8",
+                          env={**os.environ, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1"}).stdout
 
 
-def remote_commit(repo, tag):
-    obj = json.loads(gh("api", f"repos/{repo}/git/ref/tags/{tag}"))["object"]
+def api(path, *args):
+    return json.loads(gh("api", f"repos/{REPO}/{path}", *args), object_pairs_hook=unique_keys)
+
+
+def remote_commit(tag):
+    tag_version(tag)
+    obj = api(f"git/ref/tags/{tag}")["object"]
     seen = set()
-    while SHA.fullmatch(obj["sha"]) and obj["sha"] not in seen:
+    while SHA.fullmatch(obj["sha"]) and obj["sha"] not in seen and len(seen) < 16:
         if obj["type"] == "commit":
             return obj["sha"]
         if obj["type"] != "tag":
             break
         seen.add(obj["sha"])
-        obj = json.loads(gh("api", f"repos/{repo}/git/tags/{obj['sha']}"))["object"]
+        obj = api(f"git/tags/{obj['sha']}")["object"]
     raise ReleaseError("Remote release tag does not resolve to a commit")
 
 
-def releases_for_tag(repo, tag):
-    pages = json.loads(gh("api", f"repos/{repo}/releases?per_page=100", "--paginate", "--slurp"))
-    return [item for page in pages for item in page if item["tag_name"] == tag]
+def require_green_main(commit):
+    if not SHA.fullmatch(commit):
+        raise ReleaseError("Invalid release commit")
+    main = api("git/ref/heads/main")["object"]
+    if main["type"] != "commit" or main["sha"] != commit:
+        raise ReleaseError("Push main separately and wait for CI on this exact commit before tagging")
+    runs = api(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={commit}&per_page=1")["workflow_runs"]
+    if len(runs) != 1:
+        raise ReleaseError("Missing CI run for main")
+    run = runs[0]
+    if (run["head_sha"] != commit or run["head_branch"] != "main" or run["event"] != "push"
+            or run["head_repository"]["full_name"] != REPO or run["path"] != ".github/workflows/ci.yml"
+            or run["status"] != "completed" or run["conclusion"] != "success" or type(run["id"]) is not int):
+        raise ReleaseError("Latest main CI run did not succeed for this commit")
+    response = api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
+    jobs = response["jobs"]
+    expected = {"Verify (macos-15)", "Verify (windows-2025)"}
+    if (response["total_count"] != len(jobs) or len(jobs) != len(expected) or {job["name"] for job in jobs} != expected
+            or any(job["head_sha"] != commit or job["status"] != "completed" or job["conclusion"] != "success"
+                   for job in jobs)):
+        raise ReleaseError("Both macOS and Windows CI jobs must have succeeded")
+
+
+def matching_releases(tag):
+    # Check *all* stable releases, not only GitHub's user-selectable 'latest'.
+    version = tuple(map(int, tag_version(tag).split(".")))
+    pages = api("releases?per_page=100", "--paginate", "--slurp")
+    if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+        raise ReleaseError("Invalid GitHub release listing")
+    matches = []
+    for page in pages:
+        for item in page:
+            if type(item["draft"]) is not bool or type(item["prerelease"]) is not bool:
+                raise ReleaseError("Invalid GitHub release state")
+            if item["tag_name"] == tag:
+                matches.append(item)
+            elif item["draft"] is False and item["prerelease"] is False:
+                other = check_version(item["tag_name"].removeprefix("v"))
+                if tuple(map(int, other.split("."))) >= version:
+                    raise ReleaseError("Refusing to replace latest with an older or equal version")
+    return matches
+
+
+def authorize(commit, tag, *, before_tag=False):
+    if matching_releases(tag):
+        raise ReleaseError("Release or draft already exists; refusing to overwrite it")
+    require_green_main(commit)
+    if not before_tag and remote_commit(tag) != commit:
+        raise ReleaseError("GitHub tag does not point to the installer source commit")
 
 
 def publish(repo, tag, commit, directory):
     tag_version(tag)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or not SHA.fullmatch(commit):
+    if repo != REPO or not SHA.fullmatch(commit):
         raise ReleaseError("Invalid GitHub repository or source commit")
+    release = committed_release(commit, tag)
     names = [*ASSETS, SUMS]
     require_files(directory, names)
     digests = {name: sha256(directory / name) for name in names}
     if (directory / SUMS).read_bytes() != manifest(digests):
-        raise ReleaseError("Installer contents do not match SHA256SUMS")
-    if releases_for_tag(repo, tag):
-        raise ReleaseError("Release or draft already exists; refusing to overwrite it")
-    if remote_commit(repo, tag) != commit:
-        raise ReleaseError("GitHub tag does not point to the installer source commit")
-
-    # gh uploads all four assets to a draft and does not publish it on error.
-    # A failed upload leaves a draft for an operator to inspect; retries never clobber it.
-    url = gh("release", "create", tag, "--repo", repo, "--verify-tag", "--draft", "--generate-notes", "--target", commit,
-             "--title", f"NAI Local Studio {tag}", *(str((directory / name).resolve()) for name in names)).strip()
-    drafts = releases_for_tag(repo, tag)
-    if len(drafts) != 1 or not drafts[0]["draft"] or drafts[0]["html_url"] != url:
-        raise ReleaseError("Could not uniquely identify the newly created draft; refusing to publish")
-    endpoint = f"repos/{repo}/releases/{int(drafts[0]['id'])}"
-    draft = json.loads(gh("api", endpoint))
+        raise ReleaseError("Release contents do not match SHA256SUMS")
+    # Rebuild from the tagged commit, independently verify all three signatures,
+    # and require canonical bytes (also rejects duplicate keys and unknown fields).
+    if (directory / LATEST).read_bytes() != verified_latest(directory, release):
+        raise ReleaseError("Unexpected latest.json; refusing to upload")
+    authorize(commit, tag)
     expected = {(name, (directory / name).stat().st_size, f"sha256:{digests[name]}", "uploaded") for name in names}
+    # Failed uploads intentionally leave a draft for inspection. Never use --clobber.
+    url = gh("release", "create", tag, "--repo", repo, "--verify-tag", "--draft", "--target", commit,
+             "--title", f"NAI Local Studio {tag}", f"--notes={release.notes}",
+             *(str((directory / name).resolve()) for name in names)).strip()
+    drafts = matching_releases(tag)
+    if (len(drafts) != 1 or drafts[0]["draft"] is not True or drafts[0]["html_url"] != url
+            or type(drafts[0]["id"]) is not int or drafts[0]["id"] <= 0):
+        raise ReleaseError("Could not uniquely identify the newly created draft; refusing to publish")
+    endpoint = f"repos/{repo}/releases/{drafts[0]['id']}"
+    draft = api(f"releases/{drafts[0]['id']}")
     actual = [(asset["name"], asset["size"], asset.get("digest"), asset["state"]) for asset in draft["assets"]]
-    if not draft["draft"] or draft["tag_name"] != tag or len(actual) != len(names) or set(actual) != expected:
+    if (draft["id"] != drafts[0]["id"] or draft["draft"] is not True or draft["prerelease"] is not False
+            or draft["tag_name"] != tag or len(actual) != len(names) or set(actual) != expected):
         raise ReleaseError("Draft assets are incomplete or differ from verified installers; refusing to publish")
-    if remote_commit(repo, tag) != commit:
+    if remote_commit(tag) != commit:
         raise ReleaseError("GitHub tag moved while uploading; draft will not be published")
     # Promote by numeric ID, never accidentally edit a different release by tag.
-    result = json.loads(gh("api", "-X", "PATCH", endpoint, "-F", "draft=false"))
-    if result["draft"] or result["tag_name"] != tag:
+    result = json.loads(gh("api", "-X", "PATCH", endpoint, "-F", "draft=false", "-f", "make_latest=true"),
+                        object_pairs_hook=unique_keys)
+    if result["id"] != draft["id"] or result["draft"] is not False or result["tag_name"] != tag:
         raise ReleaseError("GitHub did not confirm publishing the verified draft")
     print(result["html_url"])
 
@@ -234,6 +414,10 @@ def main():
     preflight = tasks.add_parser("preflight")
     preflight.add_argument("commit")
     preflight.add_argument("--tag")
+    pretag = tasks.add_parser("pretag")
+    pretag.add_argument("commit")
+    pretag.add_argument("tag")
+    tasks.add_parser("authorize")
     tasks.add_parser("check")
     staging = tasks.add_parser("stage")
     staging.add_argument("platform", choices=INSTALLERS)
@@ -250,19 +434,29 @@ def main():
             raise ReleaseError("Expected a full Git commit SHA")
         check_sensitive(args.commit)
         if args.tag is not None:
-            committed_version(args.commit, args.tag)
-    elif args.task == "assemble":
-        assemble(args.macos, args.windows, args.destination)
+            committed_release(args.commit, args.tag)
+    elif args.task == "pretag":
+        authorize(args.commit, args.tag, before_tag=True)
     else:
-        commit, tag = checked_out_commit(), event_tag()
-        version = committed_version(commit, tag)
-        if args.task == "check":
-            print(f"Verified v{version} at {commit}")
-        elif args.task == "stage":
-            stage(args.platform, args.bundle, args.destination, version)
+        commit = checked_out_commit()
+        if args.task in ("check", "stage"):
+            tag = push_tag(commit) if os.environ.get("GITHUB_EVENT_NAME") == "push" else None
+            version, key = committed_config(commit, tag)
+            if args.task == "check":
+                print(f"Verified v{version} at {commit}")
+            else:
+                stage(args.platform, args.bundle, args.destination, version, signed=tag is not None)
+                if tag is not None:
+                    verify_packages(args.destination, version, key, args.platform)
+            return
+        tag = push_tag(commit)
+        if args.task == "authorize":
+            check_sensitive(commit)
+            committed_release(commit, tag)
+            authorize(commit, tag)
+        elif args.task == "assemble":
+            assemble(args.macos, args.windows, args.destination, committed_release(commit, tag))
         elif args.task == "publish":
-            if tag is None or os.environ.get("GITHUB_EVENT_NAME") != "push":
-                raise ReleaseError("Only GitHub tag pushes publish releases")
             publish(os.environ["GITHUB_REPOSITORY"], tag, commit, args.directory)
 
 
