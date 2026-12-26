@@ -2,17 +2,36 @@
 
 **NAI Local Studio** 是一款基于 **Tauri v2**（Rust 核心引擎 + React 19 / TypeScript 三栏暗色工作台）构建的跨平台原生桌面客户端，专为 **NovelAI Diffusion V5 与 V4.5** 纯生成与参考条件控制工作流打造。以对齐官方请求协议为目标，内置 **Generation Queue**（生成队列）、**Anlas Guardrail**（Anlas 扣费护栏）、模块化 **Snippets / Character Cards / Wildcards** 预设库、中英双语 Danbooru 标签补全与权重快捷键、无锁定本地 **Archived Image** 无损 PNG 归档与逆向导入，以及 **XY Matrix Sweep**（XY 矩阵对比测绘）。
 
+这是非官方客户端，源码按 [MIT 许可证](LICENSE) 开放。下载和检查更新不需要 GitHub 账号；生成图片需要你自己的 NovelAI 账户和令牌。
+
+[下载最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest) · [更新说明](CHANGELOG.md) · [测试与验证](TESTING.md)
+
 <a id="upgrade"></a>
 
-## 0.2.0 安装与升级（SQLite v1 / v2 → v3）
+## 安装与升级
 
-登录获授权的 GitHub 账号，从[私有 Release](https://github.com/cyhmforever-star/nai-local-studio/releases/tag/v0.2.0) 获取安装包及同版 `SHA256SUMS`。本次**没有自动更新**。请先阅读[更新说明](CHANGELOG.md)，按下面的顺序手动升级。
+**从 0.2.0 或更早版本升级？** 旧版没有更新入口，需要先手动安装一次 [0.3.0](https://github.com/cyhmforever-star/nai-local-studio/releases/tag/v0.3.0) 或更高版本。此后可在应用内更新。
+
+| 平台 | 首次安装或手动升级 |
+| --- | --- |
+| macOS · Apple Silicon | 下载 [DMG](https://github.com/cyhmforever-star/nai-local-studio/releases/latest/download/nai-local-studio-macos-arm64.dmg)，将应用拖到「应用程序」，不要直接从磁盘映像运行。 |
+| Windows · x64 | 下载 [EXE](https://github.com/cyhmforever-star/nai-local-studio/releases/latest/download/nai-local-studio-windows-x64-setup.exe) 或 [MSI](https://github.com/cyhmforever-star/nai-local-studio/releases/latest/download/nai-local-studio-windows-x64.msi)，二选一。已有安装请沿用原格式。 |
+
+### 应用内一键更新（0.3.0 起）
+
+1. 打开右上角 **令牌与设置 → 检查更新**，查看当前版本、新版本和更新说明。只有你主动检查才会访问 GitHub；检查不需要 NovelAI 令牌，也不会发起生成请求。
+2. 保存未完成的编辑，备份重要数据，等待正在生成或排队的任务结束。更新不会代你取消、重发或恢复任务。对结果不明的任务，先核对账户与已收到的图片。
+3. 选择 **一键更新**。应用显示下载进度，校验安装包的 Ed25519 签名及其签署的版本号，验证通过后安装并重启。Windows 使用对应的安装程序；遇到系统权限提示，请先确认来源。重启后可在设置中核对版本。
+
+离线或无法访问 GitHub 时，可以继续使用本地功能，稍后重试或手动下载。若签名或版本校验失败，请停止安装，不要绕过验证。浏览器预览不会检查、安装或重启桌面应用。
+
+### 备份与手动安装
 
 1. **先退出所有实例并备份。** 复制整个应用数据目录，包括 `studio.sqlite`、默认 `archive/`、可能存在的 `studio.sqlite.archive-recovery/` 和数据库旁文件。若自选过归档目录，另行备份该目录；仅备份 PNG 不能恢复队列、预设和全部缓存。备份中可能有私人图片、提示词和参考素材，请妥善保存。系统凭据库中的令牌不在此备份内。
    - macOS：`~/Library/Application Support/com.cyhm.nai-desktop-studio/`
    - Windows：`%APPDATA%\com.cyhm.nai-desktop-studio\`
 2. **核对 SHA-256，再安装。** Apple Silicon 选 `nai-local-studio-macos-arm64.dmg`；Windows x64 在 `nai-local-studio-windows-x64-setup.exe` 与 `nai-local-studio-windows-x64.msi` 中选一种，升级时优先沿用原安装方式。在下载目录运行 `shasum -a 256 nai-local-studio-macos-arm64.dmg` 或 PowerShell `Get-FileHash .\nai-local-studio-windows-x64-setup.exe -Algorithm SHA256`（MSI 请换文件名），与清单对应行比较。校验和不等于发行者签名：macOS 未使用 Developer ID 或公证，Windows 未配置 Authenticode。若来源、校验和或系统策略有疑问，请停止安装，不要关闭系统防护。
-3. **首次启动自动迁移，不重写 PNG。** 在「令牌与设置」查看版本。v3 保留旧索引并新增恢复记录。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。要回退，先退出程序并另存升级后的新图，再恢复旧程序和配套的整份旧备份，不要用旧程序打开已迁移的库。
+3. **首次启动自动迁移，不重写 PNG。** 0.3.0 沿用 0.2.0 的 SQLite v3；更早的 v1 / v2 会自动迁移。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。要回退，先退出程序并另存升级后的新图，再恢复旧程序和配套的整份旧备份，不要用旧程序打开已迁移的库。
 4. **核对图库和暂停任务。** 图库拒绝读取或删除已检测到替换、为符号链接或超过 128 MiB 的文件。用 Finder 或资源管理器核对后，必要时选「仅移出索引」并重新扫描。未发任务可能处于暂停状态；`MaybeProcessed` 表示服务端可能已经扣费，先检查余额与收图情况。标有「仅重试本地归档」或「仅重试本地拼图」的操作不会重新请求生成。
 
 ---
@@ -119,6 +138,9 @@ flowchart LR
 4. **最小权限 Tauri v2 Capabilities 与严格 CSP**
    - `src-tauri/capabilities/default.json` 仅授予主窗口 `core:event:allow-listen`、`core:event:allow-unlisten` 与 `dialog:allow-open`，不暴露任意 Shell 或未授权文件系统写入接口。
    - `src-tauri/tauri.conf.json` 配置严格 CSP（`default-src 'self'; script-src 'self'; img-src 'self' data: blob:; object-src 'none'`），阻断任何远程脚本注入。
+5. **更新信任边界**
+   - Rust 从[公开更新清单](https://github.com/cyhmforever-star/nai-local-studio/releases/latest/download/latest.json)获取版本、说明及平台下载地址；WebView 不直接访问 GitHub。GitHub 会收到正常下载请求所需的网络信息，不会收到你的 NovelAI 令牌、提示词或图片。
+   - 公钥内置于应用。更新包的签名绑定版本号，不能把旧包改个版本重新推送。`latest.json` 本身不是签名文件；签名校验针对实际安装的包，不替代 Apple 公证或 Windows Authenticode。
 
 ---
 
@@ -148,29 +170,35 @@ python3 -B scripts/test_release.py
 pnpm build
 (cd src-tauri && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings)
 
-# 5. 构建本地 macOS 原生生产安装包 (.app 与 .dmg)
-#    (在无 GUI / 后台终端或未授予 Finder 自动化权限时附加 CI=true 以跳过 DMG Finder AppleScript 排版)
-CI=true pnpm tauri build --ci
+# 5. 构建自己的 macOS 应用和 DMG（不生成官方签名更新包，不需要私钥）
+# CI=true 跳过 Finder AppleScript 排版。不要把签名密钥写到工程目录。
+CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
 ```
 
 构建完成后，macOS 原生安装包输出路径为：
 - 应用包：`src-tauri/target/release/bundle/macos/NAI Local Studio.app`
-- 磁盘映像：`src-tauri/target/release/bundle/dmg/NAI Local Studio_0.2.0_aarch64.dmg`
+- 磁盘映像：`src-tauri/target/release/bundle/dmg/NAI Local Studio_0.3.0_aarch64.dmg`
 
 ---
 
-## 6. 一键云端构建 Windows `.exe` / `.msi` 安装包（GitHub Actions）
+## 6. 跨平台构建与发布（GitHub Actions）
 
 本项目内置两套跨平台 GitHub Actions 工作流：
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：向 `main`、`feat/**` 推送或提出 PR 时，在 `macos-15` 和 `windows-2025` 上分别执行发布脚本回归、前端测试与构建、Rust 格式化检查、Clippy 与测试（零付费 API 调用）。
-- [`.github/workflows/release.yml`](.github/workflows/release.yml)：支持 **`workflow_dispatch` 手动一键触发**（无需打 Tag 即可立即在云端编译安装包）以及 **`v*` Tag 推送自动发布 GitHub Release**：
-  - `windows-2025`（`x86_64-pc-windows-msvc`）：原生编译 **NSIS 安装程序 (`*-setup.exe`)** 与 **WiX 安装包 (`*.msi`)**。
-  - `macos-15`（`aarch64-apple-darwin`）：原生编译 **macOS `.app` 与 `.dmg`**，仅分发 DMG。
-  - 先检查 DMG 内的版本、架构和应用资源签名，以及 Windows 安装包版本和 MSI 架构。标签发布还会核对标签、提交、四处版本号与三个安装包，并在草稿中核对附件名、大小和 SHA-256 后才正式发布。已有 Release 或同名草稿不会自动覆盖。
+- [`.github/workflows/release.yml`](.github/workflows/release.yml)：手动触发只构建常规安装包，不发布更新。正式版使用与 `main` 上已验证提交对应的稳定标签 `vX.Y.Z`，在两个原生运行器上构建。
+  - `windows-2025`（`x86_64-pc-windows-msvc`）：NSIS EXE、WiX MSI 及各自的更新签名。Tauri 按安装类型选择包，默认的 `windows-x86_64` 条目使用 EXE。
+  - `macos-15`（`aarch64-apple-darwin`）：供用户安装的 DMG，以及 `darwin-aarch64` 更新使用的 `.app.tar.gz` 和 `.sig`。
+  - 汇总任务校验版本、安装包和签名，生成 Tauri v2 `latest.json` 及覆盖其他附件的 `SHA256SUMS`。所有附件先上传到同一草稿，核对名称、大小、SHA-256 与标签提交后再公开。不会自动覆盖已有 Release 或同名草稿。
+
+### 维护者与分支项目
+
+官方发布使用 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，有密码时另设 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥只应离线保管并备份到安全位置，不能放进仓库、构建产物、日志或 `VITE_*` 环境变量。遗失私钥后，已安装的客户端无法信任一把新密钥，需要用户手动安装带新公钥的版本。
+
+独立分发的 fork 应使用自己的仓库地址、更新清单、密钥对和发布校验规则，不能沿用官方更新通道。参阅 [Tauri 更新签名文档](https://v2.tauri.app/plugin/updater/)。
 
 ### 一步触发云端 Windows 安装包构建
 
-确保 `origin` 指向预期私库、GitHub CLI 已登录且有权限，再使用 [scripts/publish-github.sh](scripts/publish-github.sh)。脚本以指定分支的**已提交 SHA** 为准，不会打包未提交内容。
+维护者先确认 `origin` 指向官方仓库、GitHub CLI 已登录且有权限，再使用 [scripts/publish-github.sh](scripts/publish-github.sh)。脚本以指定分支的**已提交 SHA** 为准，不会打包未提交内容。
 
 ```bash
 # 先使用 --dry-run 离线预览将执行的检查与命令
@@ -179,9 +207,10 @@ CI=true pnpm tauri build --ci
 # 推送 main 分支并立即触发云端 Windows (.exe/.msi) + macOS (.dmg) 打包工作流
 ./scripts/publish-github.sh --trigger-release
 
-# 正式发布示例：先确认 main 与远端一致且该提交双平台 CI 通过；标签必须尚未使用
-./scripts/publish-github.sh --dry-run --branch main --tag v0.2.0
-./scripts/publish-github.sh --branch main --tag v0.2.0
+# 正式发布：先确认 main 与远端一致且该提交双平台 CI 通过；只使用未发布的新版本号
+tag="v$(node -p "require('./package.json').version")"
+./scripts/publish-github.sh --dry-run --branch main --tag "$tag"
+./scripts/publish-github.sh --branch main --tag "$tag"
 ```
 
 也可以直接在终端通过 `gh` 手动触发并下载构建产物：
@@ -195,4 +224,8 @@ gh run list --workflow=release.yml --limit 3
 gh run download <run-id> -n nai-local-studio-windows-x64-installers
 ```
 
-> 手动运行只产生 Actions 构建产物，不会向设备推送更新。私库下载依赖 GitHub 权限，客户端不内置 GitHub 凭据。系统签名、公证与安全自动更新尚未接入。实测范围和复现步骤见 [TESTING.md](TESTING.md)。
+实测范围和复现步骤见 [TESTING.md](TESTING.md)。
+
+## 7. 开源许可
+
+项目代码按 [MIT](LICENSE) 许可分发。内置标签数据保留[原始许可和署名](src-tauri/src/data/LICENSE-tags.txt)。第三方依赖、商标和 NovelAI 服务分别适用其自身许可或使用条款。请勿在公开问题或日志中附上真实令牌、个人数据库或包含私密元数据的原图。

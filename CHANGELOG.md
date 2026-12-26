@@ -1,5 +1,14 @@
 # NAI Local Studio 更新说明
 
+## 0.3.0 · 2026-12-26
+
+从 0.2.0 或更早版本升级时，请先退出应用、备份数据，再手动安装本版。0.3.0 沿用 SQLite v3，无需重新导入图库。
+
+- 在「令牌与设置」中检查更新、查看版本和更新说明。确认后可一键下载、验签、安装并重启。不会在后台静默安装。
+- 正在生成或排队时会阻止安装。请先保存编辑，等待队列空闲；断网时可稍后重试。检查更新无需 NovelAI 令牌，不消耗 Anlas。
+- 公开发布 macOS Apple Silicon 和 Windows x64 安装包，附带版本绑定的 Ed25519 更新签名、latest.json 和 SHA256SUMS。更新签名不等于 Apple 公证或 Windows Authenticode。
+- 项目采用 MIT 许可证，增加公开下载、手动升级和版本验证指南。
+
 ## 0.2.0 · 2026-12-26
 
 ### 升级前
@@ -22,4 +31,4 @@
 
 - macOS Apple Silicon：DMG，应用带 ad-hoc 资源签名，未使用 Developer ID 或 Apple 公证。
 - Windows x64：NSIS EXE 或 WiX MSI，任选其一，未配置 Authenticode。
-- 通过私有 GitHub Release 手动下载并核对 `SHA256SUMS`，不自动安装或更新设备。安装后可在「令牌与设置」确认版本。校验和用于核对文件完整性，不能代替发行者签名。
+- 通过 [GitHub Release](https://github.com/cyhmforever-star/nai-local-studio/releases/tag/v0.2.0) 手动下载并核对 `SHA256SUMS`。0.2.0 不含应用内更新功能；安装后可在「令牌与设置」确认版本。校验和用于核对文件完整性，不能代替发行者签名。
