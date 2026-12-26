@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS queue_archive_samples (
     png BLOB NOT NULL,
     PRIMARY KEY (item_id, ordinal)
 );
+CREATE TABLE IF NOT EXISTS xy_sweeps (
+    id TEXT PRIMARY KEY NOT NULL,
+    sweep_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS archived_images (
     id TEXT PRIMARY KEY NOT NULL,
     path TEXT NOT NULL UNIQUE,

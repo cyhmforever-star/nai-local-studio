@@ -309,7 +309,8 @@ fn exact_schema_tables_and_non_secret_settings_survive_restarts() {
             "snippets",
             "vibe_cache",
             "vibe_encode_reservations",
-            "wildcards"
+            "wildcards",
+            "xy_sweeps"
         ]
     );
     let (core, _, _) = setup(db);

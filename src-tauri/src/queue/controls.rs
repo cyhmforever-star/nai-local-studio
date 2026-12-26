@@ -2,7 +2,7 @@
 //! held over network I/O, and a running request stays non-removable until settled.
 use super::{
     archive_recovery::{self, ArchiveJob, RECEIVED, UNAVAILABLE},
-    store, GenerationQueue, QueueState,
+    store, sweeps, GenerationQueue,
 };
 use crate::{
     domain::{QueueItem, QueueStatus},
@@ -27,19 +27,6 @@ impl GenerationQueue {
             core.event_sink().emit_queue(items);
         }
         result
-    }
-}
-
-impl QueueState {
-    fn prune_sweeps(&mut self, items: &[QueueItem]) {
-        // Once a required, unfinished cell has been removed the grid cannot finish.
-        self.sweeps.retain(|_, sweep| {
-            sweep
-                .item_ids
-                .iter()
-                .zip(&sweep.cell_pngs)
-                .all(|(id, png)| png.is_some() || items.iter().any(|item| item.id == *id))
-        });
     }
 }
 
@@ -84,6 +71,10 @@ impl StudioCore {
                     item.status = QueueStatus::MaybeProcessed;
                     item.error = Some(UNAVAILABLE.into());
                 }
+                None if sweeps::has_archived_cell(item) => {
+                    item.status = QueueStatus::Pending;
+                    item.error = None;
+                }
                 None if !item.archived_image_ids.is_empty() => {
                     item.status = QueueStatus::MaybeProcessed;
                     item.error = Some(UNAVAILABLE.into());
@@ -96,8 +87,8 @@ impl StudioCore {
             let prices = self.authorize_batch(&recipes, allow_paid_spend_token.as_deref())?;
             for (item, price) in network.into_iter().zip(prices) {
                 item.status = QueueStatus::Pending;
-                item.estimated_anlas = price;
                 item.error = None;
+                item.estimated_anlas = price;
             }
         }
         store::update_queue_items(self.db(), runnable.into_iter().map(|i| &*i))?;
@@ -153,6 +144,7 @@ impl StudioCore {
                 item.status = QueueStatus::Pending;
             }
             Some(_) => return Err(StudioError::MaybeProcessed(UNAVAILABLE.into())),
+            None if sweeps::has_archived_cell(&item) => item.status = state.initial_status(),
             None if !item.archived_image_ids.is_empty() => {
                 return Err(StudioError::MaybeProcessed(UNAVAILABLE.into()));
             }
@@ -174,7 +166,7 @@ impl StudioCore {
     }
 
     pub fn remove_queue_item(&self, id: &str) -> StudioResult<Vec<QueueItem>> {
-        let mut state = self.queue().state.lock();
+        let state = self.queue().state.lock();
         if self.queue_item(id)?.status == QueueStatus::Running {
             return Err(StudioError::Validation(
                 "Wait for the running request to settle before removing it".into(),
@@ -184,7 +176,6 @@ impl StudioCore {
             return Err(StudioError::Validation(RECEIVED.into()));
         }
         let items = self.list_queue()?;
-        state.prune_sweeps(&items);
         drop(state);
         self.event_sink().emit_queue(items.clone());
         Ok(items)
@@ -199,10 +190,9 @@ impl StudioCore {
     }
 
     pub fn clear_finished_queue(&self) -> StudioResult<Vec<QueueItem>> {
-        let mut state = self.queue().state.lock();
+        let state = self.queue().state.lock();
         store::clear_finished_queue_items(self.db())?;
         let items = self.list_queue()?;
-        state.prune_sweeps(&items);
         drop(state);
         self.event_sink().emit_queue(items.clone());
         Ok(items)

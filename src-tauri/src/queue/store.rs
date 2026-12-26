@@ -1,4 +1,5 @@
 use super::archive_recovery::{RECEIVED, UNAVAILABLE};
+use super::sweeps::{self, SweepContext};
 use crate::{
     db::StudioDb,
     domain::{QueueItem, QueueStatus},
@@ -72,11 +73,22 @@ pub(super) fn next_pending_archive(db: &StudioDb) -> StudioResult<Option<QueueIt
 }
 
 pub fn insert_queue_items(db: &StudioDb, items: &[QueueItem]) -> StudioResult<()> {
+    insert_queue_items_with_sweep(db, items, None)
+}
+
+pub(super) fn insert_queue_items_with_sweep(
+    db: &StudioDb,
+    items: &[QueueItem],
+    sweep: Option<&SweepContext>,
+) -> StudioResult<()> {
     if items.is_empty() {
         return Ok(());
     }
     let mut conn = db.connection();
     let tx = conn.transaction()?;
+    if let Some(sweep) = sweep {
+        sweeps::insert(&tx, sweep)?;
+    }
     {
         let mut stmt = tx.prepare(
             "INSERT INTO queue_items (id, status, item_json, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -124,7 +136,7 @@ pub(crate) fn update_queue_items<'a>(
     Ok(())
 }
 
-fn write_items<'a>(
+pub(super) fn write_items<'a>(
     tx: &rusqlite::Transaction<'_>,
     items: impl IntoIterator<Item = &'a QueueItem>,
 ) -> StudioResult<()> {
@@ -134,25 +146,38 @@ fn write_items<'a>(
         if stmt.execute(params![status_str(item.status), json, item.id])? == 0 {
             return Err(StudioError::NotFound("Queue item".into()));
         }
+        sweeps::release_completed(tx, item)?;
     }
     Ok(())
 }
 
 pub fn remove_queue_item(db: &StudioDb, id: &str) -> StudioResult<bool> {
-    let deleted = db.connection().execute(
+    let mut conn = db.connection();
+    let tx = conn.transaction()?;
+    let deleted = tx.execute(
         "DELETE FROM queue_items WHERE id=?1 AND NOT EXISTS (
                  SELECT 1 FROM queue_archive_jobs WHERE item_id=?1 AND received_count > 0)",
         [id],
     )?;
+    if deleted > 0 {
+        sweeps::prune_abandoned(&tx)?;
+    }
+    tx.commit()?;
     Ok(deleted > 0)
 }
 
 pub fn clear_finished_queue_items(db: &StudioDb) -> StudioResult<usize> {
-    let deleted = db.connection().execute(
+    let mut conn = db.connection();
+    let tx = conn.transaction()?;
+    let deleted = tx.execute(
         "DELETE FROM queue_items WHERE status IN ('Completed', 'Failed', 'Cancelled')
          AND NOT EXISTS (SELECT 1 FROM queue_archive_jobs WHERE item_id=queue_items.id AND received_count > 0)",
         [],
     )?;
+    if deleted > 0 {
+        sweeps::prune_abandoned(&tx)?;
+    }
+    tx.commit()?;
     Ok(deleted)
 }
 
@@ -197,9 +222,21 @@ pub fn recover_interrupted_items(db: &StudioDb) -> StudioResult<Vec<QueueItem>> 
         let mut list = Vec::new();
         while let Some(row) = rows.next()? {
             let mut item = parse_item(&row.get::<_, String>(0)?)?;
-            if row.get::<_, bool>(1)? {
+            let staged = row.get::<_, bool>(1)?;
+            let received = row.get::<_, Option<usize>>(2)?;
+            if (!staged || received == Some(item.archived_image_ids.len()))
+                && sweeps::recover_archived_cell(&tx, &mut item)?
+            {
+                tx.execute(
+                    "DELETE FROM queue_archive_jobs WHERE item_id=?1",
+                    [&item.id],
+                )?;
+                list.push(item);
+                continue;
+            }
+            if staged {
                 item.status = QueueStatus::MaybeProcessed;
-                item.error = Some(if row.get::<_, Option<usize>>(2)?.is_some_and(|n| n > 0) {
+                item.error = Some(if received.is_some_and(|n| n > 0) {
                     RECEIVED.into()
                 } else {
                     UNAVAILABLE.into()

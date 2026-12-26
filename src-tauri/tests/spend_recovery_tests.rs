@@ -349,7 +349,7 @@ fn v0_v1_v2_migrate_to_v3_without_resetting_settings_or_existing_fingerprints() 
         db.connection()
             .execute_batch(
                 "DROP TABLE queue_archive_samples; DROP TABLE queue_archive_jobs;
-             DROP TABLE vibe_encode_reservations;",
+             DROP TABLE vibe_encode_reservations; DROP TABLE xy_sweeps;",
             )
             .unwrap();
         if version == 1 {
@@ -375,6 +375,7 @@ fn v0_v1_v2_migrate_to_v3_without_resetting_settings_or_existing_fingerprints() 
                 "vibe_encode_reservations",
                 "queue_archive_jobs",
                 "queue_archive_samples",
+                "xy_sweeps",
             ] {
                 assert_eq!(
                     conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row

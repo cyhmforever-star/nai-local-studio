@@ -1,6 +1,7 @@
 //! Seed-locked matrix expansion and comparison sheet composition.
 mod grid;
 pub use grid::compose_xy_grid_png;
+pub(crate) use grid::{encode_archival_grid, render_xy_grid};
 
 use crate::{
     db::StudioDb,

@@ -2,7 +2,7 @@
 //! 429 may be retried; in particular, a lost paid Vibe response stops dependents.
 use super::{
     archive_recovery::{self, ArchiveJob, RECEIVED, UNAVAILABLE},
-    store, CompletedSweep, GenerationQueue, QueueState,
+    store, sweeps, GenerationQueue, QueueState, SweepContext,
 };
 use crate::{
     archive::{archive_png_as, read_indexed_png},
@@ -12,7 +12,7 @@ use crate::{
     protocol::request::prepare_generation_request,
     studio::StudioCore,
     vibe::encode_or_get_cached_vibe,
-    xy::compose_xy_grid_png,
+    xy::{encode_archival_grid, render_xy_grid},
     StudioError, StudioResult,
 };
 use rand::{rngs::StdRng, SeedableRng};
@@ -103,8 +103,13 @@ impl Worker {
             let core = &self.core;
             core.event_sink().emit_queue(core.list_queue()?);
             let job = archive_recovery::lookup(core.db(), &item.id)?;
-            let local_only = job.is_some();
-            let result = execute(core, &mut item, scope, job).await;
+            let local_grid_retry = job.is_none() && sweeps::has_archived_cell(&item);
+            let local_only = job.is_some() || local_grid_retry;
+            let result = if local_grid_retry {
+                finish_xy_cell(core, None, &item).map(|()| false)
+            } else {
+                execute(core, &mut item, scope, job).await
+            };
             let pause = match result {
                 Ok(pause_remaining) => {
                     item.status = QueueStatus::Completed;
@@ -118,7 +123,11 @@ impl Worker {
             };
             let items = {
                 let mut state = core.queue().state.lock();
-                if item.status == QueueStatus::Completed {
+                // A failed grid still has all of its original PNGs on disk. An
+                // incomplete sample archive is MaybeProcessed and must stay staged.
+                if item.status == QueueStatus::Completed
+                    || (item.status == QueueStatus::Failed && sweeps::has_archived_cell(&item))
+                {
                     store::finish_archived_item(core.db(), &item)?;
                 } else {
                     store::update_queue_item(core.db(), &item)?;
@@ -404,33 +413,56 @@ async fn execute(
     if wrong_count {
         item.error = Some("返回图片数量与请求不符，已保留收到的全部图片。请核对余额。".into());
     }
-    if let (Some(sweep_id), Some(image_id)) =
-        (item.sweep_id.as_deref(), item.archived_image_ids.first())
-    {
-        let grid = (|| -> StudioResult<()> {
-            let png = read_indexed_png(core.db(), image_id)?;
-            if let Some(done) = core.queue().record_sweep_cell(sweep_id, &item.id, png) {
-                let dir = dir.map_or_else(|| core.writable_archive_dir(), Ok)?;
-                archive_grid(core, &dir, done)?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = grid {
-            item.error = Some(format!("单图已保存，XY 拼图失败：{err}"));
-        }
-    }
+    finish_xy_cell(core, dir.as_deref(), item)?;
     Ok(wrong_count)
 }
 
-fn archive_grid(core: &StudioCore, dir: &Path, done: CompletedSweep) -> StudioResult<()> {
-    let png = compose_xy_grid_png(
-        done.cols,
-        done.rows,
+/// Also called after a locally retried cell archive succeeds. Never use a
+/// gateway response as a grid input: only indexed, verifiable PNGs belong here.
+fn finish_xy_cell(core: &StudioCore, dir: Option<&Path>, item: &QueueItem) -> Result<(), Failure> {
+    if let (Some(_), Some(archive_id)) = (&item.sweep_id, item.archived_image_ids.first()) {
+        if let Some(done) =
+            sweeps::record_cell(core.db(), item, archive_id).map_err(grid_failure)?
+        {
+            if done.grid_archive_id.is_none() {
+                let local_dir;
+                let dir = match dir {
+                    Some(dir) => dir,
+                    None => {
+                        local_dir = core.writable_archive_dir().map_err(grid_failure)?;
+                        &local_dir
+                    }
+                };
+                archive_grid(core, dir, done).map_err(grid_failure)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn grid_failure(err: StudioError) -> Failure {
+    Failure {
+        status: QueueStatus::Failed,
+        message: Some(format!("单图已保存，XY 拼图失败；重试只在本地合成：{err}")),
+        pause_remaining: matches!(err, StudioError::Database),
+    }
+}
+
+fn archive_grid(core: &StudioCore, dir: &Path, done: SweepContext) -> StudioResult<()> {
+    let canvas = render_xy_grid(
+        (done.cols, done.rows),
         &done.x_title,
         done.y_title.as_deref(),
         &done.x_labels,
         &done.y_labels,
-        &done.cell_pngs,
+        |index| {
+            let id = done
+                .cells
+                .get(index)
+                .and_then(|cell| cell.archived_image_id.as_deref())
+                .ok_or(StudioError::Database)?;
+            read_indexed_png(core.db(), id)
+        },
     )?;
     let prompt = if done.base_recipe.prompt.trim().is_empty() {
         "xy-grid".to_owned()
@@ -443,6 +475,7 @@ fn archive_grid(core: &StudioCore, dir: &Path, done: CompletedSweep) -> StudioRe
         seed: done.seed,
         characters: done.base_recipe.characters.clone(),
     };
+    let png = encode_archival_grid(canvas, &done.base_recipe, &resolved)?;
     let grid = archive_png_as(
         core.db(),
         dir,
@@ -452,6 +485,7 @@ fn archive_grid(core: &StudioCore, dir: &Path, done: CompletedSweep) -> StudioRe
         done.base_recipe.model,
         None,
     )?;
+    sweeps::record_grid(core.db(), done, &grid.id)?;
     core.event_sink().emit_archive_indexed(grid);
     Ok(())
 }
