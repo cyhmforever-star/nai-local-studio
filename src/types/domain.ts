@@ -209,6 +209,7 @@ export interface QueueItem {
 export type QueueRow = QueueItem | (Omit<QueueItem, 'recipe' | 'resolved'> & {
   model: ModelId
   prompt: string
+  localRetryOnly?: boolean
 })
 
 export type XyParameter =

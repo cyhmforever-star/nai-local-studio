@@ -105,7 +105,8 @@ export function QueuePanel({
       ) : (
         <ul className="queue-list">
           {queue.map((item) => {
-            const meta = statusMeta(item.status)
+            const localRetry = 'localRetryOnly' in item && item.localRetryOnly
+            const meta = localRetry ? { label: '待本地恢复', tone: 'amber' } : statusMeta(item.status)
             return (
               <li
                 key={item.id}
@@ -126,7 +127,7 @@ export function QueuePanel({
                   </span>
                   {item.sweepId && <span className="meta-pill">XY 矩阵</span>}
                   <span className="mono-readout queue-cost">
-                    {item.estimatedAnlas} Anlas
+                    {localRetry ? '重试不扣费' : `${item.estimatedAnlas} Anlas`}
                   </span>
                 </div>
 
@@ -138,22 +139,22 @@ export function QueuePanel({
                   <div className="inline-banner amber" role="alert">
                     <AlertTriangle />
                     <div className="maybe-processed-body">
-                      <strong>请求可能已扣费，已禁止自动重试</strong>
+                      <strong>{localRetry ? '已收到图片，不会重新生成' : '请求可能已扣费，已禁止自动重试'}</strong>
                       {item.error && <p>{item.error}</p>}
                       <div className="maybe-actions">
-                        <button
+                        {!localRetry && <button
                           type="button"
                           className="chip-btn"
                           onClick={onRefreshAccount}
                         >
                           <RefreshCw /> 核对账户余额
-                        </button>
+                        </button>}
                         <button
                           type="button"
                           className="chip-btn active"
                           onClick={() => onRetryItem(item.id)}
                         >
-                          <RotateCcw /> 确认手动重试
+                          <RotateCcw /> {localRetry ? '仅重试本地归档' : '确认手动重试'}
                         </button>
                       </div>
                     </div>
@@ -180,10 +181,10 @@ export function QueuePanel({
                       className="chip-btn"
                       onClick={() => onRetryItem(item.id)}
                     >
-                      <RotateCcw /> 重试
+                      <RotateCcw /> {localRetry ? '仅重试本地拼图' : '重试'}
                     </button>
                   )}
-                  {item.status !== 'Running' && (
+                  {item.status !== 'Running' && !localRetry && (
                     <button
                       type="button"
                       className="icon-btn-sm danger-icon"

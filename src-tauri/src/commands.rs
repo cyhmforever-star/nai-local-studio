@@ -11,13 +11,14 @@ use crate::{
     queue::StudioEventSink,
     studio::StudioCore,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Keep original conditioning images, masks and encoded vectors on the native side.
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueSummary {
     id: String,
+    local_retry_only: bool,
     model: ModelId,
     prompt: String,
     status: QueueStatus,
@@ -28,10 +29,21 @@ pub struct QueueSummary {
     created_at: i64,
 }
 
-fn summarize_queue(items: Vec<QueueItem>) -> Vec<QueueSummary> {
+fn summarize_queue(core: Option<&StudioCore>, items: Vec<QueueItem>) -> Vec<QueueSummary> {
     items
         .into_iter()
         .map(|item| QueueSummary {
+            // This is display information, not authority to send. Retry checks
+            // durable state again under the queue lock, regardless of the UI.
+            local_retry_only: match item.status {
+                QueueStatus::MaybeProcessed => core.is_some_and(|core| {
+                    core.queue_item_has_staged_images(&item.id).unwrap_or(false)
+                }),
+                QueueStatus::Failed => {
+                    item.sweep_id.is_some() && !item.archived_image_ids.is_empty()
+                }
+                _ => false,
+            },
             id: item.id,
             model: GenerationPlan::new(&item.recipe).map_or(item.recipe.model, |plan| plan.model),
             prompt: item
@@ -68,21 +80,24 @@ pub struct TauriEventSink {
 #[cfg(test)]
 #[test]
 fn queue_payload_is_a_bounded_display_projection() {
-    let items = summarize_queue(vec![QueueItem {
-        id: "q".into(),
-        recipe: GenerationRecipe {
-            prompt: "画".repeat(2048),
-            negative_prompt: "private".repeat(2048),
-            ..Default::default()
-        },
-        status: QueueStatus::Pending,
-        resolved: None,
-        estimated_anlas: 4,
-        error: None,
-        sweep_id: None,
-        archived_image_ids: vec![],
-        created_at: 1,
-    }]);
+    let items = summarize_queue(
+        None,
+        vec![QueueItem {
+            id: "q".into(),
+            recipe: GenerationRecipe {
+                prompt: "画".repeat(2048),
+                negative_prompt: "private".repeat(2048),
+                ..Default::default()
+            },
+            status: QueueStatus::Pending,
+            resolved: None,
+            estimated_anlas: 4,
+            error: None,
+            sweep_id: None,
+            archived_image_ids: vec![],
+            created_at: 1,
+        }],
+    );
     let json = serde_json::to_string(&items).unwrap();
     assert!(json.len() < 1024);
     assert!(!json.contains("recipe") && !json.contains("private"));
@@ -105,7 +120,10 @@ impl StudioEventSink for TauriEventSink {
     }
 
     fn emit_queue(&self, items: Vec<QueueItem>) {
-        let _ = self.app.emit("QueueUpdated", summarize_queue(items));
+        let core = self.app.try_state::<StudioCore>();
+        let _ = self
+            .app
+            .emit("QueueUpdated", summarize_queue(core.as_deref(), items));
     }
 
     fn emit_guardrail(&self, estimate: CostEstimate) {
@@ -186,7 +204,7 @@ pub fn enqueue_generation(
     allow_paid_spend_token: Option<String>,
 ) -> Result<Vec<QueueSummary>, StudioError> {
     core.enqueue_generation(recipe, count, allow_paid_spend_token)
-        .map(summarize_queue)
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 #[tauri::command(async)]
@@ -196,17 +214,19 @@ pub fn enqueue_xy_sweep(
     allow_paid_spend_token: Option<String>,
 ) -> Result<Vec<QueueSummary>, StudioError> {
     core.enqueue_xy_sweep(spec, allow_paid_spend_token)
-        .map(summarize_queue)
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 #[tauri::command(async)]
 pub fn list_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueSummary>, StudioError> {
-    core.list_queue().map(summarize_queue)
+    core.list_queue()
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 #[tauri::command(async)]
 pub fn pause_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueSummary>, StudioError> {
-    core.pause_queue().map(summarize_queue)
+    core.pause_queue()
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 #[tauri::command(async)]
@@ -215,7 +235,7 @@ pub fn resume_queue(
     allow_paid_spend_token: Option<String>,
 ) -> Result<Vec<QueueSummary>, StudioError> {
     core.resume_queue(allow_paid_spend_token)
-        .map(summarize_queue)
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 #[tauri::command(async)]
@@ -223,7 +243,8 @@ pub fn cancel_queue_item(
     core: State<'_, StudioCore>,
     id: String,
 ) -> Result<Vec<QueueSummary>, StudioError> {
-    core.cancel_queue_item(&id).map(summarize_queue)
+    core.cancel_queue_item(&id)
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 #[tauri::command(async)]
@@ -233,7 +254,7 @@ pub fn retry_queue_item(
     allow_paid_spend_token: Option<String>,
 ) -> Result<Vec<QueueSummary>, StudioError> {
     core.retry_queue_item(&id, allow_paid_spend_token)
-        .map(summarize_queue)
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 #[tauri::command(async)]
@@ -241,12 +262,14 @@ pub fn remove_queue_item(
     core: State<'_, StudioCore>,
     id: String,
 ) -> Result<Vec<QueueSummary>, StudioError> {
-    core.remove_queue_item(&id).map(summarize_queue)
+    core.remove_queue_item(&id)
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 #[tauri::command(async)]
 pub fn clear_finished_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueSummary>, StudioError> {
-    core.clear_finished_queue().map(summarize_queue)
+    core.clear_finished_queue()
+        .map(|items| summarize_queue(Some(&core), items))
 }
 
 // -------------------------------------------------------------------------

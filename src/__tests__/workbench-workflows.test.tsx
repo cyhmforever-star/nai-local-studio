@@ -283,6 +283,25 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(maybeClient.retryQueueItem).toHaveBeenCalledWith('q-maybe-billed', 'retry-token-17')
   })
 
+  it('separates local-only recovery from retrying a possibly billed generation', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc()
+    const row: QueueRow = {
+      id: 'saved', status: 'MaybeProcessed', localRetryOnly: true,
+      model: 'nai-diffusion-4-5-full', prompt: 'local test', error: 'archive failed',
+      archivedImageIds: [], estimatedAnlas: 17, sweepId: null, createdAt: 1,
+    }
+    vi.spyOn(client, 'listQueue').mockResolvedValue([row])
+    const retry = vi.spyOn(client, 'retryQueueItem').mockResolvedValue([])
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('tab', { name: /生成队列/ }))
+    const panel = within(screen.getByRole('region', { name: '生成队列管理' }))
+    expect(await panel.findByText('已收到图片，不会重新生成')).toBeVisible()
+    expect(panel.queryByRole('button', { name: /移除队列项|核对账户余额|确认手动重试/ })).toBeNull()
+    await user.click(panel.getByRole('button', { name: '仅重试本地归档' }))
+    expect(retry).toHaveBeenCalledWith('saved', null)
+  })
+
   it('discards a failed spend confirmation and shows the error inside the open XY editor', async () => {
     const user = userEvent.setup()
     const client = createPreviewIpc()
