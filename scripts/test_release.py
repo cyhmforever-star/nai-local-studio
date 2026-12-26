@@ -51,8 +51,8 @@ class GitPreflightTests(unittest.TestCase):
         self.sha = self.git("rev-parse", "HEAD").strip()
 
         bin_dir = self.root / "bin"
-        self.shim_env = {**self.env, "PATH": str(bin_dir) + os.pathsep + self.env["PATH"],
-                         "GIT_SHIM_REAL": Path(GIT).as_posix(), "GIT_SHIM_LOG": self.log.as_posix()}
+        self.shim_env = {**self.env, "GIT_SHIM_REAL": Path(GIT).as_posix(),
+                         "GIT_SHIM_LOG": self.log.as_posix()}
         self.shim(bin_dir, "git", 'case "$1" in\n'
                   'push) printf "push %s\\n" "$*" >> "$GIT_SHIM_LOG"; exit 0 ;;\n'
                   'ls-remote) printf "ls-remote\\n" >> "$GIT_SHIM_LOG" ;;\n'
@@ -79,8 +79,16 @@ class GitPreflightTests(unittest.TestCase):
         return self.log.read_text().splitlines() if self.log.exists() else []
 
     def script(self, *options, expected=0):
-        result = subprocess.run([BASH, "scripts/publish-github.sh", *options], cwd=self.repo,
-                                env=self.shim_env, text=True, capture_output=True)
+        # Git for Windows prepends its own binaries at Bash startup. Install and
+        # verify the shims inside that shell before any release command can run.
+        launch = '''
+            bin=$(cd ../bin && pwd -P) || exit 97
+            export PATH="$bin:$PATH"
+            [[ $(command -v git) -ef "$bin/git" && $(command -v gh) -ef "$bin/gh" ]] || exit 97
+            source "$0"
+        '''
+        command = [BASH, "--noprofile", "--norc", "-c", launch, "scripts/publish-github.sh", *options]
+        result = subprocess.run(command, cwd=self.repo, env=self.shim_env, text=True, capture_output=True)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, expected, output)
         return output
@@ -196,6 +204,7 @@ class GitPreflightTests(unittest.TestCase):
 
     def test_new_release_uses_one_pinned_atomic_push(self):
         self.git("remote", "add", "origin", self.bare_remote())
+        self.shim_env["PATH"] = str(Path(GIT).parent) + os.pathsep + self.shim_env["PATH"]
         self.script("--tag", "v0.2.0")
         raw_tag = self.git("rev-parse", "refs/tags/v0.2.0").strip()
         self.assertEqual(self.git("rev-parse", "refs/tags/v0.2.0^{}").strip(), self.sha)
