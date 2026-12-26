@@ -196,7 +196,7 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 
 独立分发的 fork 应使用自己的仓库地址、更新清单、密钥对和发布校验规则，不能沿用官方更新通道。参阅 [Tauri 更新签名文档](https://v2.tauri.app/plugin/updater/)。
 
-### 一步触发云端 Windows 安装包构建
+### 维护者：试构建与正式发布
 
 维护者先确认 `origin` 指向官方仓库、GitHub CLI 已登录且有权限，再使用 [scripts/publish-github.sh](scripts/publish-github.sh)。脚本以指定分支的**已提交 SHA** 为准，不会打包未提交内容。
 
@@ -204,10 +204,13 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 # 先使用 --dry-run 离线预览将执行的检查与命令
 ./scripts/publish-github.sh --dry-run --trigger-release
 
-# 推送 main 分支并立即触发云端 Windows (.exe/.msi) + macOS (.dmg) 打包工作流
+# 试构建：推送 main 并触发 Windows (.exe/.msi) + macOS (.dmg) 打包，不创建 Release
 ./scripts/publish-github.sh --trigger-release
+```
 
-# 正式发布：先确认 main 与远端一致且该提交双平台 CI 通过；只使用未发布的新版本号
+正式发布前，确认 `main` 与远端一致、该提交的双平台 CI 通过、更新签名密钥已配置，并且版本号尚未发布。最后一行会推送标签并触发公开发布。
+
+```bash
 tag="v$(node -p "require('./package.json').version")"
 ./scripts/publish-github.sh --dry-run --branch main --tag "$tag"
 ./scripts/publish-github.sh --branch main --tag "$tag"
@@ -219,9 +222,11 @@ tag="v$(node -p "require('./package.json').version")"
 # 直接在远端 main 分支触发云端打包
 gh workflow run release.yml --ref main
 
-# 查看构建进度并下载 Windows .exe / .msi 安装包到本地
-gh run list --workflow=release.yml --limit 3
-gh run download <run-id> -n nai-local-studio-windows-x64-installers
+# 核对提交及运行编号；等待指定的试构建成功后再下载 Windows 安装包
+gh run list --workflow=release.yml --branch main --event workflow_dispatch --limit 3
+printf '运行编号：'
+read -r run_id
+gh run watch "$run_id" --exit-status && gh run download "$run_id" -n nai-local-studio-windows-x64-installers
 ```
 
 实测范围和复现步骤见 [TESTING.md](TESTING.md)。

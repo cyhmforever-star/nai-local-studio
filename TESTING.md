@@ -1,5 +1,42 @@
 # Empirical Verification & Packaging Audit (`TESTING.md`)
 
+## 0.3.0 — signed desktop updates
+
+### Reproduce from the repository root
+
+Use cached frontend and Rust dependencies, Python 3.11+, Node.js 24 and the stable Rust toolchain. No NovelAI token, paid request, production database, GitHub credentials or update signing key is needed for these checks. The opt-in image stress test is listed separately.
+
+```bash
+set -e
+pnpm test
+pnpm build
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --offline --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib high_entropy_xy_sheet_fits_archive_and_can_be_previewed_and_reindexed -- --ignored
+python3 -B scripts/test_release.py
+python3 -B scripts/release.py check
+bash -n scripts/publish-github.sh
+bash -n scripts/verify-macos-dmg.sh
+git diff --check
+```
+
+On Apple Silicon, verify a local build **without** creating official updater artifacts. Do not publish the resulting DMG as an official update.
+
+```bash
+CI=true CARGO_NET_OFFLINE=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
+bash scripts/verify-macos-dmg.sh 'src-tauri/target/release/bundle/dmg/NAI Local Studio_0.3.0_aarch64.dmg'
+```
+
+### Update acceptance checklist
+
+- **No implicit network or installation:** use a mocked desktop IPC client. Opening settings must not check automatically. Test a current version, unavailable network, retry and a newer release with multiline, untrusted notes. Browser preview must not invoke native update commands.
+- **Preserve work:** try updating with a pending or running job, then with an idle queue. Check for a clear warning, no cancelled or duplicated jobs, progress with and without a known total, and only one installation request. Never test with a live paid generation.
+- **Verify the package, not just the metadata:** use Tauri's updater with an older mock version and a disposable application directory. Reject modified bytes and a version differing from the signed version before replacing anything. Do not launch the packaged application or point this test at an installed copy. A mock older version does not mean that 0.2.0 shipped with an updater; [the first upgrade is manual](README.md#upgrade).
+- **After publishing** (public GitHub access required): compare the [stable update channel](https://github.com/cyhmforever-star/nai-local-studio/releases/latest/download/latest.json) with the tagged `latest.json` while that version is current. Verify the release's own `SHA256SUMS` against the other eight downloaded files (`shasum -a 256 -c SHA256SUMS` on macOS). Use the embedded public key to verify the `.app.tar.gz`, NSIS `.exe` and WiX `.msi` against the three detached signatures. A hash list is not a substitute for signature verification.
+
+---
+
 ## 0.2.0 release candidate — 2026-12-26, macOS arm64
 
 **168 local test passes, no failures:** 108 default Rust tests + 1 opt-in Rust stress test + 34 Vitest tests + 25 Python release tests. Tests used temporary storage, memory credentials, fake gateways, loopback HTTP and mock IPC. No live NovelAI requests, paid Anlas, personal archives, real vault entries, installed clients or production databases were used.
