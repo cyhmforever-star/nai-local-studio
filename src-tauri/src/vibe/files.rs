@@ -13,7 +13,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
 use image::{codecs::jpeg::JpegEncoder, imageops, ImageReader, Rgb, RgbImage};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -195,6 +195,15 @@ struct Bundle {
 }
 
 impl Entry {
+    fn first_encoding(&self) -> StudioResult<&str> {
+        self.encodings
+            .values()
+            .flat_map(IndexMap::values)
+            .next()
+            .map(|variant| variant.encoding.as_str())
+            .ok_or_else(|| invalid("Missing Vibe encoding"))
+    }
+
     fn validate(&self) -> StudioResult<()> {
         if self.identifier != SINGLE || self.version != 1 || !valid_sha(&self.id) {
             return Err(invalid("Invalid Vibe identifier, version or SHA-256 ID"));
@@ -211,14 +220,7 @@ impl Entry {
                     .map_err(|_| invalid("Invalid Vibe image"))?;
                 image
             }
-            ("encoding", None | Some("")) => self
-                .encodings
-                .values()
-                .flat_map(IndexMap::values)
-                .next()
-                .ok_or_else(|| invalid("Missing Vibe encoding"))?
-                .encoding
-                .as_str(),
+            ("encoding", None | Some("")) => self.first_encoding()?,
             _ => return Err(invalid("Invalid Vibe type or source")),
         };
         if self.id != image_sha256(source.as_bytes()) {
@@ -319,7 +321,7 @@ impl Entry {
                 .or_default()
                 .insert(key.clone(), variant);
         }
-        let entry = Entry {
+        let mut entry = Entry {
             identifier: SINGLE.into(),
             version: 1,
             kind: if item.image_base64.is_some() {
@@ -345,8 +347,30 @@ impl Entry {
             }),
             legacy_mask: None,
         };
+        if entry.kind == "encoding" {
+            // The first wire vector can change after import filters out V4,
+            // or when aliases are collapsed into one model group on export.
+            entry.id = image_sha256(entry.first_encoding()?.as_bytes());
+        }
         entry.validate()?;
         Ok(entry)
+    }
+
+    fn is_vector_only(&self) -> bool {
+        self.kind == "encoding"
+            && self.image.as_deref().is_none_or(str::is_empty)
+            && self.thumbnail.is_none()
+            && self.legacy_mask.is_none()
+            && self
+                .import_info
+                .as_ref()
+                .is_none_or(|info| info.mask.is_none())
+            && self
+                .encodings
+                .values()
+                .flat_map(IndexMap::values)
+                .all(|v| v.params.as_ref().is_none_or(|params| params.mask.is_none()))
+            && self.validate().is_ok()
     }
 }
 
@@ -377,6 +401,40 @@ pub fn encoding_vibe(
             encoding: encoding.into(),
         }],
         enabled: true,
+    })
+}
+
+/// Keep only vectors usable at the current information/mask settings. A
+/// detached vector uses `unknown`: it was not necessarily encoded unmasked.
+pub(crate) fn portable_vibe(vibe: &VibeItem) -> StudioResult<VibeItem> {
+    let key = params_key(vibe.information_extracted, vibe.mask.as_deref());
+    let encodings: Vec<_> = vibe
+        .encodings
+        .iter()
+        .map(|entry| entry.model)
+        .filter(|model| !model.is_v5())
+        .collect::<IndexSet<_>>()
+        .into_iter()
+        .filter_map(|model| matching_encoding(vibe, model, &key))
+        .map(|entry| EncodedVibePayload {
+            params_sha256: "unknown".into(),
+            ..entry.clone()
+        })
+        .collect();
+    let first = encodings.first().ok_or_else(|| {
+        invalid("至少一个 Vibe 缺少当前设置可用的向量。请先获取对应编码，或明确选择包含原图、遮罩和缩略图的素材导出模式。")
+    })?;
+    check_settings(first.model, vibe.information_extracted, vibe.strength)?;
+    Ok(VibeItem {
+        id: image_sha256(first.encoding.as_bytes()),
+        name: vibe.name.clone(),
+        image_base64: None,
+        thumbnail: None,
+        information_extracted: vibe.information_extracted,
+        strength: vibe.strength,
+        mask: None,
+        encodings,
+        enabled: vibe.enabled,
     })
 }
 
@@ -525,6 +583,16 @@ pub fn export_naiv4vibebundle(vibes: &[VibeItem], model: ModelId) -> StudioResul
 
 pub(crate) fn decode_naidata(data: &str, model: ModelId) -> StudioResult<Vec<VibeItem>> {
     items(parse(&decode_base64(data)?)?, model)
+}
+
+/// Check retained metadata before decoding it to VibeItem, which drops the
+/// per-variant masks. An unrecognized or invalid payload is not safe to copy.
+pub(crate) fn is_vector_only_naidata(data: &str) -> bool {
+    match decode_base64(data).and_then(|bytes| parse(&bytes)) {
+        Ok(Document::Single(entry)) => entry.is_vector_only(),
+        Ok(Document::Bundle(bundle)) => bundle.vibes.iter().all(Entry::is_vector_only),
+        Err(_) => false,
+    }
 }
 
 pub fn extract_naidata(png: &[u8]) -> StudioResult<Vec<VibeItem>> {

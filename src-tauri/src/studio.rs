@@ -26,7 +26,7 @@ use crate::{
     vault::{redact_token, validate_token, CredentialVault},
     vibe::{
         attach_cached_vibe_encodings, embed_naidata, export_naiv4vibe, export_naiv4vibebundle,
-        image_vibe, import_vibes, is_vibe_cached,
+        image_vibe, import_vibes, is_vibe_cached, portable_vibe,
     },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -427,8 +427,17 @@ impl StudioCore {
 
     pub fn export_vibe_bundle(
         &self,
+        vibes: Vec<VibeItem>,
+        as_bundle: bool,
+    ) -> StudioResult<String> {
+        self.export_vibe_bundle_with_sources(vibes, as_bundle, false)
+    }
+
+    pub(crate) fn export_vibe_bundle_with_sources(
+        &self,
         mut vibes: Vec<VibeItem>,
         as_bundle: bool,
+        include_sources: bool,
     ) -> StudioResult<String> {
         if vibes.is_empty() {
             return Err(StudioError::Validation(
@@ -437,6 +446,9 @@ impl StudioCore {
         }
         for vibe in &mut vibes {
             attach_cached_vibe_encodings(self.db(), vibe)?;
+            if !include_sources {
+                *vibe = portable_vibe(vibe)?;
+            }
         }
         let model = vibes
             .iter()
@@ -460,13 +472,14 @@ impl StudioCore {
     }
 
     /// Explicit share copy: replace only `naidata`, with encoding-only Vibes.
-    /// Never rewrite the archive file or include reference images or masks
-    /// from the recipe. The original pixel stream and other chunks are kept.
+    /// Keep the pixel stream and the original file unchanged. Refuse copies
+    /// whose retained Stealth metadata would expose source material.
     pub fn export_archived_vibe_png(&self, id: &str) -> StudioResult<Vec<u8>> {
         let (model, items) = archived_vibe_export_items(self.db(), id)?.ok_or_else(|| {
             StudioError::Validation("Archived image has no complete active V4.5 Vibe set".into())
         })?;
         let bytes = read_indexed_png(self.db(), id)?;
+        crate::metadata::ensure_stealth_share_safe(&bytes)?;
         embed_naidata(&bytes, &items, model)
     }
 

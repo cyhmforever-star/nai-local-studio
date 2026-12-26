@@ -224,7 +224,11 @@ fn strip_quality(recipe: &mut GenerationRecipe, settings: &Value) {
         let tail = head.strip_prefix(prefix)?;
         suffixes
             .iter()
-            .filter(|(_, alpha, _)| *alpha || prefix.is_empty())
+            .filter(|(tier, alpha, _)| {
+                // `transparent backgroundtext: ...` alone is also valid
+                // literal input. Do not infer where a separator used to be.
+                *tier != QualityTags::None && (*alpha || prefix.is_empty())
+            })
             .find_map(|(tier, alpha, suffix)| {
                 let rest = tail.strip_prefix(suffix)?;
                 (rest.get(..5)?.eq_ignore_ascii_case("text:") && !rest[5..].starts_with(':'))
@@ -243,8 +247,8 @@ fn strip_quality(recipe: &mut GenerationRecipe, settings: &Value) {
     };
     // Only recognize old Studio's extra `background, ` in an otherwise
     // unexplained joined prefix. A bare `background` can be user-authored.
-    if let Some((tier, alpha, start, end)) = joined("")
-        .or_else(ordinary)
+    if let Some((tier, alpha, start, end)) = ordinary()
+        .or_else(|| joined(""))
         .or_else(|| joined("background, "))
     {
         recipe.quality_tags = tier;

@@ -5,6 +5,7 @@ mod stealth;
 
 pub use png_chunks::embed_png_text_chunks;
 pub(crate) use png_chunks::{first_naidata, png_dimensions, raw_exif_chunk};
+pub(crate) use stealth::ensure_stealth_share_safe;
 pub use stealth::{embed_stealth_pngcomp, embed_stealth_pnginfo, STEALTH_MAX_PIXELS};
 
 use crate::{StudioError, StudioResult};
@@ -21,7 +22,7 @@ fn inflate(reader: impl Read, limit: usize) -> Option<Vec<u8>> {
 }
 
 fn json_metadata(bytes: &[u8]) -> Option<RawMetadata> {
-    let Value::Object(fields) = serde_json::from_slice(bytes).ok()? else {
+    let Value::Object(mut fields) = serde_json::from_slice(bytes).ok()? else {
         return None;
     };
     // Some UserComment writers place generation settings directly in the IFD.
@@ -31,10 +32,12 @@ fn json_metadata(bytes: &[u8]) -> Option<RawMetadata> {
             || fields.contains_key("characterPrompts")
             || fields.contains_key("actual_prompts"))
     {
-        return Some(RawMetadata::from([(
-            "Comment".into(),
-            Value::Object(fields).to_string(),
-        )]));
+        let naidata = fields.remove("naidata");
+        let mut raw = RawMetadata::from([("Comment".into(), Value::Object(fields).to_string())]);
+        if let Some(Value::String(data)) = naidata {
+            raw.insert("naidata".into(), data);
+        }
+        return Some(raw);
     }
     Some(
         fields
@@ -91,17 +94,21 @@ fn extract_with<T>(
     if let Some(value) = parse(&fields) {
         return Ok((fields, value));
     }
-    if let Some(exif) = exif::extract(bytes) {
-        if let Some(value) = parse(&exif) {
-            fields.extend(exif);
-            return Ok((fields, value));
+    let mut fallback = |mut inner: RawMetadata| {
+        let value = parse(&inner)?;
+        if fields.contains_key("naidata") {
+            // A share copy replaces the outer bundle, not the embedded
+            // settings container. Its intentionally selected Vibes win.
+            inner.remove("naidata");
         }
+        fields.append(&mut inner);
+        Some((std::mem::take(&mut fields), value))
+    };
+    if let Some(result) = exif::extract(bytes).and_then(&mut fallback) {
+        return Ok(result);
     }
-    if let Some(stealth) = stealth::extract(bytes)? {
-        if let Some(value) = parse(&stealth) {
-            fields.extend(stealth);
-            return Ok((fields, value));
-        }
+    if let Some(result) = stealth::extract(bytes)?.and_then(fallback) {
+        return Ok(result);
     }
     Err(StudioError::NoMetadata("No usable Comment".into()))
 }

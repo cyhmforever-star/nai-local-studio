@@ -79,6 +79,10 @@ fn v5_transparent_wire_tags_and_reverse_import_roundtrip() {
                 format!("background, transparent backgroundtext: literal, {suffix}"),
             ),
             (
+                "transparent backgroundtext: literal",
+                format!("transparent backgroundtext: literal, {suffix}"),
+            ),
+            (
                 "city, text: HELLO|sea",
                 format!("city,, {suffix} text: HELLO|sea"),
             ),
@@ -109,9 +113,17 @@ fn v5_transparent_wire_tags_and_reverse_import_roundtrip() {
             )
             .unwrap();
             let imported = reverse_import_from_bytes(&bytes, false).unwrap().recipe;
-            assert_eq!(imported.prompt, base);
+            let joined_only = tier == QualityTags::None && base == "text: HELLO";
+            let expected = if joined_only {
+                wire.as_str()
+            } else if tier == QualityTags::None && base == "text: poster, transparent background" {
+                "transparent backgroundtext: poster"
+            } else {
+                base
+            };
+            assert_eq!(imported.prompt, expected);
             assert_eq!(imported.quality_tags, tier);
-            assert!(imported.transparent);
+            assert_eq!(imported.transparent, !joined_only);
         }
         for (wire, recovered) in [
             (format!("background, {suffix}"), "background"),
@@ -134,9 +146,10 @@ fn v5_transparent_wire_tags_and_reverse_import_roundtrip() {
             )
             .unwrap();
             let imported = reverse_import_from_bytes(&bytes, false).unwrap().recipe;
-            assert_eq!(imported.prompt, recovered);
+            let joined_only = tier == QualityTags::None && recovered == "text: HELLO";
+            assert_eq!(imported.prompt, if joined_only { &wire } else { recovered });
             assert_eq!(imported.quality_tags, tier);
-            assert!(imported.transparent);
+            assert_eq!(imported.transparent, !joined_only);
         }
     }
     let transparent_user_tags = "background, transparent background";
@@ -212,6 +225,17 @@ async fn paid_vibe_cache_follows_archive_and_explicit_bundle_export() {
     )
     .unwrap();
     let file = core.export_vibe_bundle(vec![vibe], false).unwrap();
+    let json: Value = serde_json::from_str(&file).unwrap();
+    assert_eq!(json["type"], "encoding");
+    for field in ["image", "thumbnail", "createdAt", "mask"] {
+        assert!(json.get(field).is_none(), "leaked field: {field}");
+    }
+    assert!(json["importInfo"].get("mask").is_none());
+    assert_eq!(
+        json["encodings"]["v4-5full"],
+        json!({"unknown": {"encoding": encoding}})
+    );
+    assert_eq!(json["id"], image_sha256(encoding.as_bytes()));
     let fresh = StudioDb::open(dir.path().join("fresh.sqlite")).unwrap();
     let imported = import_naiv4vibe(file.as_bytes()).unwrap();
     assert!(is_vibe_cached(&fresh, &imported, model).unwrap());
@@ -229,6 +253,117 @@ async fn paid_vibe_cache_follows_archive_and_explicit_bundle_export() {
             .unwrap();
     assert_eq!(reused.encoding, encoding);
     assert_eq!(gateway.calls().len(), 1);
+}
+
+#[test]
+fn archived_vibe_share_checks_retained_stealth_and_prefers_outer_naidata() {
+    let dir = tempdir().unwrap();
+    let db = StudioDb::in_memory().unwrap();
+    let gateway = Arc::new(FakeNovelAiGateway::default());
+    let model = ModelId::V45Full;
+    let active = encoding_vibe("Safe copy".into(), model, "active-vector", 0.7, 0.6).unwrap();
+    let old = encoding_vibe("Hidden vector".into(), model, "old-vector", 0.7, 0.6).unwrap();
+    let mut private = image_vibe("Private".into(), model, &sample_png_bytes(8, 8, 4)).unwrap();
+    private.thumbnail = Some(format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(sample_png_bytes(4, 4, 4))
+    ));
+    private.mask = Some(STANDARD.encode(b"private mask"));
+    let private_data = STANDARD.encode(export_naiv4vibe(&private, model).unwrap());
+    let clean_data = STANDARD.encode(export_naiv4vibe(&old, model).unwrap());
+    let mut variant_mask: Value =
+        serde_json::from_slice(&export_naiv4vibe(&old, model).unwrap()).unwrap();
+    variant_mask["encodings"]["v4-5full"]["unknown"]["params"] =
+        json!({"mask": private.mask, "information_extracted": 0.7});
+    let variant_data = STANDARD.encode(variant_mask.to_string());
+    let comment = json!({"model": model, "prompt": "city", "seed": 19}).to_string();
+    let rgba = sample_rgba(256, 128, 22);
+    let recipe = GenerationRecipe {
+        model,
+        vibes: vec![active.clone()],
+        ..GenerationRecipe::default()
+    };
+    let resolved = ResolvedPrompt {
+        prompt: "city".into(),
+        negative_prompt: String::new(),
+        seed: 19,
+        characters: vec![],
+    };
+    let archive = |bytes: &[u8]| {
+        archive_generated_png(&db, dir.path(), bytes, &recipe, &resolved, None).unwrap()
+    };
+
+    // Outer naidata wins on import but does not remove private alpha LSBs.
+    let hidden_private = embed_stealth_pngcomp(
+        &rgba,
+        &json!({"Comment": comment, "naidata": private_data}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        reverse_import_from_bytes(&hidden_private, false)
+            .unwrap()
+            .recipe
+            .vibes,
+        vec![private]
+    );
+    let with_outer = embed_naidata(&hidden_private, std::slice::from_ref(&active), model).unwrap();
+    assert_eq!(
+        reverse_import_from_bytes(&with_outer, false)
+            .unwrap()
+            .recipe
+            .vibes,
+        vec![active.clone()]
+    );
+    let outer_comment = embed_png_text_chunks(&with_outer, &[("Comment", &comment)]).unwrap();
+    let hidden_mask = embed_stealth_pnginfo(
+        &rgba,
+        &json!({"Comment": comment, "naidata": variant_data}).to_string(),
+    )
+    .unwrap();
+    let unknown = embed_stealth_pnginfo(
+        &rgba,
+        &json!({"Comment": comment, "naidata": "unknown payload"}).to_string(),
+    )
+    .unwrap();
+    let refused = [
+        hidden_private,
+        with_outer,
+        outer_comment,
+        hidden_mask,
+        unknown,
+    ]
+    .map(|png| (archive(&png), png));
+    let clean = embed_stealth_pnginfo(
+        &rgba,
+        &json!({"Comment": comment, "naidata": clean_data}).to_string(),
+    )
+    .unwrap();
+    let index = archive(&clean);
+    let core = StudioCore::new(
+        db,
+        Arc::new(MemoryCredentialVault::default()),
+        gateway.clone(),
+    )
+    .unwrap();
+    for (index, png) in refused {
+        assert!(matches!(
+            core.export_archived_vibe_png(&index.id),
+            Err(StudioError::Validation(err)) if err.contains("Stealth") && err.contains("拒绝")
+        ));
+        assert_eq!(fs::read(&index.path).unwrap(), png);
+    }
+
+    let copy = core.export_archived_vibe_png(&index.id).unwrap();
+    assert_eq!(extract_naidata(&copy).unwrap(), vec![active.clone()]);
+    let imported = reverse_import_from_bytes(&copy, false).unwrap().recipe;
+    assert_eq!(imported.vibes, vec![active]);
+    assert_eq!(imported.prompt, "city");
+    assert_eq!(fs::read(&index.path).unwrap(), clean);
+    assert_eq!(
+        strip_ancillary_png_chunks(&copy),
+        strip_ancillary_png_chunks(&clean)
+    );
+    assert!(gateway.calls().is_empty());
 }
 
 #[test]
@@ -955,6 +1090,39 @@ async fn naiv4vibe_bundle_and_png_naidata_roundtrip_and_reject_unsafe_thumbnails
             ),
             "id {bad_id} must be rejected"
         );
+    }
+}
+
+#[test]
+fn reexport_vector_id_tracks_first_retained_encoding_after_filtering_v4() {
+    let legacy = "v4-vector";
+    let retained = "v45-vector";
+    let old_id = image_sha256(legacy.as_bytes());
+    let new_id = image_sha256(retained.as_bytes());
+    let doc = json!({
+        "identifier": "novelai-vibe-transfer",
+        "version": 1,
+        "type": "encoding",
+        "id": old_id,
+        "encodings": {
+            "v4full": {"unknown": {"encoding": legacy}},
+            "v4-5full": {"unknown": {"encoding": retained}}
+        },
+        "name": "Mixed model Vibe"
+    });
+    let vibe = import_naiv4vibe(doc.to_string().as_bytes()).unwrap();
+    assert_eq!(vibe.id, old_id);
+    assert_eq!(vibe.encodings.len(), 1);
+
+    let single = export_naiv4vibe(&vibe, ModelId::V45Full).unwrap();
+    let bundle = export_naiv4vibebundle(std::slice::from_ref(&vibe), ModelId::V45Full).unwrap();
+    for reimported in [
+        import_naiv4vibe(&single).unwrap(),
+        import_naiv4vibebundle(&bundle).unwrap().remove(0),
+    ] {
+        assert_eq!(reimported.id, new_id);
+        assert_eq!(reimported.encodings, vibe.encodings);
+        assert_eq!(reimported.name, vibe.name);
     }
 }
 

@@ -2,6 +2,7 @@ use super::{inflate, json_metadata, RawMetadata, MAX_INFLATED};
 use crate::{StudioError, StudioResult};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
+use serde_json::Value;
 use std::io::{Cursor, Write};
 
 pub const STEALTH_MAX_PIXELS: u64 = 16_777_216;
@@ -23,12 +24,18 @@ fn unreadable(_: image::ImageError) -> StudioError {
     StudioError::Validation("Unreadable image".into())
 }
 
-pub(super) fn extract(bytes: &[u8]) -> StudioResult<Option<RawMetadata>> {
+enum Payload {
+    Absent,
+    Unreadable,
+    Json(Vec<u8>),
+}
+
+fn read_payload(bytes: &[u8]) -> StudioResult<Payload> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let decoder = reader.into_decoder().map_err(unreadable)?;
     let room = capacity(decoder.dimensions())?;
-    if room <= HEADER_BYTES || !decoder.color_type().has_alpha() {
-        return Ok(None);
+    if room < COMPRESSED.len() || !decoder.color_type().has_alpha() {
+        return Ok(Payload::Absent);
     }
     let rgba = DynamicImage::from_decoder(decoder)
         .map_err(unreadable)?
@@ -47,19 +54,83 @@ pub(super) fn extract(bytes: &[u8]) -> StudioResult<Option<RawMetadata>> {
     let compressed = match &header[..15] {
         magic if magic == COMPRESSED => true,
         magic if magic == PLAIN => false,
-        _ => return Ok(None),
+        _ => return Ok(Payload::Absent),
     };
     let bits = u32::from_be_bytes(header[15..].try_into().unwrap());
     let length = bits.div_ceil(8) as usize;
-    if length == 0 || length > room - HEADER_BYTES {
-        return Ok(None);
+    if length == 0 || length > room.saturating_sub(HEADER_BYTES) {
+        return Ok(Payload::Unreadable);
     }
     let data: Vec<_> = stream.take(length).collect();
     Ok(if compressed {
-        inflate(GzDecoder::new(data.as_slice()), MAX_INFLATED).and_then(|text| json_metadata(&text))
+        inflate(GzDecoder::new(data.as_slice()), MAX_INFLATED)
+            .map_or(Payload::Unreadable, Payload::Json)
     } else {
-        json_metadata(&data)
+        Payload::Json(data)
     })
+}
+
+pub(super) fn extract(bytes: &[u8]) -> StudioResult<Option<RawMetadata>> {
+    Ok(match read_payload(bytes)? {
+        Payload::Json(data) => json_metadata(&data),
+        _ => None,
+    })
+}
+
+/// PNG chunk replacement leaves the alpha bits intact. Check them even when
+/// an outer Comment would win on import, and fail closed on unreadable Stealth.
+pub(crate) fn ensure_stealth_share_safe(bytes: &[u8]) -> StudioResult<()> {
+    fn refused() -> StudioError {
+        StudioError::Validation(
+            "PNG 的 Stealth 元数据含未净化的参考素材或无法校验；为保留原件与像素，已拒绝分享导出。"
+                .into(),
+        )
+    }
+    fn has_sources(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => fields.iter().any(|(key, value)| match key.as_str() {
+                "naidata" => {
+                    !value.is_null()
+                        && !value
+                            .as_str()
+                            .is_some_and(crate::vibe::is_vector_only_naidata)
+                }
+                "image"
+                | "image_base64"
+                | "imageBase64"
+                | "mask"
+                | "thumbnail"
+                | "reference_image"
+                | "director_reference_images" => {
+                    !value.is_null()
+                        && value.as_str() != Some("")
+                        && !value.as_array().is_some_and(Vec::is_empty)
+                }
+                "Comment" => {
+                    value
+                        .as_str()
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        .as_ref()
+                        .is_some_and(has_sources)
+                        || has_sources(value)
+                }
+                _ => has_sources(value),
+            }),
+            Value::Array(items) => items.iter().any(has_sources),
+            _ => false,
+        }
+    }
+    match read_payload(bytes).map_err(|_| refused())? {
+        Payload::Absent => Ok(()),
+        Payload::Unreadable => Err(refused()),
+        Payload::Json(data) => {
+            let value: Value = serde_json::from_slice(&data).map_err(|_| refused())?;
+            if !value.is_object() || has_sources(&value) {
+                return Err(refused());
+            }
+            Ok(())
+        }
+    }
 }
 
 fn embed_stealth_payload(
