@@ -36,7 +36,7 @@ impl StudioEventSink for PauseAfter {
     fn emit_denoising_frame(&self, _: DenoisingFrame) {}
     fn emit_queue(&self, _: Vec<QueueItem>) {}
     fn emit_guardrail(&self, _: CostEstimate) {}
-    fn emit_archive_indexed(&self, _: ArchivedImage) {
+    fn emit_archive_indexed(&self, image: ArchivedImage) {
         let core = {
             let mut state = self.0.lock().unwrap();
             let Some((remaining, _)) = state.as_mut() else {
@@ -48,6 +48,8 @@ impl StudioEventSink for PauseAfter {
             }
             state.take().unwrap().1
         };
+        // The sample is visible before record_cell commits its sweep link.
+        assert_cell_in_use(&core, &image.id);
         core.pause_queue().unwrap();
     }
 }
@@ -143,6 +145,15 @@ fn assert_sent(gateway: &FakeNovelAiGateway, count: usize) {
     );
 }
 
+fn assert_cell_in_use(core: &StudioCore, id: &str) {
+    for delete_file in [false, true] {
+        assert!(matches!(
+            core.delete_archived_image(id, delete_file),
+            Err(nai_studio::StudioError::Validation(message)) if message.contains("正在用于 XY")
+        ));
+    }
+}
+
 #[tokio::test]
 async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     let temp = TempDir::new().unwrap();
@@ -169,6 +180,7 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
         enabled: false,
     }];
     let recipe = spec.recipe.clone();
+    let first_cell_id;
     {
         let (core, gateway) = open(&db, &archive);
         core.refresh_account_state().await.unwrap();
@@ -191,7 +203,9 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
         );
         assert!(grid(&core).is_empty());
         assert_sent(&gateway, 2);
+        first_cell_id = core.list_queue().unwrap()[0].archived_image_ids[0].clone();
         core.clear_finished_queue().unwrap();
+        assert_cell_in_use(&core, &first_cell_id);
         assert_eq!(
             sweep_count(&db),
             1,
@@ -201,6 +215,8 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     let (core, gateway) = open(&db, &archive);
     assert_eq!(core.list_queue().unwrap().len(), 2);
     assert_sent(&gateway, 0);
+    assert_cell_in_use(&core, &first_cell_id);
+    assert_eq!(core.reindex_archive().unwrap(), 0);
     core.refresh_account_state().await.unwrap();
     fixture(&gateway, &COLORS[2..]);
     core.resume_queue(None).unwrap();
@@ -252,6 +268,8 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     assert_eq!(entries[0].seed, SEED);
     assert_eq!(entries[0].model, ModelId::V45Full);
     assert!(entries[0].tags.contains(&"xy-grid".into()));
+    core.delete_archived_image(&first_cell_id, false).unwrap();
+    assert_eq!(core.reindex_archive().unwrap(), 1);
 }
 
 #[tokio::test]
@@ -345,8 +363,12 @@ async fn removing_or_clearing_unarchived_cells_releases_plans_without_deleting_p
     let first = core.enqueue_xy_sweep(spec(), None).unwrap();
     core.wait_for_queue_idle().await;
     assert_eq!(sweep_count(&db), 1);
+    let first_cell_id = core.list_queue().unwrap()[0].archived_image_ids[0].clone();
+    assert_cell_in_use(&core, &first_cell_id);
     core.remove_queue_item(&first[1].id).unwrap();
     assert_eq!(sweep_count(&db), 0);
+    core.delete_archived_image(&first_cell_id, false).unwrap();
+    assert_eq!(core.reindex_archive().unwrap(), 1);
 
     let second = core.enqueue_xy_sweep(spec(), None).unwrap();
     assert_eq!(sweep_count(&db), 1);
@@ -392,4 +414,154 @@ async fn partial_grid_preserves_cells_and_finishes_after_only_the_missing_cell_i
     assert_eq!(grid(&core).len(), 1);
     assert_eq!(sweep_count(&db), 0);
     assert_eq!(fs::read_dir(archive).unwrap().count(), 5);
+}
+
+async fn resume_grid_at_publish_boundary(stop_sql: &str, indexed: bool, scan: bool) {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("studio.sqlite");
+    let archive = temp.path().join("archive");
+    let new_archive = temp.path().join("new-archive");
+    fs::create_dir(&archive).unwrap();
+    fs::create_dir(&new_archive).unwrap();
+    let (finalizer_id, expected_id, path, bytes) = {
+        let (core, gateway) = open(&db, &archive);
+        let sql = rusqlite::Connection::open(&db).unwrap();
+        sql.execute_batch(stop_sql).unwrap();
+        core.refresh_account_state().await.unwrap();
+        fixture(&gateway, &COLORS);
+        let queued = core.enqueue_xy_sweep(spec(), None).unwrap();
+        core.wait_for_queue_idle().await;
+        assert_sent(&gateway, 4);
+        let queue = core.list_queue().unwrap();
+        let finalizer = queue.last().unwrap();
+        assert_eq!(finalizer.status, QueueStatus::Failed);
+        let expected_id = format!("xy-grid-{}", queued[0].sweep_id.as_deref().unwrap());
+        let configured = fs::canonicalize(&archive).unwrap();
+        let path = configured.join(format!("NAI_{expected_id}.png"));
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(grid(&core).len(), usize::from(indexed));
+        assert_eq!(fs::read_dir(&archive).unwrap().count(), 5);
+        // The recovery must not rerender anything, even if a cell is offline.
+        let first = core
+            .list_archived_images(None, None, None, false, 10, 0)
+            .unwrap()
+            .into_iter()
+            .find(|image| image.id == queue[0].archived_image_ids[0])
+            .unwrap();
+        fs::rename(first.path, temp.path().join("cell-outside-archive.png")).unwrap();
+        sql.execute_batch("DROP TRIGGER xy_stop").unwrap();
+        sql.execute(
+            "UPDATE queue_items SET status='Running', item_json=json_set(item_json,
+             '$.status','Running','$.estimatedAnlas',100) WHERE id=?1",
+            [&finalizer.id],
+        )
+        .unwrap();
+        if scan {
+            // A user could scan after publish but before the original index
+            // insert: the verified path must not be duplicated.
+            assert_eq!(core.reindex_archive().unwrap(), 1);
+        }
+        (finalizer.id.clone(), expected_id, path, bytes)
+    };
+
+    let (core, gateway) = open(&db, &new_archive);
+    assert_eq!(
+        core.list_queue().unwrap().last().unwrap().status,
+        QueueStatus::Failed
+    );
+    core.clear_api_token().unwrap();
+    if !indexed && !scan {
+        let conflicting_bytes = b"fixture: foreign file at the reserved path";
+        fs::write(&path, conflicting_bytes).unwrap();
+        core.retry_queue_item(&finalizer_id, None).unwrap();
+        core.resume_queue(None).unwrap();
+        core.wait_for_queue_idle().await;
+        assert_eq!(
+            core.list_queue().unwrap().last().unwrap().status,
+            QueueStatus::Failed
+        );
+        assert_eq!(fs::read(&path).unwrap(), conflicting_bytes);
+        assert!(gateway.calls().is_empty());
+        fs::write(&path, &bytes).unwrap();
+    }
+    core.retry_queue_item(&finalizer_id, None).unwrap();
+    core.resume_queue(None).unwrap();
+    core.wait_for_queue_idle().await;
+    assert!(
+        gateway.calls().is_empty(),
+        "retry must never call the gateway"
+    );
+    assert!(core
+        .list_queue()
+        .unwrap()
+        .iter()
+        .all(|i| i.status == QueueStatus::Completed));
+    assert_eq!(sweep_count(&db), 0);
+    assert_eq!(fs::read_dir(&new_archive).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), 4);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    core.update_settings(StudioSettings {
+        archive_dir: archive.to_str().unwrap().into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let images = grid(&core);
+    assert_eq!(images.len(), 1);
+    assert_eq!(Path::new(&images[0].path), path);
+    if !scan {
+        assert_eq!(images[0].id, expected_id);
+    }
+}
+
+const STOP_BEFORE_INDEX: &str = "CREATE TRIGGER xy_stop BEFORE INSERT ON archived_images
+    WHEN NEW.id LIKE 'xy-grid-%' BEGIN SELECT RAISE(ABORT, 'before index'); END;";
+
+#[tokio::test]
+async fn xy_restart_reuses_published_grid_before_index_insert() {
+    resume_grid_at_publish_boundary(STOP_BEFORE_INDEX, false, false).await;
+}
+
+#[tokio::test]
+async fn xy_restart_reuses_published_grid_indexed_by_directory_scan() {
+    resume_grid_at_publish_boundary(STOP_BEFORE_INDEX, false, true).await;
+}
+
+#[tokio::test]
+async fn xy_restart_reuses_indexed_grid_before_progress_commit() {
+    resume_grid_at_publish_boundary(
+        "CREATE TRIGGER xy_stop BEFORE UPDATE OF sweep_json ON xy_sweeps
+         WHEN json_extract(NEW.sweep_json, '$.grid_archive_id') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'before progress'); END;",
+        true,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn xy_identical_sweeps_keep_distinct_outputs() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("studio.sqlite");
+    let archive = temp.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let (core, gateway) = open(&db, &archive);
+    core.refresh_account_state().await.unwrap();
+    fixture(&gateway, &[COLORS[0], COLORS[0]]);
+    let mut spec = spec();
+    spec.x.values.truncate(1);
+    spec.y = None;
+    let first = core.enqueue_xy_sweep(spec.clone(), None).unwrap();
+    let second = core.enqueue_xy_sweep(spec, None).unwrap();
+    core.wait_for_queue_idle().await;
+    let images = grid(&core);
+    assert_eq!(images.len(), 2);
+    assert_eq!(
+        fs::read(&images[0].path).unwrap(),
+        fs::read(&images[1].path).unwrap()
+    );
+    for sweep in [first, second] {
+        let expected = format!("xy-grid-{}", sweep[0].sweep_id.as_deref().unwrap());
+        assert!(images.iter().any(|image| image.id == expected));
+    }
+    assert_sent(&gateway, 2);
 }

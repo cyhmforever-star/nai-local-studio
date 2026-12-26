@@ -15,10 +15,47 @@ const GLYPH: u32 = 8 * SCALE;
 const GAP: u32 = 12;
 const HEADER: u32 = GLYPH * 2 + GAP * 3;
 
-// Leave room for all 40 generation-size (3 MP) cells plus captions. Bound
-// both the decoded inputs and the cross-product of very different aspect ratios.
 const MAX_CELL_PIXELS: u64 = 16_777_216;
-const MAX_CANVAS_PIXELS: u64 = 160 * 1024 * 1024;
+/// Total sheet budget (including labels and borders): 28 Mi pixels / 112 MiB
+/// of RGBA. Larger layouts uniformly shrink the cells, never their originals.
+/// This leaves 16 MiB of headroom for PNG scanlines, compression and metadata.
+pub const MAX_GRID_PIXELS: u64 = 28 * 1024 * 1024;
+// Match the gallery's per-PNG limit for reading, previewing and re-indexing.
+pub(crate) const MAX_GRID_PNG_BYTES: usize = 128 * 1024 * 1024;
+
+fn check_png_size(png: Vec<u8>) -> StudioResult<Vec<u8>> {
+    if png.len() > MAX_GRID_PNG_BYTES {
+        return Err(invalid("XY grid PNG exceeds the 128 MiB archive limit"));
+    }
+    Ok(png)
+}
+
+fn fit_cells((w, h): (u32, u32), area: impl Fn(u32, u32) -> u64) -> StudioResult<(u32, u32)> {
+    if area(w, h) <= MAX_GRID_PIXELS {
+        return Ok((w, h));
+    }
+    if area(1, 1) > MAX_GRID_PIXELS {
+        return Err(invalid("XY captions exceed the canvas limit"));
+    }
+    // Find the largest uniform scale that fits after including fixed-size
+    // captions, gaps and borders. Integer math makes retries deterministic.
+    let edge = w.max(h);
+    let scaled = |n| {
+        let scale = |dim| ((u64::from(dim) * u64::from(n)) / u64::from(edge)).max(1) as u32;
+        (scale(w), scale(h))
+    };
+    let (mut lo, mut hi) = (1, edge);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let (w, h) = scaled(mid);
+        if area(w, h) <= MAX_GRID_PIXELS {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(scaled(lo))
+}
 
 /// Get the common bounding box with only one archived PNG in memory at a time.
 fn cell_size<B: AsRef<[u8]>>(
@@ -104,8 +141,8 @@ fn frame(canvas: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32) {
     }
 }
 
-/// A row-major lossless comparison sheet. Only differently sized cells need
-/// resampling; letterbox them instead of changing the subject's aspect ratio.
+/// A row-major PNG comparison sheet. Cells are letterboxed and only resampled
+/// when sizes differ or the full layout would exceed [`MAX_GRID_PIXELS`].
 pub fn compose_xy_grid_png(
     cols: usize,
     rows: usize,
@@ -130,7 +167,7 @@ pub fn compose_xy_grid_png(
     canvas
         .write_to(&mut png, ImageFormat::Png)
         .map_err(|_| invalid("Could not encode XY grid"))?;
-    Ok(png.into_inner())
+    check_png_size(png.into_inner())
 }
 
 pub(crate) fn render_xy_grid<B: AsRef<[u8]>>(
@@ -159,12 +196,12 @@ pub(crate) fn render_xy_grid<B: AsRef<[u8]>>(
 
     // One pixel of border around each image. Give even tiny thumbnails
     // enough space for their captions without scaling up the actual PNG.
-    let slot_w = x_labels
+    let caption_w = x_labels
         .iter()
         .map(|s| text_width(s))
-        .fold(cell_w + 2, u32::max)
+        .max()
+        .unwrap_or_default()
         .max(text_width(&x).div_ceil(cols as u32));
-    let slot_h = (cell_h + 2).max(GLYPH);
     let side = if has_y {
         let title_w = y.as_deref().map_or(0, text_width);
         y_labels
@@ -176,11 +213,19 @@ pub(crate) fn render_xy_grid<B: AsRef<[u8]>>(
         0
     };
     let left = GAP + side;
-    let width = left + cols as u32 * (slot_w + GAP);
-    let height = HEADER + rows as u32 * (slot_h + GAP);
-    if u64::from(width) * u64::from(height) > MAX_CANVAS_PIXELS {
-        return Err(invalid("XY canvas too large"));
-    }
+    let layout = |w, h| {
+        let slot_w = caption_w.max(w + 2);
+        let slot_h = GLYPH.max(h + 2);
+        let width = left + cols as u32 * (slot_w + GAP);
+        let height = HEADER + rows as u32 * (slot_h + GAP);
+        (slot_w, slot_h, width, height)
+    };
+    let area = |w, h| {
+        let (_, _, width, height) = layout(w, h);
+        u64::from(width) * u64::from(height)
+    };
+    let (cell_w, cell_h) = fit_cells((cell_w, cell_h), area)?;
+    let (slot_w, slot_h, width, height) = layout(cell_w, cell_h);
 
     let mut canvas = RgbaImage::from_pixel(width, height, BACKGROUND);
     draw_text(&mut canvas, left, GAP, width - left - GAP, &x);
@@ -297,5 +342,93 @@ pub(crate) fn encode_archival_grid(
         .map_err(|_| invalid("Could not encode XY grid"))?;
     stream.finish().map_err(err)?;
     writer.finish().map_err(err)?;
-    Ok(png)
+    check_png_size(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        archive::{archive_generated_png, reindex_archive_directory},
+        db::StudioDb,
+        domain::StudioSettings,
+        gateway::FakeNovelAiGateway,
+        vault::MemoryCredentialVault,
+        StudioCore,
+    };
+    use rand::{rngs::StdRng, RngCore, SeedableRng};
+    use std::sync::Arc;
+
+    #[test]
+    fn xy_cell_scale_keeps_normal_size_and_uses_the_full_large_layout_budget() {
+        let area = |w, h| u64::from(40 + 5 * (w + GAP + 2)) * u64::from(HEADER + 8 * (h + GAP + 2));
+        assert_eq!(fit_cells((512, 768), area).unwrap(), (512, 768));
+        let (w, h) = fit_cells((1536, 2048), area).unwrap();
+        assert_eq!(w, 3 * h / 4);
+        assert!(area(w, h) <= MAX_GRID_PIXELS);
+        assert!(area(3 * (h + 1) / 4, h + 1) > MAX_GRID_PIXELS);
+    }
+
+    #[test]
+    #[ignore = "full-resolution 5×8 stress regression; run explicitly"]
+    fn high_entropy_xy_sheet_fits_archive_and_can_be_previewed_and_reindexed() {
+        let (w, h) = (1536, 2048);
+        let mut noise = vec![0; (w * h * 4) as usize];
+        StdRng::seed_from_u64(231).fill_bytes(&mut noise);
+        let cell = RgbaImage::from_raw(w, h, noise).unwrap();
+        let mut png = Cursor::new(Vec::new());
+        cell.write_to(&mut png, ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let canvas = render_xy_grid(
+            (5, 8),
+            "X",
+            Some("Y"),
+            &vec!["X".into(); 5],
+            &vec!["Y".into(); 8],
+            |_| Ok(&png),
+        )
+        .unwrap();
+        let (width, height) = canvas.dimensions();
+        let area = u64::from(width) * u64::from(height);
+        assert!(area <= MAX_GRID_PIXELS && area > MAX_GRID_PIXELS * 99 / 100);
+        let cell_w = (width - GAP * 2 - GLYPH) / 5 - GAP - 2;
+        let cell_h = (height - HEADER) / 8 - GAP - 2;
+        assert!((4 * cell_w).abs_diff(3 * cell_h) <= 4);
+        assert!(cell_w < w && cell_h < h);
+
+        let recipe = GenerationRecipe {
+            width: w,
+            height: h,
+            ..Default::default()
+        };
+        let resolved = ResolvedPrompt {
+            prompt: "xy-grid".into(),
+            seed: 42,
+            ..Default::default()
+        };
+        let sheet = encode_archival_grid(canvas, &recipe, &resolved).unwrap();
+        assert!(sheet.len() <= MAX_GRID_PNG_BYTES);
+        let dir = tempfile::tempdir().unwrap();
+        let db = StudioDb::in_memory().unwrap();
+        let image =
+            archive_generated_png(&db, dir.path(), &sheet, &recipe, &resolved, None).unwrap();
+        drop(sheet);
+        let core = StudioCore::new(
+            db,
+            Arc::new(MemoryCredentialVault::default()),
+            Arc::new(FakeNovelAiGateway::default()),
+        )
+        .unwrap();
+        core.update_settings(StudioSettings {
+            archive_dir: dir.path().to_str().unwrap().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(core
+            .archive_thumbnail(&image.id)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        let rebuilt = StudioDb::in_memory().unwrap();
+        assert_eq!(reindex_archive_directory(&rebuilt, dir.path()).unwrap(), 1);
+    }
 }

@@ -549,20 +549,23 @@ struct IndexedPng {
 
 impl IndexedPng {
     fn get(db: &StudioDb, id: &str) -> StudioResult<Self> {
-        db.connection()
-            .query_row(
-                "SELECT path, png_sha256, width, height FROM archived_images WHERE id=?1",
-                [id],
-                |row| {
-                    Ok(Self {
-                        path: row.get(0)?,
-                        digest: row.get(1)?,
-                        dimensions: (row.get(2)?, row.get(3)?),
-                    })
-                },
-            )
-            .optional()?
-            .ok_or_else(missing)
+        Self::get_with_connection(&db.connection(), id)
+    }
+
+    fn get_with_connection(conn: &rusqlite::Connection, id: &str) -> StudioResult<Self> {
+        conn.query_row(
+            "SELECT path, png_sha256, width, height FROM archived_images WHERE id=?1",
+            [id],
+            |row| {
+                Ok(Self {
+                    path: row.get(0)?,
+                    digest: row.get(1)?,
+                    dimensions: (row.get(2)?, row.get(3)?),
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(missing)
     }
 
     fn read(&self) -> StudioResult<Vec<u8>> {
@@ -603,8 +606,32 @@ pub fn delete_archived_image_record(
     id: &str,
     delete_file: bool,
 ) -> StudioResult<()> {
+    // Keep the check and deletion under the same lock as the worker's cell
+    // commit. A sample can already be indexed before its cell link is written.
+    let conn = db.connection();
+    let in_use: bool = conn.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM xy_sweeps AS sweep, json_each(sweep.sweep_json, '$.cells') AS cell
+           WHERE json_extract(sweep.sweep_json, '$.grid_archive_id') IS NULL AND (
+               json_extract(cell.value, '$.archived_image_id') = ?1 OR EXISTS (
+                   SELECT 1 FROM queue_archive_samples AS sample WHERE sample.archive_id=?1
+                   AND sample.item_id=json_extract(cell.value, '$.item_id')
+               ) OR EXISTS (
+                   SELECT 1 FROM queue_items AS item, json_each(item.item_json, '$.archivedImageIds') AS image
+                   WHERE image.value=?1 AND item.id=json_extract(cell.value, '$.item_id')
+               )
+           )
+         )",
+        [id],
+        |row| row.get(0),
+    )?;
+    if in_use {
+        return Err(StudioError::Validation(
+            "此图片正在用于 XY 拼图。请完成拼图，或移除未完成的 XY 队列任务后再删除。".into(),
+        ));
+    }
     if delete_file {
-        let png = IndexedPng::get(db, id)?;
+        let png = IndexedPng::get_with_connection(&conn, id)?;
         match fs::symlink_metadata(&png.path) {
             Ok(_) => {
                 if png.digest.is_none() {
@@ -619,11 +646,7 @@ pub fn delete_archived_image_record(
             Err(error) => return Err(error.into()),
         }
     }
-    if db
-        .connection()
-        .execute("DELETE FROM archived_images WHERE id=?1", [id])?
-        == 0
-    {
+    if conn.execute("DELETE FROM archived_images WHERE id=?1", [id])? == 0 {
         return Err(missing());
     }
     Ok(())

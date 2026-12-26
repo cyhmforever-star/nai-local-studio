@@ -4,10 +4,17 @@ use super::store::write_items;
 use crate::{
     db::StudioDb,
     domain::{GenerationRecipe, QueueItem, QueueStatus},
+    vibe::image_sha256,
+    xy::MAX_GRID_PNG_BYTES,
     StudioError, StudioResult,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Read},
+    path::Path,
+};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct SweepCell {
@@ -102,11 +109,67 @@ pub(super) fn record_cell(
     Ok(sweep.finalizer_id.is_some().then_some(sweep))
 }
 
-pub(super) fn record_grid(db: &StudioDb, mut sweep: SweepContext, id: &str) -> StudioResult<()> {
-    sweep.grid_archive_id = Some(id.to_owned());
+/// The path and fingerprint are durable before publication, so either side of
+/// the file/index boundary can recover the exact sheet without reading cells.
+#[derive(Deserialize, Serialize)]
+pub(super) struct GridOutput {
+    pub path: String,
+    pub sha256: String,
+}
+
+impl GridOutput {
+    pub(super) fn read_png(&self) -> StudioResult<Option<Vec<u8>>> {
+        let path = Path::new(&self.path);
+        let info = match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let changed = || StudioError::Validation("XY 拼图路径已被占用或文件已被更改。".into());
+        if !info.is_file()
+            || info.len() > MAX_GRID_PNG_BYTES as u64
+            || fs::canonicalize(path)? != path
+        {
+            return Err(changed());
+        }
+        let mut bytes = Vec::with_capacity(info.len() as usize);
+        File::open(path)?
+            .take(MAX_GRID_PNG_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_GRID_PNG_BYTES || image_sha256(&bytes) != self.sha256 {
+            return Err(changed());
+        }
+        Ok(Some(bytes))
+    }
+}
+
+pub(super) fn grid_output(db: &StudioDb, sweep_id: &str) -> StudioResult<Option<GridOutput>> {
+    let raw: Option<String> = db.connection().query_row(
+        "SELECT json_extract(sweep_json, '$.grid_output') FROM xy_sweeps WHERE id=?1",
+        [sweep_id],
+        |row| row.get(0),
+    )?;
+    raw.map(|raw| serde_json::from_str(&raw).map_err(|_| StudioError::Database))
+        .transpose()
+}
+
+pub(super) fn reserve_grid(db: &StudioDb, sweep_id: &str, output: &GridOutput) -> StudioResult<()> {
+    let raw = serde_json::to_string(output).map_err(|_| StudioError::Database)?;
     if db.connection().execute(
-        "UPDATE xy_sweeps SET sweep_json=?1 WHERE id=?2",
-        params![json(&sweep)?, sweep.sweep_id],
+        "UPDATE xy_sweeps SET sweep_json=json_set(sweep_json, '$.grid_output', json(?2))
+         WHERE id=?1 AND json_extract(sweep_json, '$.grid_archive_id') IS NULL",
+        params![sweep_id, raw],
+    )? != 1
+    {
+        return Err(StudioError::Database);
+    }
+    Ok(())
+}
+
+pub(super) fn record_grid(db: &StudioDb, sweep_id: &str, id: &str) -> StudioResult<()> {
+    if db.connection().execute(
+        "UPDATE xy_sweeps SET sweep_json=json_set(sweep_json, '$.grid_archive_id', ?2)
+         WHERE id=?1 AND EXISTS (SELECT 1 FROM archived_images WHERE id=?2)",
+        params![sweep_id, id],
     )? != 1
     {
         return Err(StudioError::Database);
