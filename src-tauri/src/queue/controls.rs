@@ -1,6 +1,6 @@
 //! Queue commands serialize read/modify/write with worker claims. No lock is
 //! held over network I/O, and a running request stays non-removable until settled.
-use super::{store, GenerationQueue, QueueState};
+use super::{store, sweeps, GenerationQueue};
 use crate::{
     domain::{QueueItem, QueueStatus},
     studio::StudioCore,
@@ -24,19 +24,6 @@ impl GenerationQueue {
             core.event_sink().emit_queue(items);
         }
         result
-    }
-}
-
-impl QueueState {
-    fn prune_sweeps(&mut self, items: &[QueueItem]) {
-        // Once a required, unfinished cell has been removed the grid cannot finish.
-        self.sweeps.retain(|_, sweep| {
-            sweep
-                .item_ids
-                .iter()
-                .zip(&sweep.cell_pngs)
-                .all(|(id, png)| png.is_some() || items.iter().any(|item| item.id == *id))
-        });
     }
 }
 
@@ -71,12 +58,20 @@ impl StudioCore {
             .filter(|i| matches!(i.status, QueueStatus::Paused | QueueStatus::Pending))
             .collect();
         if !runnable.is_empty() {
-            let recipes: Vec<_> = runnable.iter().map(|i| &i.recipe).collect();
-            let prices = self.authorize_batch(&recipes, allow_paid_spend_token.as_deref())?;
-            for (item, price) in runnable.iter_mut().zip(prices) {
+            let mut generation = Vec::new();
+            for item in &mut runnable {
                 item.status = QueueStatus::Pending;
-                item.estimated_anlas = price;
                 item.error = None;
+                if !sweeps::has_archived_cell(item) {
+                    generation.push(item);
+                }
+            }
+            if !generation.is_empty() {
+                let recipes: Vec<_> = generation.iter().map(|i| &i.recipe).collect();
+                let prices = self.authorize_batch(&recipes, allow_paid_spend_token.as_deref())?;
+                for (item, price) in generation.into_iter().zip(prices) {
+                    item.estimated_anlas = price;
+                }
             }
             store::update_queue_items(self.db(), runnable.into_iter().map(|i| &*i))?;
         }
@@ -126,8 +121,10 @@ impl StudioCore {
                 "Only failed, cancelled, paused, or uncertain items can be retried".into(),
             ));
         }
-        item.estimated_anlas =
-            self.authorize_batch(&[&item.recipe], allow_paid_spend_token.as_deref())?[0];
+        if !sweeps::has_archived_cell(&item) {
+            item.estimated_anlas =
+                self.authorize_batch(&[&item.recipe], allow_paid_spend_token.as_deref())?[0];
+        }
         item.status = state.initial_status();
         item.error = None;
         store::update_queue_item(self.db(), &item)?;
@@ -141,7 +138,7 @@ impl StudioCore {
     }
 
     pub fn remove_queue_item(&self, id: &str) -> StudioResult<Vec<QueueItem>> {
-        let mut state = self.queue().state.lock();
+        let state = self.queue().state.lock();
         if self.queue_item(id)?.status == QueueStatus::Running {
             return Err(StudioError::Validation(
                 "Wait for the running request to settle before removing it".into(),
@@ -149,17 +146,15 @@ impl StudioCore {
         }
         store::remove_queue_item(self.db(), id)?;
         let items = self.list_queue()?;
-        state.prune_sweeps(&items);
         drop(state);
         self.event_sink().emit_queue(items.clone());
         Ok(items)
     }
 
     pub fn clear_finished_queue(&self) -> StudioResult<Vec<QueueItem>> {
-        let mut state = self.queue().state.lock();
+        let state = self.queue().state.lock();
         store::clear_finished_queue_items(self.db())?;
         let items = self.list_queue()?;
-        state.prune_sweeps(&items);
         drop(state);
         self.event_sink().emit_queue(items.clone());
         Ok(items)

@@ -3,6 +3,7 @@
 mod controls;
 pub mod events;
 pub mod store;
+mod sweeps;
 mod worker;
 
 pub use events::{NoopEventSink, RecordingEventSink, StudioEventSink};
@@ -15,7 +16,8 @@ use crate::{
 };
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
+use sweeps::{SweepCell, SweepContext};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -34,39 +36,11 @@ pub fn xy_parameter_title(parameter: XyParameter) -> &'static str {
     }
 }
 
-pub(crate) struct SweepContext {
-    pub sweep_id: String,
-    pub base_recipe: GenerationRecipe,
-    pub seed: u64,
-    pub cols: usize,
-    pub rows: usize,
-    pub x_title: String,
-    pub y_title: Option<String>,
-    pub x_labels: Vec<String>,
-    pub y_labels: Vec<String>,
-    pub item_ids: Vec<String>,
-    pub cell_pngs: Vec<Option<Vec<u8>>>,
-    pub composed: bool,
-}
-
-struct CompletedSweep {
-    base_recipe: GenerationRecipe,
-    seed: u64,
-    cols: usize,
-    rows: usize,
-    x_title: String,
-    y_title: Option<String>,
-    x_labels: Vec<String>,
-    y_labels: Vec<String>,
-    cell_pngs: Vec<Vec<u8>>,
-}
-
 #[derive(Default)]
 struct QueueState {
     paused: bool,
     worker_active: bool,
     cancel_requested: Option<String>,
-    sweeps: HashMap<String, SweepContext>,
 }
 
 impl QueueState {
@@ -105,44 +79,6 @@ impl GenerationQueue {
 
     pub fn subscribe_active(&self) -> watch::Receiver<bool> {
         self.active_tx.subscribe()
-    }
-
-    fn record_sweep_cell(
-        &self,
-        sweep_id: &str,
-        item_id: &str,
-        png: Vec<u8>,
-    ) -> Option<CompletedSweep> {
-        let mut state = self.state.lock();
-        let ready = {
-            let ctx = state.sweeps.get_mut(sweep_id)?;
-            if ctx.composed {
-                return None;
-            }
-            let idx = ctx.item_ids.iter().position(|id| id == item_id)?;
-            ctx.cell_pngs[idx] = Some(png);
-            ctx.cell_pngs.iter().all(Option::is_some)
-        };
-        if !ready {
-            return None;
-        }
-        let mut ctx = state.sweeps.remove(sweep_id)?;
-        ctx.composed = true;
-        let cell_pngs = ctx
-            .cell_pngs
-            .into_iter()
-            .collect::<Option<Vec<Vec<u8>>>>()?;
-        Some(CompletedSweep {
-            base_recipe: ctx.base_recipe,
-            seed: ctx.seed,
-            cols: ctx.cols,
-            rows: ctx.rows,
-            x_title: ctx.x_title,
-            y_title: ctx.y_title,
-            x_labels: ctx.x_labels,
-            y_labels: ctx.y_labels,
-            cell_pngs,
-        })
     }
 }
 
@@ -218,6 +154,12 @@ pub(crate) fn enqueue_xy_sweep(
     let recipes = xy_recipes(cells, spec.recipe.seed);
     let mut base_recipe = spec.recipe;
     base_recipe.seed = Some(seed);
+    base_recipe.n_samples = 1;
+    // Queue items own conditioning data; the grid's representative recipe
+    // must not retain or export private inputs or learned Vibe vectors.
+    base_recipe.img2img = None;
+    base_recipe.precise_references.clear();
+    base_recipe.vibes.clear();
     let sweep = SweepContext {
         sweep_id: Uuid::new_v4().simple().to_string(),
         base_recipe,
@@ -231,9 +173,9 @@ pub(crate) fn enqueue_xy_sweep(
             .map(|y| xy_parameter_title(y.parameter).into()),
         x_labels,
         y_labels,
-        item_ids: Vec::new(),
-        cell_pngs: vec![None; cols * rows],
-        composed: false,
+        cells: Vec::new(),
+        finalizer_id: None,
+        grid_archive_id: None,
     };
     submit(core, recipes, Some(sweep), token.as_deref())
 }
@@ -242,10 +184,10 @@ pub(crate) fn enqueue_xy_sweep(
 fn submit(
     core: &StudioCore,
     recipes: Vec<GenerationRecipe>,
-    sweep: Option<SweepContext>,
+    mut sweep: Option<SweepContext>,
     token: Option<&str>,
 ) -> StudioResult<Vec<QueueItem>> {
-    let mut state = core.queue().state.lock();
+    let state = core.queue().state.lock();
     let prices = core.authorize_batch(&recipes.iter().collect::<Vec<_>>(), token)?;
     let now = Utc::now().timestamp();
     let items: Vec<_> = recipes
@@ -268,11 +210,16 @@ fn submit(
             }
         })
         .collect();
-    store::insert_queue_items(core.db(), &items)?;
-    if let Some(mut ctx) = sweep {
-        ctx.item_ids = items.iter().map(|i| i.id.clone()).collect();
-        state.sweeps.insert(ctx.sweep_id.clone(), ctx);
+    if let Some(ctx) = &mut sweep {
+        ctx.cells = items
+            .iter()
+            .map(|i| SweepCell {
+                item_id: i.id.clone(),
+                archived_image_id: None,
+            })
+            .collect();
     }
+    store::insert_queue_items_with_sweep(core.db(), &items, sweep.as_ref())?;
     let all = core.list_queue()?;
     drop(state);
     core.event_sink().emit_queue(all);

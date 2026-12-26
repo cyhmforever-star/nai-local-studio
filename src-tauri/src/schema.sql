@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS queue_items (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS queue_status ON queue_items(status, created_at);
+CREATE TABLE IF NOT EXISTS xy_sweeps (
+    id TEXT PRIMARY KEY NOT NULL,
+    sweep_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS archived_images (
     id TEXT PRIMARY KEY NOT NULL,
     path TEXT NOT NULL UNIQUE,

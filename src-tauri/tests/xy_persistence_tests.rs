@@ -1,0 +1,395 @@
+use image::{ImageFormat, Rgba, RgbaImage};
+use nai_studio::{
+    db::StudioDb,
+    domain::{
+        AccountState, ArchivedImage, CharacterPosition, CharacterPrompt, CostEstimate,
+        DenoisingFrame, GeneratedArtifact, GenerationRecipe, ModelId, QueueItem, QueueStatus,
+        StudioSettings, VibeItem, XyAxis, XyParameter, XySweepSpec,
+    },
+    gateway::{FakeNovelAiGateway, GatewayCall},
+    metadata::{embed_png_text_chunks, extract_raw_metadata, reverse_import_from_bytes},
+    queue::StudioEventSink,
+    studio::StudioCore,
+    vault::MemoryCredentialVault,
+};
+use serde_json::json;
+use std::{
+    fs,
+    io::Cursor,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use tempfile::TempDir;
+
+const SEED: u64 = 2_345_678_901;
+const COLORS: [[u8; 4]; 4] = [
+    [255, 0, 0, 255],
+    [0, 255, 0, 255],
+    [0, 0, 255, 255],
+    [255, 0, 255, 255],
+];
+
+struct PauseAfter(Mutex<Option<(usize, StudioCore)>>);
+
+impl StudioEventSink for PauseAfter {
+    fn emit_account(&self, _: Option<AccountState>) {}
+    fn emit_denoising_frame(&self, _: DenoisingFrame) {}
+    fn emit_queue(&self, _: Vec<QueueItem>) {}
+    fn emit_guardrail(&self, _: CostEstimate) {}
+    fn emit_archive_indexed(&self, _: ArchivedImage) {
+        let core = {
+            let mut state = self.0.lock().unwrap();
+            let Some((remaining, _)) = state.as_mut() else {
+                return;
+            };
+            *remaining -= 1;
+            if *remaining != 0 {
+                return;
+            }
+            state.take().unwrap().1
+        };
+        core.pause_queue().unwrap();
+    }
+}
+
+fn spec() -> XySweepSpec {
+    XySweepSpec {
+        recipe: GenerationRecipe {
+            model: ModelId::V45Full,
+            prompt: "柚子, blue sky".into(),
+            negative_prompt: "rain".into(),
+            seed: Some(SEED),
+            ..Default::default()
+        },
+        x: XyAxis {
+            parameter: XyParameter::Scale,
+            values: vec!["5".into(), "7".into()],
+        },
+        y: Some(XyAxis {
+            parameter: XyParameter::Steps,
+            values: vec!["20".into(), "23".into()],
+        }),
+    }
+}
+
+fn fixture(gateway: &FakeNovelAiGateway, colors: &[[u8; 4]]) {
+    let comment = json!({"prompt": "blue sky", "seed": SEED, "steps": 23}).to_string();
+    for &color in colors {
+        let mut png = Cursor::new(Vec::new());
+        RgbaImage::from_pixel(16, 16, Rgba(color))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let png = embed_png_text_chunks(
+            &png.into_inner(),
+            &[
+                ("Comment", &comment),
+                ("Source", ModelId::V45Full.as_str()),
+                ("Description", "fake-private-cell-chunk"),
+            ],
+        )
+        .unwrap();
+        gateway.push_generation(Ok((vec![], GeneratedArtifact { images: vec![png] })));
+    }
+}
+
+fn open(path: &Path, archive: &Path) -> (StudioCore, Arc<FakeNovelAiGateway>) {
+    let gateway = Arc::new(FakeNovelAiGateway::default());
+    gateway.set_subscription(Ok(json!({
+        "tier": 3, "active": true,
+        "trainingStepsLeft": {"fixedTrainingStepsLeft": 10000, "purchasedTrainingSteps": 2500},
+        "usage": {"percent": 100.0, "isNegative": false}
+    })));
+    let vault = Arc::new(MemoryCredentialVault::default());
+    let core = StudioCore::new(StudioDb::open(path).unwrap(), vault, gateway.clone()).unwrap();
+    core.save_api_token("pst-fake-xy-persistence-test-token")
+        .unwrap();
+    core.update_settings(StudioSettings {
+        archive_dir: archive.to_str().unwrap().into(),
+        request_interval_ms: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    (core, gateway)
+}
+
+fn pause_after(core: &StudioCore, count: usize) {
+    core.clone()
+        .with_event_sink(Arc::new(PauseAfter(Mutex::new(Some((
+            count,
+            core.clone(),
+        ))))));
+}
+
+fn grid(core: &StudioCore) -> Vec<ArchivedImage> {
+    core.list_archived_images(Some("xy-grid".into()), None, None, false, 20, 0)
+        .unwrap()
+}
+
+fn sweep_count(path: &Path) -> usize {
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM xy_sweeps", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn assert_sent(gateway: &FakeNovelAiGateway, count: usize) {
+    assert_eq!(
+        gateway
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, GatewayCall::GenerateImage { .. }))
+            .count(),
+        count
+    );
+}
+
+#[tokio::test]
+async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("studio.sqlite");
+    let archive = temp.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let mut spec = spec();
+    spec.recipe.use_coords = true;
+    spec.recipe.characters = vec![CharacterPrompt {
+        prompt: "artist at desk".into(),
+        uc: "standing".into(),
+        position: Some(CharacterPosition { x: 0.15, y: 0.85 }),
+        enabled: true,
+    }];
+    spec.recipe.vibes = vec![VibeItem {
+        id: "fake-vibe-id".into(),
+        name: "test-only inactive Vibe".into(),
+        image_base64: Some("fake-private-original".into()),
+        thumbnail: Some("fake-private-thumbnail".into()),
+        information_extracted: 1.0,
+        strength: 0.6,
+        mask: Some("fake-private-mask".into()),
+        encodings: vec![],
+        enabled: false,
+    }];
+    let recipe = spec.recipe.clone();
+    {
+        let (core, gateway) = open(&db, &archive);
+        core.refresh_account_state().await.unwrap();
+        fixture(&gateway, &COLORS[..2]);
+        pause_after(&core, 2);
+        core.enqueue_xy_sweep(spec, None).unwrap();
+        core.wait_for_queue_idle().await;
+        assert_eq!(
+            core.list_queue()
+                .unwrap()
+                .iter()
+                .map(|i| i.status)
+                .collect::<Vec<_>>(),
+            [
+                QueueStatus::Completed,
+                QueueStatus::Completed,
+                QueueStatus::Paused,
+                QueueStatus::Paused,
+            ]
+        );
+        assert!(grid(&core).is_empty());
+        assert_sent(&gateway, 2);
+        core.clear_finished_queue().unwrap();
+        assert_eq!(
+            sweep_count(&db),
+            1,
+            "clearing archived rows must preserve grid progress"
+        );
+    }
+    let (core, gateway) = open(&db, &archive);
+    assert_eq!(core.list_queue().unwrap().len(), 2);
+    assert_sent(&gateway, 0);
+    core.refresh_account_state().await.unwrap();
+    fixture(&gateway, &COLORS[2..]);
+    core.resume_queue(None).unwrap();
+    core.wait_for_queue_idle().await;
+    assert_sent(&gateway, 2);
+    let entries = grid(&core);
+    assert_eq!(
+        entries.len(),
+        1,
+        "the remaining two cells should finish the same sweep"
+    );
+    let image = image::open(&entries[0].path).unwrap().into_rgba8();
+    let mut centers = Vec::new();
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if x > 0
+            && y > 0
+            && COLORS.contains(&pixel.0)
+            && image.get_pixel(x - 1, y) != pixel
+            && image.get_pixel(x, y - 1) != pixel
+        {
+            centers.push(pixel.0);
+        }
+    }
+    assert_eq!(centers, COLORS, "cells must stay in row-major axis order");
+    assert_eq!(
+        sweep_count(&db),
+        0,
+        "settled sweeps must release their plan"
+    );
+    assert!(entries[0].recipe.vibes.is_empty());
+    let bytes = fs::read(&entries[0].path).unwrap();
+    let fields = extract_raw_metadata(&bytes).unwrap();
+    assert_eq!(fields["Description"], "xy-grid");
+    assert!(!fields.contains_key("naidata"));
+    assert!(fields.values().all(|v| !v.contains("fake-private-")));
+    let imported = reverse_import_from_bytes(&bytes, false).unwrap().recipe;
+    assert_eq!(imported.prompt, format!("xy-grid, {}", recipe.prompt));
+    assert_eq!(imported.negative_prompt, recipe.negative_prompt);
+    assert_eq!(
+        (imported.width, imported.height),
+        (recipe.width, recipe.height)
+    );
+    assert_eq!(imported.characters, recipe.characters);
+
+    let (rebuilt, _) = open(&temp.path().join("rebuilt.sqlite"), &archive);
+    assert_eq!(rebuilt.reindex_archive().unwrap(), 5);
+    let entries = grid(&rebuilt);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].seed, SEED);
+    assert_eq!(entries[0].model, ModelId::V45Full);
+    assert!(entries[0].tags.contains(&"xy-grid".into()));
+}
+
+#[tokio::test]
+async fn failed_grid_retries_locally_without_credentials_or_rebilling() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("studio.sqlite");
+    let archive = temp.path().join("archive");
+    let moved = temp.path().join("moved.png");
+    fs::create_dir(&archive).unwrap();
+    let finalizer_id;
+    {
+        let (core, gateway) = open(&db, &archive);
+        core.refresh_account_state().await.unwrap();
+        fixture(&gateway, &COLORS);
+        pause_after(&core, 1);
+        core.enqueue_xy_sweep(spec(), None).unwrap();
+        core.wait_for_queue_idle().await;
+        let path = core
+            .list_archived_images(None, None, None, false, 10, 0)
+            .unwrap()
+            .remove(0)
+            .path;
+        fs::rename(&path, &moved).unwrap();
+
+        core.resume_queue(None).unwrap();
+        core.wait_for_queue_idle().await;
+        let queue = core.list_queue().unwrap();
+        assert!(queue[..3]
+            .iter()
+            .all(|item| item.status == QueueStatus::Completed));
+        let finalizer = queue.last().unwrap();
+        assert_eq!(finalizer.status, QueueStatus::Failed);
+        assert!(finalizer
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("重试只在本地合成"));
+        assert!(queue.iter().all(|item| item.archived_image_ids.len() == 1));
+        assert!(grid(&core).is_empty());
+        assert_eq!(sweep_count(&db), 1);
+        assert_sent(&gateway, 4);
+        // Restore the original (same path and digest), rather than regenerating.
+        fs::rename(&moved, path).unwrap();
+        finalizer_id = finalizer.id.clone();
+    }
+    // Simulate a crash after the final cell's progress was committed, before
+    // the local grid job could settle. Even a paid cell must not POST again.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE queue_items SET status='Running', item_json=json_set(item_json,
+         '$.status','Running','$.estimatedAnlas',100) WHERE id=?1",
+            [&finalizer_id],
+        )
+        .unwrap();
+    let (core, gateway) = open(&db, &archive);
+    assert_eq!(
+        core.list_queue().unwrap().last().unwrap().status,
+        QueueStatus::Failed
+    );
+    core.clear_api_token().unwrap();
+    core.pause_queue().unwrap();
+    core.retry_queue_item(&finalizer_id, None).unwrap();
+    assert_eq!(
+        core.list_queue().unwrap().last().unwrap().status,
+        QueueStatus::Paused
+    );
+    core.resume_queue(None).unwrap();
+    core.wait_for_queue_idle().await;
+    assert!(gateway.calls().is_empty(), "a grid retry is strictly local");
+    assert_eq!(grid(&core).len(), 1);
+    assert_eq!(sweep_count(&db), 0);
+    assert!(core
+        .list_queue()
+        .unwrap()
+        .iter()
+        .all(|item| item.status == QueueStatus::Completed));
+    assert_eq!(fs::read_dir(archive).unwrap().count(), 5);
+}
+
+#[tokio::test]
+async fn removing_or_clearing_unarchived_cells_releases_plans_without_deleting_pngs() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("studio.sqlite");
+    let archive = temp.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let (core, gateway) = open(&db, &archive);
+    core.refresh_account_state().await.unwrap();
+    fixture(&gateway, &COLORS[..1]);
+    pause_after(&core, 1);
+    let first = core.enqueue_xy_sweep(spec(), None).unwrap();
+    core.wait_for_queue_idle().await;
+    assert_eq!(sweep_count(&db), 1);
+    core.remove_queue_item(&first[1].id).unwrap();
+    assert_eq!(sweep_count(&db), 0);
+
+    let second = core.enqueue_xy_sweep(spec(), None).unwrap();
+    assert_eq!(sweep_count(&db), 1);
+    core.cancel_queue_item(&second[0].id).unwrap();
+    core.clear_finished_queue().unwrap();
+    assert_eq!(sweep_count(&db), 0);
+    assert_eq!(fs::read_dir(archive).unwrap().count(), 1);
+    assert_sent(&gateway, 1);
+}
+
+#[tokio::test]
+async fn partial_grid_preserves_cells_and_finishes_after_only_the_missing_cell_is_retried() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("studio.sqlite");
+    let archive = temp.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let (core, gateway) = open(&db, &archive);
+    core.refresh_account_state().await.unwrap();
+    fixture(&gateway, &COLORS[..1]);
+    gateway.push_generation(Err(nai_studio::StudioError::HttpStatus(422)));
+    fixture(&gateway, &COLORS[2..]);
+    let batch = core.enqueue_xy_sweep(spec(), None).unwrap();
+    core.wait_for_queue_idle().await;
+
+    let partial = core.list_queue().unwrap();
+    assert_eq!(partial[1].status, QueueStatus::Failed);
+    assert!(partial[1].error.is_some());
+    assert_eq!(
+        partial
+            .iter()
+            .map(|i| i.archived_image_ids.len())
+            .sum::<usize>(),
+        3
+    );
+    assert!(grid(&core).is_empty());
+    assert_eq!(sweep_count(&db), 1);
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), 3);
+
+    fixture(&gateway, &COLORS[1..2]);
+    core.retry_queue_item(&batch[1].id, None).unwrap();
+    core.wait_for_queue_idle().await;
+    assert_sent(&gateway, 5);
+    assert_eq!(grid(&core).len(), 1);
+    assert_eq!(sweep_count(&db), 0);
+    assert_eq!(fs::read_dir(archive).unwrap().count(), 5);
+}

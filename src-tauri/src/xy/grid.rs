@@ -1,8 +1,11 @@
 use super::{cell_count, invalid, label};
-use crate::error::StudioResult;
+use crate::{
+    domain::{GenerationRecipe, ResolvedPrompt},
+    error::StudioResult,
+};
 use font8x8::{UnicodeFonts, BASIC_FONTS};
 use image::{imageops, ImageFormat, ImageReader, Rgba, RgbaImage};
-use std::{fmt::Write, io::Cursor};
+use std::{fmt::Write as _, io::Cursor, io::Write as _};
 
 const BACKGROUND: Rgba<u8> = Rgba([0x13, 0x15, 0x1c, 255]);
 const BORDER: Rgba<u8> = Rgba([0x2a, 0x2f, 0x3d, 255]);
@@ -17,11 +20,15 @@ const HEADER: u32 = GLYPH * 2 + GAP * 3;
 const MAX_CELL_PIXELS: u64 = 16_777_216;
 const MAX_CANVAS_PIXELS: u64 = 160 * 1024 * 1024;
 
-/// Get the common bounding box without retaining a second grid of decoded pixels.
-fn cell_size(pngs: &[Vec<u8>]) -> StudioResult<(u32, u32)> {
+/// Get the common bounding box with only one archived PNG in memory at a time.
+fn cell_size<B: AsRef<[u8]>>(
+    total: usize,
+    read_cell: &mut impl FnMut(usize) -> StudioResult<B>,
+) -> StudioResult<(u32, u32)> {
     let (mut width, mut height) = (0, 0);
-    for bytes in pngs {
-        let (w, h) = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
+    for index in 0..total {
+        let bytes = read_cell(index)?;
+        let (w, h) = ImageReader::with_format(Cursor::new(bytes.as_ref()), ImageFormat::Png)
             .into_dimensions()
             .map_err(|_| invalid("Invalid XY cell PNG"))?;
         width = width.max(w);
@@ -108,16 +115,42 @@ pub fn compose_xy_grid_png(
     y_labels: &[String],
     cell_pngs: &[Vec<u8>],
 ) -> StudioResult<Vec<u8>> {
+    if cell_count(cols, rows)? != cell_pngs.len() {
+        return Err(invalid("XY images must match the grid"));
+    }
+    let canvas = render_xy_grid(
+        (cols, rows),
+        x_title,
+        y_title,
+        x_labels,
+        y_labels,
+        |index| Ok(&cell_pngs[index]),
+    )?;
+    let mut png = Cursor::new(Vec::new());
+    canvas
+        .write_to(&mut png, ImageFormat::Png)
+        .map_err(|_| invalid("Could not encode XY grid"))?;
+    Ok(png.into_inner())
+}
+
+pub(crate) fn render_xy_grid<B: AsRef<[u8]>>(
+    (cols, rows): (usize, usize),
+    x_title: &str,
+    y_title: Option<&str>,
+    x_labels: &[String],
+    y_labels: &[String],
+    mut read_cell: impl FnMut(usize) -> StudioResult<B>,
+) -> StudioResult<RgbaImage> {
     let total = cell_count(cols, rows)?;
     let valid_y_labels = if y_title.is_some() || rows > 1 {
         y_labels.len() == rows
     } else {
         y_labels.len() <= 1
     };
-    if total != cell_pngs.len() || x_labels.len() != cols || !valid_y_labels {
-        return Err(invalid("XY labels and images must match the grid"));
+    if x_labels.len() != cols || !valid_y_labels {
+        return Err(invalid("XY labels must match the grid"));
     }
-    let (cell_w, cell_h) = cell_size(cell_pngs)?;
+    let (cell_w, cell_h) = cell_size(total, &mut read_cell)?;
     let x = caption(x_title);
     let x_labels: Vec<_> = x_labels.iter().map(|s| caption(s)).collect();
     let y = y_title.map(caption);
@@ -159,7 +192,7 @@ pub fn compose_xy_grid_png(
         let start = left + col as u32 * (slot_w + GAP);
         draw_text(&mut canvas, start, label_y, slot_w, text);
     }
-    for (row, pngs) in cell_pngs.chunks_exact(cols).enumerate() {
+    for row in 0..rows {
         let top = HEADER + row as u32 * (slot_h + GAP);
         if has_y && row < y_labels.len() {
             draw_text(
@@ -170,8 +203,9 @@ pub fn compose_xy_grid_png(
                 &y_labels[row],
             );
         }
-        for (col, png) in pngs.iter().enumerate() {
-            let image = image::load_from_memory_with_format(png, ImageFormat::Png)
+        for col in 0..cols {
+            let png = read_cell(row * cols + col)?;
+            let image = image::load_from_memory_with_format(png.as_ref(), ImageFormat::Png)
                 .map_err(|_| invalid("Invalid XY cell PNG"))?;
             let image = if image.width() != cell_w || image.height() != cell_h {
                 image.resize(cell_w, cell_h, imageops::FilterType::Lanczos3)
@@ -191,9 +225,77 @@ pub fn compose_xy_grid_png(
             );
         }
     }
-    let mut png = Cursor::new(Vec::new());
-    canvas
-        .write_to(&mut png, ImageFormat::Png)
+    Ok(canvas)
+}
+
+/// Use the existing reverse-import contract, with representative cell settings
+/// (not the oversized sheet dimensions). Allow-list text and scalar fields;
+/// neither the cell's PNG chunks nor serialized conditioning data is copied.
+pub(crate) fn encode_archival_grid(
+    mut canvas: RgbaImage,
+    recipe: &GenerationRecipe,
+    resolved: &ResolvedPrompt,
+) -> StudioResult<Vec<u8>> {
+    use serde_json::json;
+
+    // Remove the original alpha LSBs too, so a crop cannot recover a cell's
+    // stealth metadata. Preserve opaque and fully transparent pixels exactly.
+    for pixel in canvas.pixels_mut() {
+        let alpha = &mut pixel[3];
+        *alpha = (*alpha & !1) | (*alpha >> 7);
+    }
+    let characters: Vec<_> = resolved
+        .characters
+        .iter()
+        .map(|c| {
+            json!({
+                "prompt": c.prompt, "uc": c.uc, "center": c.position, "enabled": c.enabled,
+            })
+        })
+        .collect();
+    let source = recipe.model.as_str();
+    let comment = json!({
+        "model": source,
+        "prompt": resolved.prompt,
+        "uc": resolved.negative_prompt,
+        "characterPrompts": characters,
+        "use_coords": recipe.use_coords,
+        "seed": resolved.seed,
+        "width": recipe.width,
+        "height": recipe.height,
+        "steps": recipe.steps,
+        "scale": recipe.scale,
+        "cfg_rescale": recipe.cfg_rescale,
+        "sampler": recipe.sampler,
+        "noise_schedule": recipe.noise_schedule,
+        "n_samples": 1,
+        "straight_alpha": recipe.straight_alpha,
+        "tag_hint_qt": 0,
+        "tag_hint_uc_preset": 0,
+    });
+    let err = |_| invalid("Could not encode XY grid");
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, canvas.width(), canvas.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_compression(png::Compression::Balanced);
+    encoder
+        .add_itxt_chunk("Software".into(), "NAI Desktop Studio".into())
+        .map_err(err)?;
+    encoder
+        .add_itxt_chunk("Source".into(), source.into())
+        .map_err(err)?;
+    encoder
+        .add_itxt_chunk("Description".into(), "xy-grid".into())
+        .map_err(err)?;
+    encoder
+        .add_itxt_chunk("Comment".into(), comment.to_string())
+        .map_err(err)?;
+    let mut writer = encoder.write_header().map_err(err)?;
+    let mut stream = writer.stream_writer_with_size(64 * 1024).map_err(err)?;
+    stream
+        .write_all(canvas.as_raw())
         .map_err(|_| invalid("Could not encode XY grid"))?;
-    Ok(png.into_inner())
+    stream.finish().map_err(err)?;
+    writer.finish().map_err(err)?;
+    Ok(png)
 }
