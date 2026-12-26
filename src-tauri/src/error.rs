@@ -16,6 +16,8 @@ pub enum StudioError {
     VaultUnavailable,
     #[error("The active credential changed during this request")]
     AccountChanged,
+    #[error("Another copy of NAI Local Studio owns this database")]
+    DatabaseInUse,
     #[error("Cannot access the studio database")]
     Database,
     #[error("Select a valid local archive directory")]

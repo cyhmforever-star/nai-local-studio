@@ -53,19 +53,33 @@ fn json_metadata(bytes: &[u8]) -> Option<RawMetadata> {
 /// PNG text takes precedence, then EXIF, then alpha LSBs. Retain ancillary
 /// PNG fields (notably naidata) even when the settings live in another container.
 pub fn extract_raw_metadata(bytes: &[u8]) -> StudioResult<RawMetadata> {
+    extract_with(bytes, |fields| fields.contains_key("Comment").then_some(()))
+        .map(|(fields, ())| fields)
+}
+
+// An editor may have written an unrelated Comment. Only stop at a container
+// that the caller can actually use. Defer expensive alpha decoding until last.
+fn extract_with<T>(
+    bytes: &[u8],
+    parse: impl Fn(&RawMetadata) -> Option<T>,
+) -> StudioResult<(RawMetadata, T)> {
     let mut fields = png_chunks::png_text_chunks(bytes);
-    if fields.contains_key("Comment") {
-        return Ok(fields);
+    if let Some(value) = parse(&fields) {
+        return Ok((fields, value));
     }
-    let comment = |fields: &RawMetadata| fields.contains_key("Comment");
-    let fallback = match exif::extract(bytes).filter(comment) {
-        Some(fields) => fields,
-        None => stealth::extract(bytes)?
-            .filter(comment)
-            .ok_or_else(|| StudioError::NoMetadata("Missing Comment".into()))?,
-    };
-    fields.extend(fallback);
-    Ok(fields)
+    if let Some(exif) = exif::extract(bytes) {
+        if let Some(value) = parse(&exif) {
+            fields.extend(exif);
+            return Ok((fields, value));
+        }
+    }
+    if let Some(stealth) = stealth::extract(bytes)? {
+        if let Some(value) = parse(&stealth) {
+            fields.extend(stealth);
+            return Ok((fields, value));
+        }
+    }
+    Err(StudioError::NoMetadata("No usable Comment".into()))
 }
 mod prompts;
 mod reverse;

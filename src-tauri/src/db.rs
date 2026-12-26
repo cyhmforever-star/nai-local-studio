@@ -4,37 +4,66 @@ use crate::{
 };
 use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{params, Connection};
-use std::path::Path;
+use std::{
+    fs::{File, OpenOptions, TryLockError},
+    path::Path,
+};
 
 pub struct StudioDb {
     connection: Mutex<Connection>,
+    // Held until the last StudioCore (including its worker) has gone away.
+    _owner: Option<File>,
 }
 
 impl StudioDb {
     pub fn open(path: impl AsRef<Path>) -> StudioResult<Self> {
-        Self::initialize(Connection::open(path)?)
+        let path = path.as_ref();
+        // SQLite serializes transactions, not a worker's entire POST. An OS
+        // lock must precede migrations and interrupted-queue recovery. Leave
+        // the empty sidecar in place; closing the handle releases the lock.
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let owner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        match owner.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(StudioError::DatabaseInUse),
+            Err(TryLockError::Error(err)) => return Err(err.into()),
+        }
+        Self::initialize(Connection::open(path)?, Some(owner))
     }
 
     pub fn in_memory() -> StudioResult<Self> {
-        Self::initialize(Connection::open_in_memory()?)
+        Self::initialize(Connection::open_in_memory()?, None)
     }
 
-    fn initialize(mut conn: Connection) -> StudioResult<Self> {
+    fn initialize(mut conn: Connection, owner: Option<File>) -> StudioResult<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
         let tx = conn.transaction()?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
             0 => {
                 tx.execute_batch(include_str!("schema.sql"))?;
                 write_settings(&tx, &StudioSettings::default())?;
-                tx.pragma_update(None, "user_version", 1)?;
+                tx.pragma_update(None, "user_version", 2)?;
             }
-            1 => {}
+            1 => {
+                // Don't scan external drives at startup. Legacy rows are bound
+                // to their PNG on first preview, never by a delete command.
+                tx.execute_batch("ALTER TABLE archived_images ADD COLUMN png_sha256 TEXT")?;
+                tx.pragma_update(None, "user_version", 2)?;
+            }
+            2 => {}
             // Don't let an older binary modify a newer schema.
             _ => return Err(StudioError::Database),
         }
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(conn),
+            _owner: owner,
         })
     }
 

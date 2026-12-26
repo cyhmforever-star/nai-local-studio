@@ -1,0 +1,410 @@
+//! One worker owns each claim from Pending through settlement. Only an explicit
+//! 429 may be retried; in particular, a lost paid Vibe response stops dependents.
+use super::{store, CompletedSweep, GenerationQueue, QueueState};
+use crate::{
+    archive::archive_png_as,
+    domain::{GenerationRecipe, QueueItem, QueueStatus, ResolvedPrompt},
+    gateway::PreviewCallback,
+    library::apply_snippets_and_wildcards,
+    protocol::request::prepare_generation_request,
+    studio::StudioCore,
+    vibe::encode_or_get_cached_vibe,
+    xy::compose_xy_grid_png,
+    StudioError, StudioResult,
+};
+use rand::{rngs::StdRng, SeedableRng};
+use std::{future::Future, path::Path, sync::Arc, time::Duration};
+use uuid::Uuid;
+
+const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+
+impl GenerationQueue {
+    pub(super) fn start_worker_if_idle(&self, core: StudioCore) {
+        let mut state = self.state.lock();
+        if state.paused || state.worker_active {
+            return;
+        }
+        state.worker_active = true;
+        self.active_tx.send_replace(true);
+        drop(state);
+        // Sync IPC commands may run on the WebView thread, outside any Tokio context.
+        tauri::async_runtime::spawn(
+            Worker {
+                core,
+                owns_slot: true,
+            }
+            .run(),
+        );
+    }
+
+    fn release(&self, state: &mut QueueState) {
+        state.worker_active = false;
+        self.active_tx.send_replace(false);
+    }
+}
+
+struct Worker {
+    core: StudioCore,
+    owns_slot: bool,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.owns_slot {
+            let queue = self.core.queue();
+            queue.release(&mut queue.state.lock());
+        }
+    }
+}
+
+impl Worker {
+    fn claim(&mut self) -> StudioResult<Option<(QueueItem, Uuid)>> {
+        let queue = self.core.queue();
+        let mut state = queue.state.lock();
+        if !state.paused {
+            if let Some(mut item) = store::next_pending_queue_item(self.core.db())? {
+                item.status = QueueStatus::Running;
+                item.error = None;
+                store::update_queue_item(self.core.db(), &item)?;
+                state.cancel_requested = None;
+                return Ok(Some((item, self.core.credential_scope())));
+            }
+        }
+        // Release atomically with the empty check. A successor can start as soon
+        // as the lock is dropped; our Drop must not clear that worker's slot.
+        self.owns_slot = false;
+        queue.release(&mut state);
+        Ok(None)
+    }
+
+    async fn run(mut self) {
+        if let Err(err) = self.drain().await {
+            // A failed local transition must never be followed by another POST.
+            self.core.queue().state.lock().paused = true;
+            eprintln!("Queue stopped: {err}");
+        }
+    }
+
+    async fn drain(&mut self) -> StudioResult<()> {
+        while let Some((mut item, scope)) = self.claim()? {
+            let core = &self.core;
+            core.event_sink().emit_queue(core.list_queue()?);
+            let result = execute(core, &mut item, scope).await;
+            let pause = match result {
+                Ok(()) => {
+                    item.status = QueueStatus::Completed;
+                    false
+                }
+                Err(failure) => {
+                    item.status = failure.status;
+                    item.error = failure.message;
+                    failure.pause_remaining
+                }
+            };
+            let items = {
+                let mut state = core.queue().state.lock();
+                store::update_queue_item(core.db(), &item)?;
+                state.cancel_requested = None;
+                if pause {
+                    let items = store::transition_status_bulk(
+                        core.db(),
+                        QueueStatus::Pending,
+                        QueueStatus::Paused,
+                    )?;
+                    state.paused |= items.iter().any(|i| i.status == QueueStatus::Paused);
+                    items
+                } else {
+                    core.list_queue()?
+                }
+            };
+            let more = items.iter().any(|i| i.status == QueueStatus::Pending);
+            core.event_sink().emit_queue(items);
+            if item.status == QueueStatus::Completed
+                && item.estimated_anlas > 0
+                && scope == core.credential_scope()
+            {
+                core.refresh_account_state_best_effort().await;
+            }
+            let interval_ms = core.settings().request_interval_ms;
+            if more && interval_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(u64::from(interval_ms))).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Failure {
+    status: QueueStatus,
+    message: Option<String>,
+    pause_remaining: bool,
+}
+
+impl Failure {
+    fn pause(message: impl ToString) -> Self {
+        Self {
+            status: QueueStatus::Paused,
+            message: Some(message.to_string()),
+            pause_remaining: true,
+        }
+    }
+
+    fn uncertain(message: impl ToString, pause_remaining: bool) -> Self {
+        Self {
+            status: QueueStatus::MaybeProcessed,
+            message: Some(message.to_string()),
+            pause_remaining,
+        }
+    }
+}
+
+impl From<StudioError> for Failure {
+    fn from(error: StudioError) -> Self {
+        Self {
+            status: QueueStatus::Failed,
+            pause_remaining: matches!(
+                error,
+                StudioError::InsufficientAnlas
+                    | StudioError::Unauthorized
+                    | StudioError::MissingToken
+                    | StudioError::VaultUnavailable
+                    | StudioError::Database
+            ),
+            message: Some(error.to_string()),
+        }
+    }
+}
+
+struct Request<'a> {
+    core: &'a StudioCore,
+    scope: Uuid,
+    id: &'a str,
+    recipe: &'a GenerationRecipe,
+    discounted: bool,
+    paid: bool,
+}
+
+impl Request<'_> {
+    fn check(&self) -> Result<(), Failure> {
+        if self.core.queue().state.lock().cancel_requested.as_deref() == Some(self.id) {
+            return Err(Failure {
+                status: QueueStatus::Cancelled,
+                message: None,
+                pause_remaining: false,
+            });
+        }
+        if self.scope != self.core.credential_scope() {
+            return Err(Failure::pause("凭据已更改，请核对当前账号后继续。"));
+        }
+        Ok(())
+    }
+
+    // An encoding or 429 backoff can outlive the subscription. Reuse the
+    // pricing rule rather than maintaining another copy of eligibility here.
+    fn check_discount(&self) -> Result<(), Failure> {
+        if self.discounted
+            && self.core.settings().anlas_guardrail_enabled
+            && self.core.quote(&[self.recipe])?.opus_discount == 0
+        {
+            return Err(Failure::pause("免费额度已变化，请重新确认费用后继续。"));
+        }
+        Ok(())
+    }
+
+    async fn send<T, F: Future<Output = StudioResult<T>>>(
+        &self,
+        vibe: bool,
+        mut send: impl FnMut() -> F,
+    ) -> Result<T, Failure> {
+        let mut attempt = 0;
+        loop {
+            self.check()?;
+            match send().await {
+                Ok(result) => return Ok(result),
+                Err(StudioError::RateLimited) if attempt < MAX_RATE_LIMIT_RETRIES => {
+                    tokio::time::sleep(self.core.queue().retry_base_backoff() * (1_u32 << attempt))
+                        .await;
+                    attempt += 1;
+                    self.check()?;
+                    if self.discounted && self.core.settings().anlas_guardrail_enabled {
+                        refresh_quota(self.core).await?;
+                        self.check()?;
+                        self.check_discount()?;
+                    }
+                }
+                Err(StudioError::MaybeProcessed(message)) => {
+                    return Err(Failure::uncertain(message, vibe))
+                }
+                Err(err @ (StudioError::Network | StudioError::HttpStatus(408 | 500..=599)))
+                    if vibe || self.paid =>
+                {
+                    let stage = if vibe { "Vibe 编码" } else { "图像生成" };
+                    return Err(Failure::uncertain(
+                        format!("{stage}结果不明，请核对余额后再重试：{err}"),
+                        vibe,
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
+async fn refresh_quota(core: &StudioCore) -> Result<(), Failure> {
+    core.refresh_account_state()
+        .await
+        .map(|_| ())
+        .map_err(|err| {
+            Failure::pause(format!(
+                "无法核实免费额度，已暂停发送。请刷新账户后继续：{err}"
+            ))
+        })
+}
+
+async fn execute(core: &StudioCore, item: &mut QueueItem, scope: Uuid) -> Result<(), Failure> {
+    let token = core.require_token()?;
+    let archive_dir = core
+        .writable_archive_dir()
+        .map_err(|err| Failure::pause(format!("归档目录不可写，请检查目录后继续：{err}")))?;
+    let mut rng = StdRng::from_entropy();
+    let expanded = apply_snippets_and_wildcards(core.db(), &item.recipe, &mut rng)?;
+    let prepared = prepare_generation_request(&expanded, &mut rng)?;
+    let mut request = Request {
+        core,
+        scope,
+        id: &item.id,
+        recipe: &item.recipe,
+        paid: item.estimated_anlas > 0,
+        discounted: false,
+    };
+    request.check()?;
+    // A cached discount or a presumed cache hit is not permission to spend more.
+    // Check the subscription only when a full-price request could exceed consent.
+    let mut price = core.quote(&[&item.recipe])?;
+    if price.estimate.total_anlas + price.opus_discount > item.estimated_anlas {
+        if core.settings().anlas_guardrail_enabled {
+            refresh_quota(core).await?;
+        } else {
+            core.refresh_account_state_best_effort().await;
+        }
+        request.check()?;
+        price = core.quote(&[&item.recipe])?;
+    }
+    let actual = price.estimate.total_anlas;
+    if actual > item.estimated_anlas && core.settings().anlas_guardrail_enabled {
+        return Err(Failure::pause(format!(
+            "预计费用已从 {} 增至 {actual} Anlas，请重新确认后继续。",
+            item.estimated_anlas
+        )));
+    }
+    if actual != item.estimated_anlas {
+        item.estimated_anlas = actual;
+        store::update_queue_item(core.db(), item)?;
+    }
+    request.paid = actual > 0;
+    request.discounted = price.opus_discount > 0;
+
+    let mut encodings = Vec::with_capacity(prepared.vibes.len());
+    for &vibe in &prepared.vibes {
+        let encoded = request
+            .send(true, || {
+                encode_or_get_cached_vibe(
+                    core.db(),
+                    core.gateway().as_ref(),
+                    &token,
+                    vibe,
+                    expanded.model,
+                )
+            })
+            .await?;
+        encodings.push(encoded.encoding);
+    }
+    if !encodings.is_empty() {
+        request.check_discount()?;
+    }
+    let compiled = prepared.finish(encodings)?;
+    item.resolved = Some(compiled.resolved.clone());
+    request.check()?;
+    store::update_queue_item(core.db(), item)?;
+    core.event_sink().emit_queue(core.list_queue()?);
+    let sink = core.event_sink();
+    let preview: PreviewCallback = Arc::new(move |frame| sink.emit_denoising_frame(frame));
+    let stream = core.settings().stream_previews;
+    let artifact = request
+        .send(false, || {
+            core.gateway()
+                .generate_image(&token, compiled.request.clone(), stream, preview.clone())
+        })
+        .await?;
+
+    // A response already received must be archived even if cancellation raced it.
+    for bytes in &artifact.images {
+        let archived = archive_png_as(
+            core.db(),
+            &archive_dir,
+            bytes,
+            &item.recipe,
+            &compiled.resolved,
+            compiled.effective_model,
+            None,
+        )
+        .map_err(|err| {
+            Failure::uncertain(
+                format!("已收到生成结果，但归档失败，请检查本地目录和余额：{err}"),
+                true,
+            )
+        })?;
+        item.archived_image_ids.push(archived.id.clone());
+        core.event_sink().emit_archive_indexed(archived);
+    }
+    if artifact.images.len() != item.recipe.n_samples as usize {
+        return Err(Failure::uncertain(
+            "返回图片数量与请求不符，已保留收到的图片。请核对余额。",
+            true,
+        ));
+    }
+    if let (Some(sweep_id), Some(png)) =
+        (item.sweep_id.as_deref(), artifact.images.into_iter().next())
+    {
+        if let Some(done) = core.queue().record_sweep_cell(sweep_id, &item.id, png) {
+            if let Err(err) = archive_grid(core, &archive_dir, done) {
+                item.error = Some(format!("单图已保存，XY 拼图失败：{err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn archive_grid(core: &StudioCore, dir: &Path, done: CompletedSweep) -> StudioResult<()> {
+    let png = compose_xy_grid_png(
+        done.cols,
+        done.rows,
+        &done.x_title,
+        done.y_title.as_deref(),
+        &done.x_labels,
+        &done.y_labels,
+        &done.cell_pngs,
+    )?;
+    let prompt = if done.base_recipe.prompt.trim().is_empty() {
+        "xy-grid".to_owned()
+    } else {
+        format!("xy-grid, {}", done.base_recipe.prompt.trim())
+    };
+    let resolved = ResolvedPrompt {
+        prompt,
+        negative_prompt: done.base_recipe.negative_prompt.clone(),
+        seed: done.seed,
+        characters: done.base_recipe.characters.clone(),
+    };
+    let grid = archive_png_as(
+        core.db(),
+        dir,
+        &png,
+        &done.base_recipe,
+        &resolved,
+        done.base_recipe.model,
+        None,
+    )?;
+    core.event_sink().emit_archive_indexed(grid);
+    Ok(())
+}

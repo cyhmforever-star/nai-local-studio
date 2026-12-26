@@ -85,7 +85,9 @@ pub async fn send_encode_vibe_http(
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(StudioError::Unauthorized),
         StatusCode::PAYMENT_REQUIRED => return Err(StudioError::InsufficientAnlas),
         StatusCode::TOO_MANY_REQUESTS => return Err(StudioError::RateLimited),
-        status if status.is_server_error() => return Err(uncertain()),
+        status if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT => {
+            return Err(uncertain())
+        }
         status if !status.is_success() => return Err(StudioError::HttpStatus(status.as_u16())),
         _ => {}
     }

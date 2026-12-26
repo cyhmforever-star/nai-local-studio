@@ -128,6 +128,544 @@ async fn setup_studio() -> (
     (core, gateway, sink, temp)
 }
 
+fn successful_image(gateway: &FakeNovelAiGateway) {
+    gateway.set_generation(Ok((
+        vec![],
+        GeneratedArtifact {
+            images: vec![make_png(32, 32, [1, 2, 3, 255])],
+        },
+    )));
+}
+
+fn depleted_subscription() -> serde_json::Value {
+    let mut subscription = opus_subscription();
+    subscription["usage"]["isNegative"] = json!(true);
+    subscription
+}
+
+fn paid_confirmation(err: StudioError) -> String {
+    match err {
+        StudioError::GuardrailConfirmationRequired(est) => est.allow_paid_spend_token.unwrap(),
+        other => panic!("expected a paid confirmation, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pricing_and_encoder_agree_when_source_has_a_parameterless_vector() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    let mut vibe = core
+        .prepare_vibe_from_image(
+            STANDARD.encode(make_png(32, 32, [40, 70, 10, 255])),
+            "Ink".into(),
+            1.0,
+            0.7,
+        )
+        .unwrap();
+    vibe.encodings.push(EncodedVibePayload {
+        model: ModelId::V45Full,
+        params_sha256: String::new(),
+        encoding: "legacy".into(),
+    });
+    let recipe = GenerationRecipe {
+        model: ModelId::V45Full,
+        vibes: vec![vibe],
+        ..Default::default()
+    };
+    let quote = core.estimate_generation_cost(&recipe, 3).unwrap();
+    assert_eq!(quote.total_anlas, 2);
+    assert!(core.estimate_generation_cost(&recipe, 0).is_err());
+    assert!(core.estimate_generation_cost(&recipe, 101).is_err());
+    let token = paid_confirmation(
+        core.enqueue_generation(recipe.clone(), 3, None)
+            .unwrap_err(),
+    );
+    assert_eq!(quote.allow_paid_spend_token, Some(token.clone()));
+    assert!(gateway.calls().is_empty());
+    gateway.set_vibe(Err(StudioError::HttpStatus(408)));
+    let batch = core.enqueue_generation(recipe, 3, Some(token)).unwrap();
+    assert_eq!(
+        batch
+            .iter()
+            .map(|item| item.estimated_anlas)
+            .collect::<Vec<_>>(),
+        [2, 0, 0]
+    );
+    core.wait_for_queue_idle().await;
+    let queue = core.list_queue().unwrap();
+    assert_eq!(queue[0].status, QueueStatus::MaybeProcessed);
+    assert!(queue[1..]
+        .iter()
+        .all(|item| item.status == QueueStatus::Paused));
+}
+
+#[tokio::test]
+async fn a_429_does_not_reuse_a_depleted_discount() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    gateway.push_subscription(Ok(opus_subscription()));
+    gateway.set_subscription(Ok(depleted_subscription()));
+    gateway.push_generation(Err(StudioError::RateLimited));
+    successful_image(&gateway);
+    core.enqueue_generation(GenerationRecipe::default(), 1, None)
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    assert_eq!(core.list_queue().unwrap()[0].status, QueueStatus::Paused);
+    assert_eq!(
+        gateway
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, GatewayCall::GenerateImage { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_unarchivable_response_is_not_a_safe_failure_or_a_reason_to_keep_spending() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    let recipe = GenerationRecipe {
+        steps: 32,
+        effort: EffortMode::High,
+        ..Default::default()
+    };
+    let quote = core.estimate_generation_cost(&recipe, 2).unwrap();
+    gateway.set_generation(Ok((
+        vec![],
+        GeneratedArtifact {
+            images: vec![b"partial png".to_vec()],
+        },
+    )));
+    core.enqueue_generation(recipe, 2, quote.allow_paid_spend_token)
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    let queue = core.list_queue().unwrap();
+    assert_eq!(queue[0].status, QueueStatus::MaybeProcessed);
+    assert_eq!(queue[1].status, QueueStatus::Paused);
+    assert_eq!(
+        gateway
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, GatewayCall::GenerateImage { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn archive_indexes_wire_model_but_preserves_editable_recipe() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    successful_image(&gateway);
+    let recipe = GenerationRecipe {
+        model: ModelId::V5Full,
+        effort: EffortMode::Medium,
+        ..Default::default()
+    };
+    core.enqueue_generation(recipe.clone(), 1, None).unwrap();
+    core.wait_for_queue_idle().await;
+    let indexed = core
+        .list_archived_images(None, None, Some(ModelId::V5FullMedium), false, 20, 0)
+        .unwrap();
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed[0].recipe, recipe);
+    assert!(indexed[0].path.contains("_v5medium_"));
+}
+
+#[tokio::test]
+async fn gallery_refuses_replaced_files_and_symlinks_but_can_remove_the_index() {
+    let (core, gateway, _, temp) = setup_studio().await;
+    successful_image(&gateway);
+    core.enqueue_generation(GenerationRecipe::default(), 1, None)
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    let images = core
+        .list_archived_images(None, None, None, false, 20, 0)
+        .unwrap();
+    let image = &images[0];
+    core.read_archived_image_data_url(&image.id).unwrap();
+    let replacement = make_png(32, 32, [200, 30, 2, 255]);
+    fs::write(&image.path, &replacement).unwrap();
+    assert!(core.delete_archived_image(&image.id, true).is_err());
+    assert_eq!(fs::read(&image.path).unwrap(), replacement);
+    fs::write(&image.path, b"not a PNG").unwrap();
+    assert!(core.read_archived_image_data_url(&image.id).is_err());
+    let untouched = temp.path().join("unrelated.png");
+    fs::write(&untouched, &replacement).unwrap();
+    #[cfg(unix)]
+    {
+        fs::remove_file(&image.path).unwrap();
+        std::os::unix::fs::symlink(&untouched, &image.path).unwrap();
+        assert!(core.read_archived_image_data_url(&image.id).is_err());
+        assert!(core.delete_archived_image(&image.id, true).is_err());
+    }
+    core.delete_archived_image(&image.id, false).unwrap();
+    assert_eq!(fs::read(untouched).unwrap(), replacement);
+}
+
+#[test]
+fn a_second_studio_cannot_recover_another_instances_live_queue() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("studio.sqlite");
+    let db = StudioDb::open(&path).unwrap();
+    let running = QueueItem {
+        id: "being-generated".into(),
+        recipe: GenerationRecipe::default(),
+        resolved: None,
+        status: QueueStatus::Running,
+        estimated_anlas: 17,
+        error: None,
+        sweep_id: None,
+        archived_image_ids: vec![],
+        created_at: 1,
+    };
+    store::insert_queue_items(&db, &[running]).unwrap();
+    let reopen = || {
+        StudioCore::new(
+            StudioDb::open(&path)?,
+            Arc::new(MemoryCredentialVault::default()),
+            Arc::new(FakeNovelAiGateway::default()),
+        )
+    };
+    let second = reopen();
+    assert_eq!(
+        store::load_queue_items(&db).unwrap()[0].status,
+        QueueStatus::Running
+    );
+    assert!(matches!(second, Err(StudioError::DatabaseInUse)));
+    drop(db);
+    let recovered = reopen().unwrap();
+    assert_eq!(
+        recovered.list_queue().unwrap()[0].status,
+        QueueStatus::MaybeProcessed
+    );
+}
+
+#[test]
+fn legacy_gallery_is_upgraded_without_removing_or_rewriting_originals() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("studio.sqlite");
+    let db = StudioDb::open(&path).unwrap();
+    let png = make_png(32, 32, [20, 90, 40, 255]);
+    let image = nai_studio::archive::archive_generated_png(
+        &db,
+        temp.path(),
+        &png,
+        &GenerationRecipe::default(),
+        &Default::default(),
+        None,
+    )
+    .unwrap();
+    nai_studio::archive::set_archived_image_starred(&db, &image.id, true).unwrap();
+    db.connection()
+        .execute_batch(
+            "ALTER TABLE archived_images DROP COLUMN png_sha256; PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    drop(db);
+
+    let open = || {
+        StudioCore::new(
+            StudioDb::open(&path).unwrap(),
+            Arc::new(MemoryCredentialVault::default()),
+            Arc::new(FakeNovelAiGateway::default()),
+        )
+        .unwrap()
+    };
+    let core = open();
+    let favourites = core
+        .list_archived_images(None, None, None, true, 10, 0)
+        .unwrap();
+    assert_eq!(favourites.len(), 1);
+    assert_eq!(favourites[0].id, image.id);
+    assert!(core.delete_archived_image(&image.id, true).is_err());
+    assert_eq!(fs::read(&image.path).unwrap(), png);
+    core.read_archived_image_data_url(&image.id).unwrap();
+    drop(core);
+
+    // A first preview binds the old row permanently, even across a restart.
+    let core = open();
+    let replacement = make_png(32, 32, [90, 90, 40, 255]);
+    fs::write(&image.path, &replacement).unwrap();
+    assert!(core.read_archived_image_data_url(&image.id).is_err());
+    assert!(core.delete_archived_image(&image.id, true).is_err());
+    assert_eq!(fs::read(&image.path).unwrap(), replacement);
+    fs::write(&image.path, png).unwrap();
+    core.delete_archived_image(&image.id, true).unwrap();
+    assert!(!std::path::Path::new(&image.path).exists());
+}
+
+#[derive(Default)]
+struct HeldGateway {
+    started: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl NovelAiGateway for HeldGateway {
+    async fn fetch_account_state(
+        &self,
+        _token: &str,
+    ) -> nai_studio::StudioResult<nai_studio::domain::AccountState> {
+        nai_studio::gateway::parse_subscription(&opus_subscription())
+    }
+
+    async fn generate_image(
+        &self,
+        _token: &str,
+        _request: serde_json::Value,
+        _stream: bool,
+        _preview: nai_studio::gateway::PreviewCallback,
+    ) -> nai_studio::StudioResult<GeneratedArtifact> {
+        self.started.notify_one();
+        self.finish.notified().await;
+        Ok(GeneratedArtifact {
+            images: vec![make_png(32, 32, [7, 9, 20, 255])],
+        })
+    }
+}
+
+async fn held_batch() -> (StudioCore, Arc<HeldGateway>, TempDir) {
+    let temp = TempDir::new().unwrap();
+    let gateway = Arc::new(HeldGateway::default());
+    let core = StudioCore::new(
+        StudioDb::in_memory().unwrap(),
+        Arc::new(MemoryCredentialVault::default()),
+        gateway.clone(),
+    )
+    .unwrap();
+    core.save_api_token(TEST_TOKEN).unwrap();
+    core.refresh_account_state().await.unwrap();
+    core.update_settings(StudioSettings {
+        request_interval_ms: 0,
+        archive_dir: temp.path().to_string_lossy().into_owned(),
+        ..core.settings()
+    })
+    .unwrap();
+    core.enqueue_generation(GenerationRecipe::default(), 2, None)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gateway.started.notified())
+        .await
+        .unwrap();
+    (core, gateway, temp)
+}
+
+#[tokio::test]
+async fn in_flight_request_settles_once_after_cancel_and_credential_change() {
+    let (core, gateway, _dir) = held_batch().await;
+    let id = &core.list_queue().unwrap()[0].id;
+    assert_eq!(
+        core.cancel_queue_item(id).unwrap()[0].status,
+        QueueStatus::Running
+    );
+    assert!(core.remove_queue_item(id).is_err());
+    assert!(core.retry_queue_item(id, None).is_err());
+    assert_eq!(core.clear_finished_queue().unwrap().len(), 2);
+    core.clear_api_token().unwrap();
+    assert_eq!(core.list_queue().unwrap()[1].status, QueueStatus::Paused);
+    gateway.finish.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_queue_idle())
+        .await
+        .unwrap();
+    let queue = core.list_queue().unwrap();
+    assert_eq!(queue[0].status, QueueStatus::Completed);
+    assert_eq!(queue[0].archived_image_ids.len(), 1);
+    assert_eq!(queue[1].status, QueueStatus::Paused);
+    assert!(core.account_state().is_none());
+}
+
+#[tokio::test]
+async fn archive_loss_after_post_does_not_recreate_the_directory_or_resubmit() {
+    let (core, gateway, dir) = held_batch().await;
+    fs::remove_dir(dir.path()).unwrap();
+    gateway.finish.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_queue_idle())
+        .await
+        .unwrap();
+    let queue = core.list_queue().unwrap();
+    assert_eq!(queue[0].status, QueueStatus::MaybeProcessed);
+    assert_eq!(queue[1].status, QueueStatus::Paused);
+    assert!(!dir.path().exists());
+}
+
+#[tokio::test]
+async fn invalid_local_generation_input_is_rejected_before_paid_vibe_encoding() {
+    let (core, gateway, _, _dir) = setup_studio().await;
+    let vibe = core
+        .prepare_vibe_from_image(
+            STANDARD.encode(make_png(32, 32, [40, 70, 10, 255])),
+            "Ink".into(),
+            1.0,
+            0.7,
+        )
+        .unwrap();
+    let recipe = GenerationRecipe {
+        model: ModelId::V45Full,
+        vibes: vec![vibe],
+        img2img: Some(nai_studio::domain::Img2Img {
+            image_base64: STANDARD.encode(b"broken image"),
+            strength: 0.5,
+            noise: 0.0,
+        }),
+        ..Default::default()
+    };
+    let token = paid_confirmation(
+        core.enqueue_generation(recipe.clone(), 1, None)
+            .unwrap_err(),
+    );
+    core.enqueue_generation(recipe, 1, Some(token)).unwrap();
+    core.wait_for_queue_idle().await;
+    assert!(!gateway.calls().iter().any(|c| matches!(
+        c,
+        GatewayCall::EncodeVibe { .. } | GatewayCall::GenerateImage { .. }
+    )));
+    assert_eq!(core.list_queue().unwrap()[0].status, QueueStatus::Failed);
+}
+
+#[tokio::test]
+async fn sync_command_thread_can_start_the_worker() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    successful_image(&gateway);
+    let caller = core.clone();
+    std::thread::spawn(move || caller.enqueue_generation(GenerationRecipe::default(), 1, None))
+        .join()
+        .unwrap()
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    assert_eq!(core.list_queue().unwrap()[0].status, QueueStatus::Completed);
+}
+
+#[tokio::test]
+async fn depleted_battery_stops_the_next_free_request_and_resume_persists_new_price() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    successful_image(&gateway);
+    gateway.push_subscription(Ok(opus_subscription()));
+    gateway.set_subscription(Ok(depleted_subscription()));
+    core.enqueue_generation(GenerationRecipe::default(), 2, None)
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    let queue = core.list_queue().unwrap();
+    assert_eq!(queue[0].status, QueueStatus::Completed);
+    assert_eq!(queue[1].status, QueueStatus::Paused);
+    assert!(queue[1].error.is_some());
+    assert_eq!(
+        gateway
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, GatewayCall::GenerateImage { .. }))
+            .count(),
+        1
+    );
+
+    let token = paid_confirmation(core.resume_queue(None).unwrap_err());
+    gateway.set_generation(Err(StudioError::Network));
+    let resumed = core.resume_queue(Some(token)).unwrap();
+    assert!(resumed[1].estimated_anlas > 0);
+    core.wait_for_queue_idle().await;
+    let after = core.list_queue().unwrap();
+    assert_eq!(after[1].status, QueueStatus::MaybeProcessed);
+    assert_eq!(after[1].estimated_anlas, resumed[1].estimated_anlas);
+}
+
+#[tokio::test]
+async fn unverifiable_free_quota_never_sends_a_generation() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    successful_image(&gateway);
+    gateway.set_subscription(Err(StudioError::Network));
+    core.enqueue_generation(GenerationRecipe::default(), 1, None)
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    assert_eq!(core.list_queue().unwrap()[0].status, QueueStatus::Paused);
+    assert!(!gateway
+        .calls()
+        .iter()
+        .any(|call| matches!(call, GatewayCall::GenerateImage { .. })));
+}
+
+#[tokio::test]
+async fn uncertain_paid_vibe_is_not_implicitly_repeated_by_the_next_item() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    let vibe = core
+        .prepare_vibe_from_image(
+            STANDARD.encode(make_png(32, 32, [1, 2, 3, 255])),
+            "Watercolor".into(),
+            1.0,
+            0.6,
+        )
+        .unwrap();
+    let recipe = GenerationRecipe {
+        model: ModelId::V45Full,
+        vibes: vec![vibe],
+        ..Default::default()
+    };
+    gateway.set_vibe(Err(StudioError::Network));
+    let token = paid_confirmation(
+        core.enqueue_generation(recipe.clone(), 2, None)
+            .unwrap_err(),
+    );
+    core.enqueue_generation(recipe, 2, Some(token)).unwrap();
+    core.wait_for_queue_idle().await;
+    let queue = core.list_queue().unwrap();
+    assert_eq!(queue[0].status, QueueStatus::MaybeProcessed);
+    assert_eq!(queue[1].status, QueueStatus::Paused);
+    assert_eq!(
+        gateway
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, GatewayCall::EncodeVibe { .. }))
+            .count(),
+        1
+    );
+    paid_confirmation(core.resume_queue(None).unwrap_err());
+}
+
+#[tokio::test]
+async fn disconnected_archive_stops_before_spending_or_recreating_the_folder() {
+    let (core, gateway, _, temp) = setup_studio().await;
+    successful_image(&gateway);
+    let archive = temp.path().join("archive");
+    fs::remove_dir(&archive).unwrap();
+    let recipe = GenerationRecipe {
+        steps: 32,
+        effort: EffortMode::High,
+        ..Default::default()
+    };
+    let token = paid_confirmation(
+        core.enqueue_generation(recipe.clone(), 2, None)
+            .unwrap_err(),
+    );
+    core.enqueue_generation(recipe, 2, Some(token)).unwrap();
+    core.wait_for_queue_idle().await;
+    assert!(gateway.calls().is_empty());
+    assert!(!archive.exists());
+    assert!(core
+        .list_queue()
+        .unwrap()
+        .iter()
+        .all(|item| item.status == QueueStatus::Paused));
+}
+
+#[tokio::test]
+async fn changing_credentials_invalidates_old_paid_confirmation() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    let recipe = GenerationRecipe {
+        steps: 32,
+        effort: EffortMode::High,
+        ..Default::default()
+    };
+    let token = paid_confirmation(
+        core.enqueue_generation(recipe.clone(), 1, None)
+            .unwrap_err(),
+    );
+    core.save_api_token("pst-test-replacement-7654321").unwrap();
+    core.refresh_account_state().await.unwrap();
+    gateway.clear_calls();
+    let new_token = paid_confirmation(
+        core.enqueue_generation(recipe, 1, Some(token.clone()))
+            .unwrap_err(),
+    );
+    assert_ne!(token, new_token);
+    assert!(core.list_queue().unwrap().is_empty());
+    assert!(gateway.calls().is_empty());
+}
+
 #[tokio::test]
 async fn opus_zero_anlas_batch_expands_wildcards_streams_previews_and_archives_verbatim() {
     let (core, gateway, sink, _temp) = setup_studio().await;
@@ -666,7 +1204,12 @@ async fn crash_recovery_pause_resume_cancel_tags_library_and_reverse_import() {
         archived_image_ids: vec![],
         created_at: 2,
     };
-    store::insert_queue_items(&db, &[stale_paid, stale_free]).unwrap();
+    let unsent = QueueItem {
+        id: "stale-pending".into(),
+        status: QueueStatus::Pending,
+        ..stale_paid.clone()
+    };
+    store::insert_queue_items(&db, &[stale_paid, stale_free, unsent]).unwrap();
     drop(db);
 
     // Reopen DB inside StudioCore: paid Running -> MaybeProcessed, free Running -> Paused.
@@ -681,9 +1224,11 @@ async fn crash_recovery_pause_resume_cancel_tags_library_and_reverse_import() {
     core.refresh_account_state().await.unwrap();
 
     let recovered = core.list_queue().unwrap();
-    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered.len(), 3);
     assert_eq!(recovered[0].status, QueueStatus::MaybeProcessed);
     assert_eq!(recovered[1].status, QueueStatus::Paused);
+    assert_eq!(recovered[2].status, QueueStatus::Paused);
+    core.cancel_queue_item("stale-pending").unwrap();
 
     // Cancel and clear_finished_queue (`MaybeProcessed` is retained for user inspection).
     core.cancel_queue_item("stale-free").unwrap();

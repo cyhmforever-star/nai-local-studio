@@ -1,14 +1,14 @@
 use crate::{
     archive::{
-        delete_archived_image_record, query_archived_images, reindex_archive_directory,
-        set_archived_image_starred,
+        delete_archived_image_record, query_archived_images, read_indexed_png,
+        reindex_archive_directory, set_archived_image_starred,
     },
     db::StudioDb,
     domain::{
         AccountState, ArchivedImage, BootstrapState, CharacterCard, CostEstimate,
-        EncodedVibePayload, GenerationRecipe, ModelId, QueueItem, QueueStatus, ReverseImportResult,
-        Snippet, StudioSettings, TagSuggestion, TagWeightAdjustment, TokenStatus, VibeItem,
-        Wildcard, XySweepSpec,
+        EncodedVibePayload, GenerationRecipe, ModelId, QueueItem, ReverseImportResult, Snippet,
+        StudioSettings, TagSuggestion, TagWeightAdjustment, TokenStatus, VibeItem, Wildcard,
+        XySweepSpec,
     },
     error::{StudioError, StudioResult},
     gateway::NovelAiGateway,
@@ -17,7 +17,7 @@ use crate::{
         list_snippets, list_wildcards, upsert_character_card, upsert_snippet, upsert_wildcard,
     },
     metadata::reverse_import_from_bytes,
-    pricing::{estimate_batch_cost_with_cache, verify_guardrail_confirmation},
+    pricing::{price_batch, verify_guardrail_confirmation, BatchPrice},
     queue::{
         self,
         events::{NoopEventSink, StudioEventSink},
@@ -32,7 +32,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -46,6 +46,7 @@ const TAG_SUGGESTION_LIMIT: usize = 30;
 #[derive(Default)]
 struct Session {
     revision: u64,
+    credential_scope: Uuid,
     account: Option<AccountState>,
 }
 
@@ -81,7 +82,10 @@ impl StudioCore {
                 db,
                 gateway,
                 vault,
-                session: Mutex::default(),
+                session: Mutex::new(Session {
+                    credential_scope: Uuid::new_v4(),
+                    ..Session::default()
+                }),
                 settings,
                 event_sink: RwLock::new(Arc::new(NoopEventSink)),
                 default_archive_dir: RwLock::new(fallback_dir),
@@ -123,15 +127,27 @@ impl StudioCore {
 
     pub(crate) fn effective_archive_dir(&self) -> StudioResult<PathBuf> {
         let configured = self.settings().archive_dir;
-        let dir = if configured.trim().is_empty() {
-            self.inner.default_archive_dir.read().clone()
-        } else {
-            PathBuf::from(configured)
-        };
+        if !configured.trim().is_empty() {
+            let dir = PathBuf::from(configured);
+            // A disconnected external volume must not be recreated on the system disk.
+            if !dir.is_absolute() || !dir.is_dir() {
+                return Err(StudioError::InvalidArchiveDirectory);
+            }
+            return Ok(dir);
+        }
+        let dir = self.inner.default_archive_dir.read().clone();
         if dir.as_os_str().is_empty() {
             return Err(StudioError::InvalidArchiveDirectory);
         }
         fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    pub(crate) fn writable_archive_dir(&self) -> StudioResult<PathBuf> {
+        let dir = fs::canonicalize(self.effective_archive_dir()?)?;
+        let probe = dir.join(format!(".nai-write-{}", Uuid::new_v4().simple()));
+        drop(fs::File::create_new(&probe).map_err(|_| StudioError::InvalidArchiveDirectory)?);
+        fs::remove_file(probe).map_err(|_| StudioError::InvalidArchiveDirectory)?;
         Ok(dir)
     }
 
@@ -163,25 +179,31 @@ impl StudioCore {
     pub fn save_api_token(&self, token: &str) -> StudioResult<TokenStatus> {
         let token = token.trim();
         validate_token(token)?;
-        {
-            let mut session = self.inner.session.lock();
-            self.inner.vault.save_token(token)?;
-            session.revision += 1;
-            session.account = None;
-        }
-        self.event_sink().emit_account(None);
-        Ok(redact_token(Some(token)))
+        self.change_credential(Some(token))
     }
 
     pub fn clear_api_token(&self) -> StudioResult<TokenStatus> {
-        {
+        self.change_credential(None)
+    }
+
+    fn change_credential(&self, token: Option<&str>) -> StudioResult<TokenStatus> {
+        self.queue().change_credential(self, || {
             let mut session = self.inner.session.lock();
-            self.inner.vault.clear_token()?;
+            match token {
+                Some(token) => self.inner.vault.save_token(token)?,
+                None => self.inner.vault.clear_token()?,
+            }
             session.revision += 1;
+            session.credential_scope = Uuid::new_v4();
             session.account = None;
-        }
+            Ok(())
+        })?;
         self.event_sink().emit_account(None);
-        Ok(redact_token(None))
+        Ok(redact_token(token))
+    }
+
+    pub(crate) fn credential_scope(&self) -> Uuid {
+        self.inner.session.lock().credential_scope
     }
 
     /// Rust-only access for gateway operations. Never register this as an IPC command.
@@ -272,13 +294,47 @@ impl StudioCore {
     // Cost Estimation & Generation Queue
     // -------------------------------------------------------------------------
 
-    pub fn estimate_cost(&self, recipe: &GenerationRecipe) -> StudioResult<CostEstimate> {
-        let account = self.account_state();
-        estimate_batch_cost_with_cache(
-            std::slice::from_ref(recipe),
+    pub(crate) fn quote(&self, recipes: &[&GenerationRecipe]) -> StudioResult<BatchPrice> {
+        let (account, scope) = {
+            let session = self.inner.session.lock();
+            (session.account.clone(), session.credential_scope)
+        };
+        price_batch(
+            recipes,
             account.as_ref(),
             |vibe, model, _| is_vibe_cached(self.db(), vibe, model),
+            Some(scope),
         )
+    }
+
+    pub(crate) fn authorize_batch(
+        &self,
+        recipes: &[&GenerationRecipe],
+        token: Option<&str>,
+    ) -> StudioResult<Vec<u64>> {
+        let price = self.quote(recipes)?;
+        if let Err(err) = verify_guardrail_confirmation(
+            self.settings().anlas_guardrail_enabled,
+            &price.estimate,
+            token,
+        ) {
+            self.event_sink().emit_guardrail(price.estimate);
+            return Err(err);
+        }
+        Ok(price.per_item)
+    }
+
+    pub fn estimate_cost(&self, recipe: &GenerationRecipe) -> StudioResult<CostEstimate> {
+        self.estimate_generation_cost(recipe, 1)
+    }
+
+    pub fn estimate_generation_cost(
+        &self,
+        recipe: &GenerationRecipe,
+        count: u32,
+    ) -> StudioResult<CostEstimate> {
+        queue::validate_count(count)?;
+        Ok(self.quote(&vec![recipe; count as usize])?.estimate)
     }
 
     pub fn estimate_xy_cost(&self, spec: &XySweepSpec) -> StudioResult<CostEstimate> {
@@ -308,142 +364,6 @@ impl StudioCore {
         allow_paid_spend_token: Option<String>,
     ) -> StudioResult<Vec<QueueItem>> {
         queue::enqueue_xy_sweep(self, spec, allow_paid_spend_token)
-    }
-
-    pub fn list_queue(&self) -> StudioResult<Vec<QueueItem>> {
-        store::load_queue_items(self.db())
-    }
-
-    pub fn pause_queue(&self) -> StudioResult<Vec<QueueItem>> {
-        self.queue().set_paused(true);
-        let items =
-            store::transition_status_bulk(self.db(), QueueStatus::Pending, QueueStatus::Paused)?;
-        self.event_sink().emit_queue(items.clone());
-        Ok(items)
-    }
-
-    pub fn resume_queue(
-        &self,
-        allow_paid_spend_token: Option<String>,
-    ) -> StudioResult<Vec<QueueItem>> {
-        let current = store::load_queue_items(self.db())?;
-        let runnable_recipes: Vec<GenerationRecipe> = current
-            .iter()
-            .filter(|i| matches!(i.status, QueueStatus::Paused | QueueStatus::Pending))
-            .map(|i| i.recipe.clone())
-            .collect();
-        if !runnable_recipes.is_empty() {
-            let account = self.account_state();
-            let estimate = estimate_batch_cost_with_cache(
-                &runnable_recipes,
-                account.as_ref(),
-                |vibe, model, _| is_vibe_cached(self.db(), vibe, model),
-            )?;
-            let settings = self.settings();
-            if let Err(StudioError::GuardrailConfirmationRequired(est)) =
-                verify_guardrail_confirmation(
-                    settings.anlas_guardrail_enabled,
-                    &estimate,
-                    allow_paid_spend_token.as_deref(),
-                )
-            {
-                self.event_sink().emit_guardrail(est.clone());
-                return Err(StudioError::GuardrailConfirmationRequired(est));
-            }
-        }
-        self.queue().set_paused(false);
-        let items =
-            store::transition_status_bulk(self.db(), QueueStatus::Paused, QueueStatus::Pending)?;
-        self.event_sink().emit_queue(items.clone());
-        if items.iter().any(|i| i.status == QueueStatus::Pending) {
-            self.queue().start_worker_if_idle(self.clone());
-        }
-        Ok(items)
-    }
-
-    pub fn cancel_queue_item(&self, id: &str) -> StudioResult<Vec<QueueItem>> {
-        let mut item = store::load_queue_item(self.db(), id)?
-            .ok_or_else(|| StudioError::NotFound("Queue item".into()))?;
-        match item.status {
-            QueueStatus::Running => {
-                self.queue().mark_cancelled(id);
-                item.status = QueueStatus::Cancelled;
-                item.error = None;
-                store::update_queue_item(self.db(), &item)?;
-            }
-            QueueStatus::Pending | QueueStatus::Paused => {
-                item.status = QueueStatus::Cancelled;
-                item.error = None;
-                store::update_queue_item(self.db(), &item)?;
-            }
-            _ => {}
-        }
-        let items = store::load_queue_items(self.db())?;
-        self.event_sink().emit_queue(items.clone());
-        Ok(items)
-    }
-
-    pub fn retry_queue_item(
-        &self,
-        id: &str,
-        allow_paid_spend_token: Option<String>,
-    ) -> StudioResult<Vec<QueueItem>> {
-        let mut item = store::load_queue_item(self.db(), id)?
-            .ok_or_else(|| StudioError::NotFound("Queue item".into()))?;
-        if matches!(
-            item.status,
-            QueueStatus::Pending | QueueStatus::Running | QueueStatus::Completed
-        ) {
-            return Err(StudioError::Validation(
-                "Only failed, cancelled, paused, or uncertain items can be retried".into(),
-            ));
-        }
-        let estimate = self.estimate_cost(&item.recipe)?;
-        let settings = self.settings();
-        if let Err(StudioError::GuardrailConfirmationRequired(est)) = verify_guardrail_confirmation(
-            settings.anlas_guardrail_enabled,
-            &estimate,
-            allow_paid_spend_token.as_deref(),
-        ) {
-            self.event_sink().emit_guardrail(est.clone());
-            return Err(StudioError::GuardrailConfirmationRequired(est));
-        }
-        self.queue().clear_cancelled(id);
-        item.status = if self.queue().is_paused() {
-            QueueStatus::Paused
-        } else {
-            QueueStatus::Pending
-        };
-        item.estimated_anlas = estimate.total_anlas;
-        item.error = None;
-        store::update_queue_item(self.db(), &item)?;
-        let items = store::load_queue_items(self.db())?;
-        self.event_sink().emit_queue(items.clone());
-        if item.status == QueueStatus::Pending {
-            self.queue().start_worker_if_idle(self.clone());
-        }
-        Ok(items)
-    }
-
-    pub fn remove_queue_item(&self, id: &str) -> StudioResult<Vec<QueueItem>> {
-        let item = store::load_queue_item(self.db(), id)?
-            .ok_or_else(|| StudioError::NotFound("Queue item".into()))?;
-        if item.status == QueueStatus::Running {
-            return Err(StudioError::Validation(
-                "Cancel a running queue item before removing it".into(),
-            ));
-        }
-        store::remove_queue_item(self.db(), id)?;
-        let items = store::load_queue_items(self.db())?;
-        self.event_sink().emit_queue(items.clone());
-        Ok(items)
-    }
-
-    pub fn clear_finished_queue(&self) -> StudioResult<Vec<QueueItem>> {
-        store::clear_finished_queue_items(self.db())?;
-        let items = store::load_queue_items(self.db())?;
-        self.event_sink().emit_queue(items.clone());
-        Ok(items)
     }
 
     // -------------------------------------------------------------------------
@@ -566,22 +486,10 @@ impl StudioCore {
     /// Reads PNG bytes strictly for an `archived_images` row indexed in SQLite.
     /// Never accepts arbitrary filesystem paths from IPC callers.
     pub fn read_archived_image_data_url(&self, id: &str) -> StudioResult<String> {
-        let path: String = self
-            .db()
-            .connection()
-            .query_row(
-                "SELECT path FROM archived_images WHERE id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| StudioError::NotFound("Archived image".into()))?;
-        let file_path = Path::new(&path);
-        if !file_path.is_file() {
-            return Err(StudioError::NotFound("Archived image file".into()));
-        }
-        let bytes = fs::read(file_path)?;
-        Ok(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
+        let bytes = read_indexed_png(self.db(), id)?;
+        let mut url = String::from("data:image/png;base64,");
+        STANDARD.encode_string(bytes, &mut url);
+        Ok(url)
     }
 
     pub fn toggle_archived_star(&self, id: &str, starred: bool) -> StudioResult<ArchivedImage> {

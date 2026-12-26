@@ -1,4 +1,4 @@
-use super::{extract_raw_metadata, prompts, RawMetadata};
+use super::{extract_with, prompts, RawMetadata};
 use crate::{
     domain::{
         CharacterPosition, CharacterPrompt, EffortMode, GenerationRecipe, ModelId, QualityTags,
@@ -209,10 +209,9 @@ pub(crate) fn read_record(
     bytes: &[u8],
     prefer_actual_prompts: bool,
 ) -> StudioResult<(ReverseImportResult, ResolvedPrompt)> {
-    let fields = extract_raw_metadata(bytes)?;
-    let cm: Value = serde_json::from_str(&fields["Comment"]).map_err(|_| bad_settings())?;
-    if !cm.is_object()
-        || ![
+    let (fields, cm) = extract_with(bytes, |candidate| {
+        let cm: Value = serde_json::from_str(candidate.get("Comment")?).ok()?;
+        let keys = [
             "v4_prompt",
             "prompt",
             "uc",
@@ -220,12 +219,9 @@ pub(crate) fn read_record(
             "actual_prompts",
             "seed",
             "steps",
-        ]
-        .iter()
-        .any(|key| cm.get(*key).is_some())
-    {
-        return Err(bad_settings());
-    }
+        ];
+        keys.iter().any(|key| cm.get(*key).is_some()).then_some(cm)
+    })?;
     let source = fields.get("Source").cloned().unwrap_or_default();
     let mut warnings = Vec::new();
     let model = cm["model_name"]

@@ -1,12 +1,11 @@
+pub(crate) use crate::vibe::matching_encoding;
 use crate::{
     domain::{
-        EffortMode, EncodedVibePayload, GenerationRecipe, ModelId, PreciseReference, QualityTags,
-        UcPreset, VibeItem,
+        EffortMode, GenerationRecipe, ModelId, PreciseReference, QualityTags, UcPreset, VibeItem,
     },
     imaging::validate_dimensions_and_samples,
     StudioError, StudioResult,
 };
-use sha2::{Digest, Sha256};
 
 pub const MAX_SEED: u64 = 9_999_999_999;
 pub const MAX_REFERENCES: usize = 16;
@@ -217,53 +216,5 @@ impl<'a> GenerationPlan<'a> {
 
 /// Sorted, non-null encoding parameters, including an explicitly empty mask.
 pub fn vibe_params_sha256(vibe: &VibeItem) -> String {
-    let mut hash = Sha256::new();
-    hash.update(format!(
-        "information_extracted:{}",
-        vibe.information_extracted
-    ));
-    if let Some(mask) = &vibe.mask {
-        hash.update(b",mask:");
-        hash.update(mask);
-    }
-    hex::encode(hash.finalize())
-}
-
-fn vibe_params_masked_sha256(vibe: &VibeItem) -> Option<String> {
-    let mask = vibe.mask.as_ref()?;
-    let mask_digest = hex::encode(Sha256::digest(mask.as_bytes()));
-    let mut hash = Sha256::new();
-    hash.update(format!(
-        "information_extracted:{},mask:{mask_digest}",
-        vibe.information_extracted
-    ));
-    Some(hex::encode(hash.finalize()))
-}
-
-/// Encoding-only imports can use the stored variant for their model. With
-/// source pixels, changing information extracted or mask requires a new variant.
-pub(crate) fn matching_encoding<'a>(
-    vibe: &'a VibeItem,
-    model: ModelId,
-    params: &str,
-) -> Option<&'a EncodedVibePayload> {
-    let alt_params = vibe_params_masked_sha256(vibe);
-    let matching = || {
-        vibe.encodings
-            .iter()
-            .filter(|e| e.model == model && !e.encoding.is_empty() && !e.encoding.contains('\0'))
-    };
-    matching()
-        .find(|e| {
-            e.params_sha256 == params
-                || e.params_sha256.is_empty()
-                || alt_params.as_deref() == Some(e.params_sha256.as_str())
-        })
-        .or_else(|| {
-            if vibe.image_base64.is_none() {
-                matching().next()
-            } else {
-                None
-            }
-        })
+    crate::vibe::params_key(vibe.information_extracted, vibe.mask.as_deref())
 }

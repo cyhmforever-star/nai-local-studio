@@ -83,15 +83,16 @@ pub fn update_settings(
 // Cost Estimation & Generation Queue
 // -------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn estimate_cost(
     core: State<'_, StudioCore>,
     recipe: GenerationRecipe,
+    count: Option<u32>,
 ) -> Result<CostEstimate, StudioError> {
-    core.estimate_cost(&recipe)
+    core.estimate_generation_cost(&recipe, count.unwrap_or(1))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn estimate_xy_cost(
     core: State<'_, StudioCore>,
     spec: XySweepSpec,
@@ -99,7 +100,7 @@ pub fn estimate_xy_cost(
     core.estimate_xy_cost(&spec)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn enqueue_generation(
     core: State<'_, StudioCore>,
     recipe: GenerationRecipe,
@@ -109,7 +110,7 @@ pub fn enqueue_generation(
     core.enqueue_generation(recipe, count, allow_paid_spend_token)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn enqueue_xy_sweep(
     core: State<'_, StudioCore>,
     spec: XySweepSpec,
@@ -128,7 +129,7 @@ pub fn pause_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueItem>, Studio
     core.pause_queue()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn resume_queue(
     core: State<'_, StudioCore>,
     allow_paid_spend_token: Option<String>,
@@ -144,7 +145,7 @@ pub fn cancel_queue_item(
     core.cancel_queue_item(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn retry_queue_item(
     core: State<'_, StudioCore>,
     id: String,
@@ -170,7 +171,7 @@ pub fn clear_finished_queue(core: State<'_, StudioCore>) -> Result<Vec<QueueItem
 // Vibe & Reverse Metadata Import
 // -------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn prepare_vibe_from_image(
     core: State<'_, StudioCore>,
     image_base64: String,
@@ -181,7 +182,7 @@ pub fn prepare_vibe_from_image(
     core.prepare_vibe_from_image(image_base64, name, information_extracted, strength)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_vibe_file(
     core: State<'_, StudioCore>,
     bytes_base64: String,
@@ -190,7 +191,7 @@ pub fn import_vibe_file(
     core.import_vibe_file(bytes_base64, file_name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_vibe_bundle(
     core: State<'_, StudioCore>,
     vibes: Vec<VibeItem>,
@@ -199,7 +200,7 @@ pub fn export_vibe_bundle(
     core.export_vibe_bundle(vibes, as_bundle)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reverse_import_image(
     core: State<'_, StudioCore>,
     bytes_base64: String,
@@ -211,7 +212,7 @@ pub fn reverse_import_image(
 // Local PNG Archive & Safe Image Reading
 // -------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_archived_images(
     core: State<'_, StudioCore>,
     search_query: Option<String>,
@@ -224,7 +225,7 @@ pub fn list_archived_images(
     core.list_archived_images(search_query, tag, model, starred_only, limit, offset)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_archived_image_data_url(
     core: State<'_, StudioCore>,
     id: String,
@@ -241,7 +242,7 @@ pub fn toggle_archived_star(
     core.toggle_archived_star(&id, starred)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_archived_image(
     core: State<'_, StudioCore>,
     id: String,
@@ -250,7 +251,7 @@ pub fn delete_archived_image(
     core.delete_archived_image(&id, delete_file)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reindex_archive(core: State<'_, StudioCore>) -> Result<usize, StudioError> {
     core.reindex_archive()
 }

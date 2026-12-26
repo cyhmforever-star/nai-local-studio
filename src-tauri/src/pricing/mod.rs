@@ -1,7 +1,9 @@
 //! Side-effect-free generation preflight. A batch discounts one sample per
 //! eligible request, and pays once per distinct missing Vibe encoding.
 use crate::{
-    domain::{AccountState, CostEstimate, CostLineItem, GenerationRecipe, ModelId, VibeItem},
+    domain::{
+        AccountState, AccountType, CostEstimate, CostLineItem, GenerationRecipe, ModelId, VibeItem,
+    },
     protocol::presets::{matching_encoding, vibe_params_sha256, GenerationPlan},
     StudioError, StudioResult,
 };
@@ -37,6 +39,9 @@ fn per_sample(plan: &GenerationPlan<'_>, strength: f64) -> StudioResult<u64> {
 fn free_sample(plan: &GenerationPlan<'_>, account: Option<&AccountState>) -> bool {
     account.is_some_and(|a| {
         a.is_opus
+            && (matches!(a.account_type, Some(AccountType::Named(_)))
+                || a.expires_at
+                    .is_none_or(|end| end > chrono::Utc::now().timestamp()))
             && plan.width * plan.height <= OPUS_FREE_MAX_PIXELS
             && plan.steps <= OPUS_FREE_MAX_STEPS
             && (!plan.model.is_v5() || a.usage_battery.available == Some(true))
@@ -85,16 +90,38 @@ pub fn estimate_batch_cost(
 pub fn estimate_batch_cost_with_cache(
     recipes: &[GenerationRecipe],
     account: Option<&AccountState>,
-    mut cached: impl FnMut(&VibeItem, ModelId, &str) -> StudioResult<bool>,
+    cached: impl FnMut(&VibeItem, ModelId, &str) -> StudioResult<bool>,
 ) -> StudioResult<CostEstimate> {
+    let recipes: Vec<_> = recipes.iter().collect();
+    Ok(price_batch(&recipes, account, cached, None)?.estimate)
+}
+
+/// Marginal prices must come from the same entitlement and cache snapshot as
+/// the amount shown for confirmation. Only the first use pays for a new Vibe.
+pub(crate) struct BatchPrice {
+    pub estimate: CostEstimate,
+    pub per_item: Vec<u64>,
+    pub opus_discount: u64,
+}
+
+pub(crate) fn price_batch(
+    recipes: &[&GenerationRecipe],
+    account: Option<&AccountState>,
+    mut cached: impl FnMut(&VibeItem, ModelId, &str) -> StudioResult<bool>,
+    credential_scope: Option<uuid::Uuid>,
+) -> StudioResult<BatchPrice> {
     let mut estimate = CostEstimate::default();
+    let mut per_item = Vec::with_capacity(recipes.len());
+    let mut opus_discount = 0;
     let mut seen = HashSet::new();
-    for recipe in recipes {
+    for &recipe in recipes {
+        let before = estimate.total_anlas;
         let plan = GenerationPlan::new(recipe)?;
         let strength = recipe.img2img.as_ref().map_or(1.0, |img| img.strength);
         let unit = per_sample(&plan, strength)?;
         let discount = u32::from(free_sample(&plan, account));
         let paid = recipe.n_samples.saturating_sub(discount);
+        opus_discount += u64::from(discount) * unit;
         add(&mut estimate, "Opus free generation", discount, 0);
         add(
             &mut estimate,
@@ -138,18 +165,27 @@ pub fn estimate_batch_cost_with_cache(
             uncached += 1;
         }
         add(&mut estimate, "New Vibe encodings", uncached, 2);
+        per_item.push(estimate.total_anlas - before);
     }
     if estimate.total_anlas > 0 {
         // Bind consent to the ordered recipes and the actual line items. Two
         // unrelated batches with the same total must not share a confirmation.
         let mut hash = Sha256::new();
         hash.update(b"nai-studio/anlas/v1\0");
+        if let Some(scope) = credential_scope {
+            // A fresh random scope on credential changes; no token material leaves the vault.
+            hash.update(scope.as_bytes());
+        }
         serde_json::to_writer(&mut hash, &(recipes, &estimate.line_items)).map_err(|_| {
             StudioError::Validation("Cannot identify batch for confirmation".into())
         })?;
         estimate.allow_paid_spend_token = Some(hex::encode(hash.finalize()));
     }
-    Ok(estimate)
+    Ok(BatchPrice {
+        estimate,
+        per_item,
+        opus_discount,
+    })
 }
 
 pub fn verify_guardrail_confirmation(

@@ -771,6 +771,14 @@ fn metadata_extracts_across_png_text_ztxt_compressed_itxt_exif_and_column_major_
     assert_eq!(imported_stealth.recipe.steps, 14);
     assert_eq!(imported_stealth.recipe.seed, Some(20261225));
 
+    // A generic editor comment must not hide genuine generation data in alpha.
+    for comment in ["Saved by editor", "{\"custom\":true}"] {
+        let edited = embed_png_text_chunks(&stealth_comp_png, &[("Comment", comment)]).unwrap();
+        let fallback = reverse_import_from_bytes(&edited, false).unwrap();
+        assert_eq!(fallback.recipe.seed, Some(20261225));
+        assert_eq!(fallback.recipe.prompt, "wolf boy");
+    }
+
     // Also verify uncompressed `stealth_pnginfo` round-trips identically.
     let stealth_info_png =
         strip_ancillary_png_chunks(&embed_stealth_pnginfo(&rgba, &stealth_json).unwrap());

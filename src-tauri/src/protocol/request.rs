@@ -3,7 +3,9 @@ use super::{
     prompt::{resolve, snap},
 };
 use crate::{
-    domain::{GenerationRecipe, ModelId, PreciseRefType, PreciseReference, ResolvedPrompt},
+    domain::{
+        GenerationRecipe, ModelId, PreciseRefType, PreciseReference, ResolvedPrompt, VibeItem,
+    },
     imaging::{
         prepare_img2img_for_model, prepare_v45_precise_reference, prepare_v5_precise_reference,
     },
@@ -29,6 +31,49 @@ pub fn compile_generation_request_with_rng(
     recipe: &GenerationRecipe,
     rng: &mut impl Rng,
 ) -> StudioResult<CompiledRequest> {
+    let prepared = prepare_generation_request(recipe, rng)?;
+    let encodings = prepared
+        .vibes
+        .iter()
+        .map(|vibe| {
+            matching_encoding(
+                vibe,
+                prepared.compiled.effective_model,
+                &vibe_params_sha256(vibe),
+            )
+            .map(|e| e.encoding.clone())
+            .ok_or_else(|| {
+                StudioError::Validation("Resolve missing Vibe encodings before generation".into())
+            })
+        })
+        .collect::<StudioResult<_>>()?;
+    prepared.finish(encodings)
+}
+
+/// Perform all local validation and image transformations before buying any
+/// encodings. The incomplete payload cannot be sent until every slot is filled.
+pub(crate) struct PreparedRequest<'a> {
+    compiled: CompiledRequest,
+    pub(crate) vibes: Vec<&'a VibeItem>,
+}
+
+impl PreparedRequest<'_> {
+    pub(crate) fn finish(mut self, encodings: Vec<String>) -> StudioResult<CompiledRequest> {
+        if encodings.len() != self.vibes.len() {
+            return Err(StudioError::Validation("Missing Vibe encoding".into()));
+        }
+        if !encodings.is_empty() {
+            self.compiled.request["parameters"]["reference_image_multiple"] =
+                Value::Array(encodings.into_iter().map(Value::String).collect());
+        }
+        Ok(self.compiled)
+    }
+}
+
+pub(crate) fn prepare_generation_request<'a>(
+    recipe: &'a GenerationRecipe,
+    rng: &mut impl Rng,
+) -> StudioResult<PreparedRequest<'a>> {
     let plan = GenerationPlan::new(recipe)?;
     let mut warnings = Vec::new();
     if plan.promoted {
@@ -66,11 +111,14 @@ pub fn compile_generation_request_with_rng(
     let mut request = json!({"input": resolved.prompt, "model": plan.model, "action": action});
     request["parameters"] = parameters;
     request["use_new_shared_trial"] = true.into();
-    Ok(CompiledRequest {
-        request,
-        resolved,
-        effective_model: plan.model,
-        warnings,
+    Ok(PreparedRequest {
+        compiled: CompiledRequest {
+            request,
+            resolved,
+            effective_model: plan.model,
+            warnings,
+        },
+        vibes: plan.vibes,
     })
 }
 
@@ -256,18 +304,7 @@ fn conditioning(
         p["director_reference_strength_values"] = Value::Array(strengths);
         p["director_reference_secondary_strength_values"] = Value::Array(secondary);
     } else if !plan.vibes.is_empty() {
-        let mut encodings = Vec::new();
-        let mut strengths = Vec::new();
-        for vibe in &plan.vibes {
-            let encoding = matching_encoding(vibe, plan.model, &vibe_params_sha256(vibe))
-                .ok_or_else(|| {
-                    StudioError::Validation(
-                        "Resolve missing Vibe encodings before generation".into(),
-                    )
-                })?;
-            encodings.push(Value::String(encoding.encoding.clone()));
-            strengths.push(vibe.strength);
-        }
+        let mut strengths: Vec<_> = plan.vibes.iter().map(|v| v.strength).collect();
         if recipe.normalize_reference_strength_multiple && strengths.len() >= 2 {
             let sum = strengths.iter().map(|v| v.abs()).sum::<f64>();
             if !sum.is_finite() {
@@ -281,7 +318,8 @@ fn conditioning(
                 }
             }
         }
-        p["reference_image_multiple"] = Value::Array(encodings);
+        // Reserve insertion order before the paid encoding step.
+        p["reference_image_multiple"] = Value::Array(Vec::new());
         p["reference_strength_multiple"] = json!(strengths);
     }
     Ok(())

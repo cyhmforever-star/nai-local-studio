@@ -82,13 +82,31 @@ pub fn insert_queue_items(db: &StudioDb, items: &[QueueItem]) -> StudioResult<()
 }
 
 pub fn update_queue_item(db: &StudioDb, item: &QueueItem) -> StudioResult<()> {
-    let json = serde_json::to_string(item).map_err(|_| StudioError::Database)?;
-    let changed = db.connection().execute(
-        "UPDATE queue_items SET status=?1, item_json=?2 WHERE id=?3",
-        params![status_str(item.status), json, item.id],
-    )?;
-    if changed == 0 {
-        return Err(StudioError::NotFound("Queue item".into()));
+    update_queue_items(db, std::iter::once(item))
+}
+
+/// Resume must commit the new spending limits and status together, or neither.
+pub(crate) fn update_queue_items<'a>(
+    db: &StudioDb,
+    items: impl IntoIterator<Item = &'a QueueItem>,
+) -> StudioResult<()> {
+    let mut conn = db.connection();
+    let tx = conn.transaction()?;
+    write_items(&tx, items)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn write_items<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    items: impl IntoIterator<Item = &'a QueueItem>,
+) -> StudioResult<()> {
+    let mut stmt = tx.prepare("UPDATE queue_items SET status=?1, item_json=?2 WHERE id=?3")?;
+    for item in items {
+        let json = serde_json::to_string(item).map_err(|_| StudioError::Database)?;
+        if stmt.execute(params![status_str(item.status), json, item.id])? == 0 {
+            return Err(StudioError::NotFound("Queue item".into()));
+        }
     }
     Ok(())
 }
@@ -127,33 +145,26 @@ pub fn transition_status_bulk(
         }
         list
     };
-    {
-        let mut stmt = tx.prepare("UPDATE queue_items SET status=?1, item_json=?2 WHERE id=?3")?;
-        for item in &to_update {
-            let json = serde_json::to_string(item).map_err(|_| StudioError::Database)?;
-            stmt.execute(params![status_str(item.status), json, item.id])?;
-        }
-    }
+    write_items(&tx, &to_update)?;
     tx.commit()?;
     drop(conn);
     load_queue_items(db)
 }
 
-/// Recover items that were `Running` when the process terminated unexpectedly.
-/// Paid items (`estimated_anlas > 0`) are never auto-re-run and become `MaybeProcessed`.
-/// Free items (`estimated_anlas == 0`) become `Paused` so the user can resume intentionally.
+/// Unsent work belongs to the previous session. Never let a new enqueue
+/// silently submit it. Only paid requests that had started may have been billed.
 pub fn recover_interrupted_items(db: &StudioDb) -> StudioResult<Vec<QueueItem>> {
     let mut conn = db.connection();
     let tx = conn.transaction()?;
     let interrupted: Vec<QueueItem> = {
         let mut stmt = tx.prepare(
-            "SELECT item_json FROM queue_items WHERE status='Running' ORDER BY rowid ASC",
+            "SELECT item_json FROM queue_items WHERE status IN ('Running','Pending') ORDER BY rowid ASC",
         )?;
         let mut rows = stmt.query([])?;
         let mut list = Vec::new();
         while let Some(row) = rows.next()? {
             let mut item = parse_item(&row.get::<_, String>(0)?)?;
-            if item.estimated_anlas > 0 {
+            if item.status == QueueStatus::Running && item.estimated_anlas > 0 {
                 item.status = QueueStatus::MaybeProcessed;
                 item.error = Some(
                     "Studio closed while this paid request was in progress; verify Anlas balance before retrying"
@@ -167,13 +178,7 @@ pub fn recover_interrupted_items(db: &StudioDb) -> StudioResult<Vec<QueueItem>> 
         }
         list
     };
-    {
-        let mut stmt = tx.prepare("UPDATE queue_items SET status=?1, item_json=?2 WHERE id=?3")?;
-        for item in &interrupted {
-            let json = serde_json::to_string(item).map_err(|_| StudioError::Database)?;
-            stmt.execute(params![status_str(item.status), json, item.id])?;
-        }
-    }
+    write_items(&tx, &interrupted)?;
     tx.commit()?;
     drop(conn);
     load_queue_items(db)

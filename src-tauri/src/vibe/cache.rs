@@ -79,28 +79,39 @@ impl CacheKey {
     }
 }
 
-fn stored(vibe: &VibeItem, model: ModelId) -> StudioResult<Option<&EncodedVibePayload>> {
-    check_settings(model, vibe.information_extracted, vibe.strength)?;
-    let mask = vibe.mask.as_deref();
-    let local = params_sha256(vibe.information_extracted, mask);
-    let portable = params_key(vibe.information_extracted, mask);
+/// A parameter-less encoding is reusable only when the source pixels are absent.
+/// Pricing, the request compiler and the encoder must agree on this decision.
+pub(crate) fn matching_encoding<'a>(
+    vibe: &'a VibeItem,
+    model: ModelId,
+    portable: &str,
+) -> Option<&'a EncodedVibePayload> {
+    let local = params_sha256(vibe.information_extracted, vibe.mask.as_deref());
     let mut variants = vibe.encodings.iter().filter(|entry| {
         entry.model == model && !entry.encoding.is_empty() && !entry.encoding.contains('\0')
     });
-    if let Some(exact) = variants
+    variants
         .clone()
         .find(|e| e.params_sha256 == local || e.params_sha256 == portable)
-    {
-        return Ok(Some(exact));
+        .or_else(|| {
+            if vibe.image_base64.as_deref().is_none_or(str::is_empty) {
+                variants.next()
+            } else {
+                None
+            }
+        })
+}
+
+fn stored(vibe: &VibeItem, model: ModelId) -> StudioResult<Option<&EncodedVibePayload>> {
+    check_settings(model, vibe.information_extracted, vibe.strength)?;
+    let portable = params_key(vibe.information_extracted, vibe.mask.as_deref());
+    let entry = matching_encoding(vibe, model, &portable);
+    if entry.is_none() && vibe.image_base64.as_deref().is_none_or(str::is_empty) {
+        return Err(invalid(
+            "Vibe has no encoding for this model or source image",
+        ));
     }
-    if vibe.image_base64.as_deref().is_none_or(str::is_empty) {
-        // Image-less exports use "unknown" and cannot be re-encoded.
-        return variants
-            .next()
-            .map(Some)
-            .ok_or_else(|| invalid("Vibe has no encoding for this model or source image"));
-    }
-    Ok(None)
+    Ok(entry)
 }
 
 fn source_bytes(vibe: &VibeItem) -> StudioResult<Vec<u8>> {

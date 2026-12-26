@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS archived_images (
     starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
     recipe_json TEXT NOT NULL,
     resolved_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    png_sha256 TEXT
 );
 CREATE INDEX IF NOT EXISTS archive_time ON archived_images(created_at DESC);
 CREATE INDEX IF NOT EXISTS archive_model ON archived_images(model, created_at DESC);

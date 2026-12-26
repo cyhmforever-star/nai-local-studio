@@ -3,6 +3,7 @@ mod cache;
 mod files;
 mod http;
 
+pub(crate) use cache::matching_encoding;
 pub use cache::{
     count_uncached_vibes, encode_or_get_cached_vibe, is_vibe_cached, params_key, params_sha256,
     VibeCache,

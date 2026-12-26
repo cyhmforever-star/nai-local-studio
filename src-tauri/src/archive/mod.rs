@@ -3,6 +3,7 @@ use crate::{
     db::StudioDb,
     domain::{ArchivedImage, GenerationRecipe, ModelId, ResolvedPrompt},
     metadata::{png_dimensions, read_record},
+    vibe::image_sha256,
     StudioError, StudioResult,
 };
 use chrono::Local;
@@ -11,7 +12,7 @@ use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::Path,
 };
 use uuid::Uuid;
@@ -88,16 +89,17 @@ fn db_path(path: &Path) -> StudioResult<&str> {
     path.to_str().ok_or(StudioError::InvalidArchiveDirectory)
 }
 
-fn insert(db: &StudioDb, image: &ArchivedImage) -> StudioResult<bool> {
+fn insert(db: &StudioDb, image: &ArchivedImage, bytes: &[u8]) -> StudioResult<bool> {
+    let digest = image_sha256(bytes);
     let tags = serde_json::to_string(&image.tags).map_err(|_| StudioError::Database)?;
     let recipe = serde_json::to_string(&image.recipe).map_err(|_| StudioError::Database)?;
     let resolved = serde_json::to_string(&image.resolved).map_err(|_| StudioError::Database)?;
     let written = db.connection().execute(
         "INSERT INTO archived_images
-            (id, path, model, model_hash, seed, width, height, tags_json, starred, recipe_json, resolved_json, created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(path) DO NOTHING",
+            (id, path, model, model_hash, seed, width, height, tags_json, starred, recipe_json, resolved_json, created_at, png_sha256)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(path) DO NOTHING",
         params![image.id, image.path, image.model.as_str(), image.model_hash, image.seed, image.width,
-            image.height, tags, image.starred, recipe, resolved, image.created_at],
+            image.height, tags, image.starred, recipe, resolved, image.created_at, digest],
     )?;
     Ok(written == 1)
 }
@@ -113,17 +115,42 @@ pub fn archive_generated_png(
     if archive_dir.as_os_str().is_empty() {
         return Err(StudioError::InvalidArchiveDirectory);
     }
-    let (width, height) = png_dimensions(png_bytes)?;
     fs::create_dir_all(archive_dir)?;
     let dir = fs::canonicalize(archive_dir)?;
-    db_path(&dir)?;
+    archive_png_as(
+        db,
+        &dir,
+        png_bytes,
+        recipe,
+        resolved,
+        recipe.model,
+        model_hash,
+    )
+}
+
+/// Keep the authored recipe editable while indexing the exact model sent.
+/// A disappearing preflighted directory must not be recreated after a POST.
+pub(crate) fn archive_png_as(
+    db: &StudioDb,
+    dir: &Path,
+    png_bytes: &[u8],
+    recipe: &GenerationRecipe,
+    resolved: &ResolvedPrompt,
+    model: ModelId,
+    model_hash: Option<&str>,
+) -> StudioResult<ArchivedImage> {
+    let (width, height) = png_dimensions(png_bytes)?;
+    if fs::canonicalize(dir)? != dir {
+        return Err(StudioError::InvalidArchiveDirectory);
+    }
+    db_path(dir)?;
     let now = Local::now();
     let (id, path, mut file) = loop {
         let id = Uuid::new_v4().simple().to_string();
         let path = dir.join(format!(
             "NAI_{}_{}_{}_{}.png",
             now.format("%Y%m%d_%H%M%S"),
-            model_short(recipe.model),
+            model_short(model),
             resolved.seed,
             &id[..12],
         ));
@@ -144,7 +171,7 @@ pub fn archive_generated_png(
     let image = ArchivedImage {
         id,
         path: db_path(&path)?.into(),
-        model: recipe.model,
+        model,
         model_hash: model_hash.map(str::to_owned),
         seed: resolved.seed,
         width,
@@ -155,7 +182,7 @@ pub fn archive_generated_png(
         resolved: resolved.clone(),
         created_at: now.timestamp(),
     };
-    if !insert(db, &image)? {
+    if !insert(db, &image, png_bytes)? {
         return Err(StudioError::Database);
     }
     Ok(image)
@@ -302,23 +329,101 @@ pub fn set_archived_image_starred(
         .ok_or_else(missing)
 }
 
+fn changed_file() -> StudioError {
+    StudioError::Validation("本地 PNG 与索引不符，已保留原文件。请仅移出索引后重新扫描。".into())
+}
+
+// Bound reads even if an externally edited file grows after the metadata check.
+fn read_regular_file(path: &Path) -> StudioResult<Vec<u8>> {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_file() || info.len() > MAX_BYTES || fs::canonicalize(path)? != path {
+        return Err(changed_file());
+    }
+    let mut bytes = Vec::with_capacity(info.len() as usize);
+    File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(changed_file());
+    }
+    Ok(bytes)
+}
+
+struct IndexedPng {
+    path: String,
+    digest: Option<String>,
+    dimensions: (u32, u32),
+}
+
+impl IndexedPng {
+    fn get(db: &StudioDb, id: &str) -> StudioResult<Self> {
+        db.connection()
+            .query_row(
+                "SELECT path, png_sha256, width, height FROM archived_images WHERE id=?1",
+                [id],
+                |row| {
+                    Ok(Self {
+                        path: row.get(0)?,
+                        digest: row.get(1)?,
+                        dimensions: (row.get(2)?, row.get(3)?),
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(missing)
+    }
+
+    fn read(&self) -> StudioResult<Vec<u8>> {
+        let bytes = read_regular_file(Path::new(&self.path))?;
+        if png_dimensions(&bytes)? != self.dimensions
+            || self
+                .digest
+                .as_ref()
+                .is_some_and(|expected| *expected != image_sha256(&bytes))
+        {
+            return Err(changed_file());
+        }
+        Ok(bytes)
+    }
+}
+
+pub(crate) fn read_indexed_png(db: &StudioDb, id: &str) -> StudioResult<Vec<u8>> {
+    let png = IndexedPng::get(db, id)?;
+    let bytes = png.read()?;
+    if png.digest.is_none() {
+        // Legacy rows have no fingerprint. Bind once; a competing preview of
+        // different bytes must not silently replace that binding.
+        let digest = image_sha256(&bytes);
+        if db.connection().execute(
+            "UPDATE archived_images SET png_sha256=?1 WHERE id=?2 AND path=?3
+             AND (png_sha256 IS NULL OR png_sha256=?1)",
+            params![digest, id, png.path],
+        )? != 1
+        {
+            return Err(changed_file());
+        }
+    }
+    Ok(bytes)
+}
+
 pub fn delete_archived_image_record(
     db: &StudioDb,
     id: &str,
     delete_file: bool,
 ) -> StudioResult<()> {
     if delete_file {
-        let path: String = db
-            .connection()
-            .query_row(
-                "SELECT path FROM archived_images WHERE id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(missing)?;
-        match fs::remove_file(path) {
-            Ok(()) => {}
+        let png = IndexedPng::get(db, id)?;
+        match fs::symlink_metadata(&png.path) {
+            Ok(_) => {
+                if png.digest.is_none() {
+                    return Err(StudioError::Validation(
+                        "请先预览 PNG，或仅移出索引。".into(),
+                    ));
+                }
+                png.read()?;
+                fs::remove_file(&png.path)?;
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -359,7 +464,9 @@ pub fn reindex_archive_directory(db: &StudioDb, archive_dir: &Path) -> StudioRes
         )? {
             continue;
         }
-        let Ok(bytes) = fs::read(path) else { continue };
+        let Ok(bytes) = read_regular_file(Path::new(path)) else {
+            continue;
+        };
         let Ok((width, height)) = png_dimensions(&bytes) else {
             continue;
         };
@@ -395,7 +502,7 @@ pub fn reindex_archive_directory(db: &StudioDb, archive_dir: &Path) -> StudioRes
             resolved,
             created_at,
         };
-        added += usize::from(insert(db, &image)?);
+        added += usize::from(insert(db, &image, &bytes)?);
     }
     Ok(added)
 }

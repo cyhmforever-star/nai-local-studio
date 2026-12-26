@@ -21,6 +21,7 @@ pub use error::{StudioError, StudioResult};
 use std::sync::Arc;
 pub use studio::StudioCore;
 use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
 
 pub fn run() {
     tauri::Builder::default()
@@ -28,9 +29,23 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            let db = match db::StudioDb::open(dir.join("studio.sqlite")) {
+                Ok(db) => db,
+                Err(StudioError::DatabaseInUse) => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        window.hide()?;
+                    }
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message("工作室已在运行，请切换到已打开的窗口。")
+                        .show(move |_| handle.exit(0));
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            };
             let sink = Arc::new(commands::TauriEventSink::new(app.handle().clone()));
             let core = StudioCore::new(
-                db::StudioDb::open(dir.join("studio.sqlite"))?,
+                db,
                 Arc::new(vault::OsKeyringVault),
                 Arc::new(gateway::HttpNovelAiGateway::new()?),
             )?
