@@ -284,6 +284,19 @@ export interface BootstrapState {
   account: AccountState | null
 }
 
+export interface AppUpdate {
+  version: string
+  notes: string
+}
+
+export interface UpdateProgress {
+  stage: 'downloading' | 'installing' | 'restarting'
+  downloaded: number
+  total: number | null
+}
+
+export type UpdateError = 'unavailable' | 'invalid' | 'busy' | 'queueActive' | 'stale' | 'installFailed'
+
 export type StudioError =
   | { code: 'GuardrailConfirmationRequired'; data: CostEstimate }
   | { code: 'HttpStatus'; data: number }

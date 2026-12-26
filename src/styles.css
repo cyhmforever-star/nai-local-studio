@@ -1381,7 +1381,8 @@ dialog::backdrop { background: #070813bf; backdrop-filter: blur(6px); }
   .xy-dialog .guardrail-footer { margin-top: 0; }
 }
 
-/* VaultModal Specific Rules Preserved */
+/* Vault & application updates */
+.vault-dialog { max-height: calc(100vh - 32px); overflow-y: auto; }
 .modal-body form, .modal-body .archive-field { display: grid; gap: 8px; }
 .modal-body form .input-row input { flex: 1; width: 0; height: 38px; }
 .modal-body label { font-size: 13.5px; font-weight: 600; }
@@ -1392,7 +1393,37 @@ dialog::backdrop { background: #070813bf; backdrop-filter: blur(6px); }
 .token-actions button { min-height: 34px; padding: 0 10px; }
 .danger { margin-left: auto; color: var(--danger); }
 .danger:hover { background: #ff929514; }
-.archive-field { border-top: 1px solid var(--border); padding-top: 16px; }
+.archive-field, .update-panel { border-top: 1px solid var(--border); padding-top: 16px; }
+.update-panel, .update-progress { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.update-panel h3 { display: flex; gap: 10px; align-items: center; font-size: 13.5px; margin-bottom: 3px; }
+.update-panel h3 svg, .update-result strong { color: var(--accent); }
+.update-result { color: var(--muted); overflow-wrap: anywhere; }
+.update-result:empty { position: absolute; }
+.update-notes {
+  padding: 8px 12px;
+  max-height: 140px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  font-size: 12.5px;
+  line-height: 1.6;
+  border-radius: 8px;
+  background: var(--background);
+}
+.update-notes:focus-visible, .update-panel:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.update-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.update-actions p { color: var(--accent); line-height: 1.6; font-size: 12px; }
+.update-progress progress { width: 100%; height: 8px; accent-color: var(--mint); }
+.update-progress p { font-variant-numeric: tabular-nums; }
+
+@media (max-height: 740px) {
+  .vault-dialog .modal-body { gap: 8px; padding: 12px 22px; }
+  .vault-dialog .archive-field, .update-panel { padding-top: 10px; }
+  .vault-dialog form, .vault-dialog .archive-field, .update-panel { gap: 6px; }
+  .vault-dialog button.primary, .vault-dialog button.outline { min-height: 32px; }
+  .update-notes { max-height: 76px; }
+}
 
 @media (max-width: 1260px) {
   .workbench-shell { grid-template-columns: 320px minmax(320px, 1fr) 350px; }

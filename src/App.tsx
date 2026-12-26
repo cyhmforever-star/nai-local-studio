@@ -6,6 +6,7 @@ import {
 } from './components/CenterStage'
 import { ALL_FIELDS, applyImport, readImport, type ReverseImportSelection } from './lib/importRecipe'
 import { useArchiveMedia } from './lib/useArchiveMedia'
+import { useAppUpdate } from './lib/useAppUpdate'
 import { PRICE_DEBOUNCE_MS, useCostRecipe } from './lib/useCostRecipe'
 import { GalleryView } from './components/GalleryView'
 import { GuardrailModal } from './components/GuardrailModal'
@@ -53,6 +54,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [state, setState] = useState<BootstrapState | null>(null)
   const [view, setView] = useState<View>('workbench')
   const [modal, setModal] = useState(false)
+  const appUpdate = useAppUpdate(client)
   const [xyModalOpen, setXyModalOpen] = useState(false)
   const [rightTab, setRightTab] = useState<RightTab>('prompts')
   const [operation, setOperation] = useState<Operation | null>(null)
@@ -66,6 +68,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null)
   const [estimateError, setEstimateError] = useState('')
   const [queue, setQueue] = useState<QueueRow[]>([])
+  const [loadingQueue, setLoadingQueue] = useState(true)
   const [liveFrame, setLiveFrame] = useState<DenoisingFrame | null>(null)
   const [snippets, setSnippets] = useState<Snippet[]>([])
   const [characterCards, setCharacterCards] = useState<CharacterCard[]>([])
@@ -149,6 +152,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         if (!active) return
         queueRevision.current += 1
         setQueue(items)
+        setLoadingQueue(false)
         const anyRunning = items.some((i) => i.status === 'Running')
         if (!anyRunning) {
           setLiveFrame(null)
@@ -189,6 +193,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       void client.listQueue().then((items) => {
         if (active && queueRevision.current === queueSnapshot) setQueue(items)
       }).catch((err) => { if (active) setError(errorMessage(err)) })
+        .finally(() => { if (active) setLoadingQueue(false) })
       void client.listSnippets().then((items) => { if (active) setSnippets(items) }).catch(() => {})
       void client.listCharacterCards().then((items) => { if (active) setCharacterCards(items) }).catch(() => {})
       void client.listWildcards().then((items) => { if (active) setWildcards(items) }).catch(() => {})
@@ -441,6 +446,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   function handleWindowDragEnter(e: DragEvent<HTMLDivElement>) {
     if (!e.dataTransfer?.types?.includes('Files')) return
     e.preventDefault()
+    if (modal) return
     dragDepthRef.current += 1
     setDragOverlay(true)
   }
@@ -461,6 +467,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     e.preventDefault()
     dragDepthRef.current = 0
     setDragOverlay(false)
+    if (modal) return
     const file = e.dataTransfer?.files?.[0]
     if (file) {
       void handleIncomingImportFile(file)
@@ -750,7 +757,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
 
   const { account, token, settings } = state
-  const busy = operation !== null || actionBusy
+  const busy = operation !== null || actionBusy || appUpdate.locked
   const showSettings = () => setModal(true)
   const showXy = () => {
     setError('')
@@ -930,10 +937,16 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       {modal && (
         <VaultModal
           state={state}
+          update={appUpdate}
+          queue={loadingQueue ? null : queue}
           preview={client.preview}
           busy={busy}
           error={error}
-          onClose={() => { setModal(false); setError('') }}
+          onClose={() => {
+            if (!appUpdate.dismiss()) return
+            setModal(false)
+            setError('')
+          }}
           onSave={saveToken}
           onClear={clearToken}
           onRefresh={refreshAccount}

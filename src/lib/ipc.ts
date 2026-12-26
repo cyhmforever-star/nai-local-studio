@@ -1,8 +1,9 @@
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import type {
   AccountState,
+  AppUpdate,
   ArchiveDetails,
   ArchiveEntry,
   ArchivedImage,
@@ -23,6 +24,7 @@ import type {
   TagSuggestion,
   TagWeightAdjustment,
   TokenStatus,
+  UpdateProgress,
   VibeItem,
   Wildcard,
   XySweepSpec,
@@ -48,6 +50,8 @@ export interface ArchiveQueryParams {
 
 export interface StudioIpc {
   readonly preview: boolean
+  checkForUpdate(): Promise<AppUpdate | null>
+  installUpdate(version: string, onProgress: (progress: UpdateProgress) => void): Promise<void>
   getBootstrapState(): Promise<BootstrapState>
   saveApiToken(token: string): Promise<TokenStatus>
   clearApiToken(): Promise<TokenStatus>
@@ -120,6 +124,11 @@ export interface StudioIpc {
 
 const desktop: StudioIpc = {
   preview: false,
+  checkForUpdate: () => invoke('check_for_update'),
+  installUpdate: (version, onProgress) => invoke('install_update', {
+    version,
+    onProgress: new Channel<UpdateProgress>(onProgress),
+  }),
   getBootstrapState: () => invoke('get_bootstrap_state'),
   saveApiToken: (token) => invoke('save_api_token', { token }),
   clearApiToken: () => invoke('clear_api_token'),
@@ -750,6 +759,8 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
 
   return {
     preview: true,
+    checkForUpdate: () => Promise.reject('unavailable'),
+    installUpdate: () => Promise.reject('unavailable'),
     async getBootstrapState() {
       return { settings: { ...settings }, token: status(), account }
     },

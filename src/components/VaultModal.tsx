@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Check, FolderOpen, KeyRound, LockKeyhole, RefreshCw, Trash2, X } from 'lucide-react'
-import { version } from '../../package.json'
-import type { BootstrapState } from '../types/domain'
+import type { BootstrapState, QueueRow } from '../types/domain'
+import type { UpdateController } from '../lib/useAppUpdate'
+import { UpdatePanel } from './UpdatePanel'
 
 interface Props {
   state: BootstrapState
+  queue: QueueRow[] | null
+  update: UpdateController
   busy: boolean
   preview: boolean
   error: string
@@ -16,10 +19,11 @@ interface Props {
 }
 
 export function VaultModal({
-  state, busy, preview, error, onSave, onClear, onRefresh, onDirectory, onClose,
+  state, queue, update, busy, preview, error, onSave, onClear, onRefresh, onDirectory, onClose,
 }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const tokenInput = useRef<HTMLInputElement>(null)
+  const [tokenDraft, setTokenDraft] = useState(false)
   const [confirmClear, setConfirmClear] = useState(false)
   const [directory, setDirectory] = useState(state.settings.archiveDir)
   const { token, account } = state
@@ -31,22 +35,33 @@ export function VaultModal({
     return () => element.close()
   }, [token.hasToken])
 
+  // Keep only a dirty bit in React; re-read the DOM before restart in case of autofill.
+  function hasTokenDraft() {
+    const dirty = Boolean(tokenInput.current?.value)
+    setTokenDraft(dirty)
+    return dirty
+  }
+
   function saveToken(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (busy) return
     const input = tokenInput.current!
     const value = input.value.trim()
     input.value = ''
+    setTokenDraft(false)
     setConfirmClear(false)
     onSave(value)
   }
 
   return (
-    <dialog ref={dialog} aria-labelledby="vault-heading" onCancel={onClose}
-      onClick={(e) => { if (e.target === dialog.current) onClose() }}>
+    <dialog ref={dialog} className="vault-dialog" aria-labelledby="vault-heading"
+      onKeyDown={(e) => { if (update.locked && e.key === 'Escape') e.preventDefault() }}
+      onCancel={(e) => { e.preventDefault(); if (!update.locked) onClose() }}
+      onClick={(e) => { if (!update.locked && e.target === dialog.current) onClose() }}>
       <div className="modal-body">
         <header>
           <h2 id="vault-heading">令牌与设置</h2>
-          <button type="button" className="icon-button" onClick={onClose} aria-label="关闭设置"><X /></button>
+          <button type="button" className="icon-button" disabled={update.locked} onClick={onClose} aria-label="关闭设置"><X /></button>
         </header>
         <form onSubmit={saveToken}>
           <div className="field-heading">
@@ -55,7 +70,7 @@ export function VaultModal({
           </div>
           <div className="input-row">
             <input type="password" autoComplete="off" autoCapitalize="none" spellCheck={false}
-              ref={tokenInput} id="token" required disabled={busy}
+              ref={tokenInput} id="token" required disabled={busy} onChange={hasTokenDraft}
               aria-describedby="vault-hint" placeholder={token.hasToken ? '输入新令牌以替换' : 'pst-…'} />
             <button className="primary" disabled={busy} type="submit">
               {token.hasToken ? '更新令牌' : '保存令牌'}
@@ -71,7 +86,7 @@ export function VaultModal({
             {confirmClear ? (
               <>
                 <span>从本机移除令牌？</span>
-                <button type="button" onClick={() => setConfirmClear(false)}>取消</button>
+                <button type="button" disabled={busy} onClick={() => setConfirmClear(false)}>取消</button>
                 <button type="button" className="danger" disabled={busy}
                   onClick={() => { setConfirmClear(false); onClear() }}>确认清除</button>
               </>
@@ -104,10 +119,11 @@ export function VaultModal({
           <p className="hint">生成的 PNG 将保留原始元数据，可直接在本地文件夹中查看。</p>
         </section>
         {error && <p className="message" role="alert">{error}</p>}
+        <UpdatePanel update={update} queue={queue} preview={preview} busy={busy}
+          tokenDraft={tokenDraft} hasTokenDraft={hasTokenDraft} />
         <footer>
-          <span className="muted-caption">NAI Local Studio v{version}</span>
-          <span aria-live="polite">{busy ? '正在处理…' : ''}</span>
-          <button type="button" className="outline" onClick={onClose}>完成</button>
+          <span aria-live="polite">{busy && !update.locked ? '正在处理…' : ''}</span>
+          <button type="button" className="outline" disabled={update.locked} onClick={onClose}>完成</button>
         </footer>
       </div>
     </dialog>
