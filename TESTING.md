@@ -2,6 +2,18 @@
 
 ## 0.3.0 — signed desktop updates
 
+### Local results — 2026-12-26, macOS arm64
+
+| Check | Observed |
+| --- | --- |
+| Rust 1.101.0 | 117 default passes and 1 separately selected high-entropy XY test. Formatting and locked, offline, all-target Clippy with warnings denied passed. Update tests cover an active queue, work arriving mid-download, blocked retries, failure cleanup, restart reservation, version selection, release paths and IPC error redaction. |
+| UI | 43 Vitest passes in 3 files. TypeScript and Vite production build passed. The WebView CSP and capabilities are unchanged from 0.2.0. |
+| Chromium, mocked desktop IPC | At 920×620 and 1440×920: checked opt-in behavior, pending/running jobs, long keyboard-scrollable plain-text notes, download with and without a total, Esc during installation flow, latest version, offline → retry, and disabled preview. One install call, no off-origin requests, no page errors or horizontal dialog overflow. |
+| Native package | Tauri CLI 2.13.1 built the arm64 application, DMG and signed `.app.tar.gz`. The read-only mounted DMG and extracted updater contained byte-identical app files. `hdiutil verify`, bundle identity and version, system-only dynamic linkage and `codesign --verify --deep --strict` passed. The build without an updater key also produced a verified DMG and no signed update artifacts. |
+| Offline update probe | Tauri updater 2.14.1 rejected damaged bytes and a substituted version without changing a temporary stub `.app`. The valid local update replaced only that stub; its new version was 0.3.0 and the resource seal passed. Separately, a disposable signer and synthetic files tested manifest selection and signature verification for macOS, NSIS and MSI. |
+
+These checks used no live NovelAI requests or Anlas, no user vault or database, and no installed copy. The isolated macOS replacement did not launch the app. It does not establish Windows installer execution, OS relaunch, Apple notarization or Authenticode signing. For published files always use checksums from the same release, not a local build.
+
 ### Reproduce from the repository root
 
 Use cached frontend and Rust dependencies, Python 3.11+, Node.js 24 and the stable Rust toolchain. No NovelAI token, paid request, production database, GitHub credentials or update signing key is needed for these checks. The opt-in image stress test is listed separately.
