@@ -6,6 +6,7 @@ import {
 } from './components/CenterStage'
 import { ALL_FIELDS, applyImport, readImport, type ReverseImportSelection } from './lib/importRecipe'
 import { useArchiveMedia } from './lib/useArchiveMedia'
+import { PRICE_DEBOUNCE_MS, useCostRecipe } from './lib/useCostRecipe'
 import { GalleryView } from './components/GalleryView'
 import { GuardrailModal } from './components/GuardrailModal'
 import { LeftInspector } from './components/LeftInspector'
@@ -203,21 +204,23 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }, [client, attempt])
 
   // Native prices include per-batch cache hits. Never guess a free price on IPC failure.
+  const costRecipe = useCostRecipe(recipe)
+  const ready = state !== null
   useEffect(() => {
-    if (!state) return
+    if (!ready) return
     let cancelled = false
     setCostEstimate(null)
     setEstimateError('')
     const timer = window.setTimeout(() => {
-      void client.estimateCost(recipe, batchCount)
-        .then((est) => { if (!cancelled) setCostEstimate(est) })
+      void client.estimateCost(costRecipe, batchCount)
+        .then((est) => { if (!cancelled) setCostEstimate({ ...est, allowPaidSpendToken: null }) })
         .catch((err) => { if (!cancelled) setEstimateError(errorMessage(err)) })
-    }, 25)
+    }, PRICE_DEBOUNCE_MS)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [client, recipe, batchCount, state, archiveRevision])
+  }, [client, costRecipe, batchCount, ready, state?.account, archiveRevision])
 
   async function run(kind: Operation, task: () => Promise<void>) {
     if (operation) return

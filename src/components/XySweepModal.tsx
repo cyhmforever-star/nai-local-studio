@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Coins, Dices, Grid, Play, X } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
+import { PRICE_DEBOUNCE_MS, useCostRecipe } from '../lib/useCostRecipe'
 import {
   computeEffectiveState,
   isV5FullFamily,
@@ -100,6 +101,7 @@ export function XySweepModal({
     }
   }, [validationError, recipe, lockedSeed, xParam, xValues, enableY, yParam, yValues])
 
+  const costRecipe = useCostRecipe(recipe)
   useEffect(() => {
     if (!spec) {
       setEstimate(null)
@@ -109,21 +111,24 @@ export function XySweepModal({
     let cancelled = false
     setEstimate(null)
     setRemoteError('')
-    void client
-      .estimateXyCost(spec)
-      .then((est) => {
-        if (!cancelled) setEstimate(est)
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setEstimate(null)
-          setRemoteError(typeof err?.data === 'string' ? err.data : '参数格式有误，请检查数值范围。')
-        }
-      })
+    const timer = window.setTimeout(() => {
+      void client
+        .estimateXyCost({ ...spec, recipe: { ...costRecipe, seed: lockedSeed, nSamples: 1 } })
+        .then((est) => {
+          if (!cancelled) setEstimate({ ...est, allowPaidSpendToken: null })
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setEstimate(null)
+            setRemoteError(typeof err?.data === 'string' ? err.data : '参数格式有误，请检查数值范围。')
+          }
+        })
+    }, PRICE_DEBOUNCE_MS)
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
     }
-  }, [spec, client])
+  }, [spec, client, costRecipe, lockedSeed])
 
   function appendQuickToken(target: 'x' | 'y', token: string) {
     if (target === 'x') {

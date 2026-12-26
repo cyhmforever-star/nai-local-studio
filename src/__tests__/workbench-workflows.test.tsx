@@ -291,6 +291,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.click(await screen.findByRole('button', { name: /XY 变量矩阵/ }))
     const editor = await screen.findByRole('dialog', { name: /XY 变量对照矩阵/ })
     const scan = within(editor).getByRole('button', { name: /提交 XY 矩阵扫描/ })
+    await waitFor(() => expect(scan).toBeEnabled())
     await user.click(scan)
     const confirm = await screen.findByRole('dialog', { name: /支出保护确认/ })
     submit.mockRejectedValueOnce({ code: 'InvalidArchiveDirectory' })
@@ -360,7 +361,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(within(xyDialog).queryByRole('alert')).not.toBeInTheDocument()
 
     const submitXyBtn = within(xyDialog).getByRole('button', { name: /提交 XY 矩阵扫描 \(4 格\)/ })
-    expect(submitXyBtn).not.toBeDisabled()
+    await waitFor(() => expect(submitXyBtn).toBeEnabled())
     await user.click(submitXyBtn)
 
     // Wait for all 4 cells + composite xy-grid sheet to finish indexing
@@ -780,6 +781,38 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(screen.queryByText('排队中')).toBeNull()
   })
 
+  it('quotes only cost fields, skips prompt edits and submits the original conditioning images without a preview token', async () => {
+    const user = userEvent.setup()
+    const client = createPreviewIpc(opusAccount)
+    const quotes = vi.spyOn(client, 'estimateCost')
+    const xy = vi.spyOn(client, 'estimateXyCost')
+    const enqueue = vi.spyOn(client, 'enqueueGeneration').mockResolvedValue([])
+    render(<App client={client} />)
+    await user.upload(await screen.findByLabelText('上传 Img2Img 底图'), makeDummyPngFile('base.png'))
+    await user.upload(screen.getByLabelText('上传精准参考图'), makeDummyPngFile('ref.png'))
+    await user.upload(screen.getByLabelText('上传图片提取 Vibe'), makeDummyPngFile('suspended.png'))
+    const submit = screen.getByRole('button', { name: '生成 / 加入队列' })
+    await waitFor(() => expect(submit).toBeEnabled())
+    const preview = quotes.mock.calls.at(-1)![0]
+    expect(preview.img2img?.imageBase64).toBe('')
+    expect(preview.preciseReferences[0].imageBase64).toBe('')
+    expect(preview.vibes).toHaveLength(0)
+    quotes.mockClear()
+    await user.type(screen.getByLabelText('正向提示词 (Base Prompt)'), 'private prompt')
+    expect(submit).toBeEnabled()
+    await user.click(submit)
+    const [actual, , token] = enqueue.mock.calls[0]
+    expect(token).toBeNull()
+    expect(actual.prompt).toBe('private prompt')
+    expect(actual.img2img?.imageBase64).toBeTruthy()
+    expect(actual.preciseReferences[0].imageBase64).toBeTruthy()
+    expect(actual.vibes[0].imageBase64).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: /XY 变量矩阵/ }))
+    await waitFor(() => expect(xy).toHaveBeenCalled())
+    expect(xy.mock.calls.at(-1)![0].recipe).toMatchObject({ prompt: '', img2img: { imageBase64: '' }, vibes: [] })
+    expect(quotes).not.toHaveBeenCalled()
+  })
+
   it('uses the native batch price verbatim and never substitutes a free estimate on failure', async () => {
     const user = userEvent.setup()
     const client = createPreviewIpc(opusAccount)
@@ -974,7 +1007,9 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
 
     // 3. Disable guardrail for direct enqueue test and verify Running status is not clobbered back to Pending
     await user.click(screen.getByRole('switch', { name: 'Anlas Guardrail' }))
-    await user.click(screen.getByRole('button', { name: /生成 \/ 加入队列/ }))
+    const generate = screen.getByRole('button', { name: /生成 \/ 加入队列/ })
+    await waitFor(() => expect(generate).toBeEnabled())
+    await user.click(generate)
     await user.click(screen.getByRole('tab', { name: /生成队列/ }))
     expect(await screen.findByText('生成中')).toBeVisible()
   })

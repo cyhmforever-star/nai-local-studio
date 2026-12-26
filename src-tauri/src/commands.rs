@@ -159,20 +159,23 @@ pub fn update_settings(
 // -------------------------------------------------------------------------
 
 #[tauri::command(async)]
-pub fn estimate_cost(
+pub async fn estimate_cost(
     core: State<'_, StudioCore>,
     recipe: GenerationRecipe,
     count: Option<u32>,
 ) -> Result<CostEstimate, StudioError> {
-    core.estimate_generation_cost(&recipe, count.unwrap_or(1))
+    blocking(core, move |core| {
+        core.estimate_generation_cost(&recipe, count.unwrap_or(1))
+    })
+    .await
 }
 
 #[tauri::command(async)]
-pub fn estimate_xy_cost(
+pub async fn estimate_xy_cost(
     core: State<'_, StudioCore>,
     spec: XySweepSpec,
 ) -> Result<CostEstimate, StudioError> {
-    core.estimate_xy_cost(&spec)
+    blocking(core, move |core| core.estimate_xy_cost(&spec)).await
 }
 
 #[tauri::command(async)]
