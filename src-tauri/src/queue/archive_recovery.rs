@@ -214,16 +214,17 @@ fn write_spool(db: &StudioDb, id: &str, images: &[Vec<u8>]) -> io::Result<()> {
     }
     let path = spool_path(db, id).ok_or_else(invalid_spool)?;
     let dir = path.parent().unwrap();
-    let mut builder = fs::DirBuilder::new();
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        builder.mode(0o700);
         options.mode(0o600);
-    }
-    match builder.create(dir) {
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(dir);
+    match created {
         Ok(()) => sync_dir(dir.parent().unwrap())?,
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
