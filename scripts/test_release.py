@@ -2,6 +2,7 @@
 """Offline regressions: temporary Git repositories and mock GitHub API responses."""
 
 import base64
+from contextlib import chdir
 import hashlib
 import json
 import os
@@ -266,6 +267,94 @@ exec "$TEST_PYTHON" "$@"
             self.assertIn("signing secret", output)
             self.assertNotIn(text, output)
 
+    def test_deleted_secrets_block_dry_run_and_push_before_remote_access(self):
+        self.git("remote", "add", "origin", ORIGIN)
+        for path, secret in (("nested/identity.priv", "synthetic file"),
+                             ("notes.txt", "pst-" + "stub" * 10),
+                             ("src/__tests__/binary.dat", "\0-----BEGIN " + "PRIVATE KEY-----")):
+            with self.subTest(path=path):
+                self.git("reset", "--hard", self.sha)
+                self.write(path, secret)
+                self.git("add", "--", path)
+                self.git("commit", "-qm", "intermediate fixture")
+                self.git("rm", "-q", path)
+                self.git("commit", "-qm", "clean tip")
+                for options in (("--dry-run", "--tag", "v0.3.0"), ()):
+                    output = self.script(*options, expected=1)
+                    self.assertIn("commit history", output)
+                    self.assertNotIn(secret.lstrip("\0"), output)
+                    self.assertNotIn(path, output)
+        self.assertEqual(self.commands(), [])
+
+    def test_merge_cannot_hide_a_secret_on_the_second_parent(self):
+        self.git("remote", "add", "origin", ORIGIN)
+        self.git("switch", "-qc", "side")
+        secret = "pst-" + "merge" * 8
+        self.write("discarded.txt", secret)
+        self.git("add", "--", "discarded.txt")
+        self.git("commit", "-qm", "side branch fixture")
+        self.git("switch", "-q", "main")
+        # An unrelated branch must not taint the target. Then merge without taking its tree.
+        self.script("--dry-run")
+        self.other_commit()
+        self.git("merge", "-q", "-s", "ours", "-m", "merge discarded tree", "side")
+        self.git("switch", "-q", "--detach", self.sha)
+        output = self.script("--tag", "v0.3.0", expected=1)
+        self.assertIn("commit history", output)
+        self.assertNotIn(secret, output)
+        self.assertEqual(self.commands(), [])
+
+    def test_history_scans_names_symlink_text_and_nonfixture_tokens_in_tests(self):
+        secret = "pst-" + "accident" * 5
+        self.write("scratch.txt", secret)
+        oid = self.git("hash-object", "-w", "scratch.txt").strip()
+        for path in (secret + ".txt", "link", "src-tauri/tests/accident.rs"):
+            with self.subTest(kind=path == "link"):
+                self.git("reset", "--hard", self.sha)
+                if path == "link":
+                    # Build a symlink blob without requiring symlink privileges on Windows.
+                    self.git("update-index", "--add", "--cacheinfo", "120000", oid, path)
+                else:
+                    self.write(path, secret if path.endswith(".rs") else "ordinary")
+                    self.git("add", "--", path)
+                self.git("commit", "-qm", "fixture")
+                self.git("rm", "-q", "--cached", path)
+                self.git("commit", "-qm", "clean tip")
+                output = self.script("-n", expected=1)
+                self.assertIn("commit history", output)
+                self.assertNotIn(secret, output)
+
+    def test_missing_historical_blob_fails_closed_without_fetching(self):
+        self.write("gone.txt", "only in the intermediate snapshot")
+        self.git("add", "--", "gone.txt")
+        self.git("commit", "-qm", "intermediate snapshot")
+        oid = self.git("rev-parse", "HEAD:gone.txt").strip()
+        self.git("rm", "-q", "gone.txt")
+        self.git("commit", "-qm", "clean tip")
+        blob = self.repo / ".git/objects" / oid[:2] / oid[2:]
+        blob.chmod(0o600)
+        blob.unlink()
+        self.assertIn("Incomplete local Git history", self.script("-n", expected=1))
+        self.assertEqual(self.commands(), [])
+
+    def test_commit_messages_are_redacted_too(self):
+        secret = "pst-" + "message" * 6
+        self.git("commit", "--allow-empty", "-qm", "fixture " + secret)
+        output = self.script("-n", expected=1)
+        self.assertIn("commit message", output)
+        self.assertNotIn(secret, output)
+
+    def test_shallow_checkout_cannot_push_but_can_authorize_an_already_pushed_tag(self):
+        self.write(".git/shallow", self.sha + "\n")
+        self.assertIn("non-shallow", self.script("--tag", "v0.3.0", expected=1))
+        self.assertEqual(self.commands(), [])
+        env = {**self.env, "GITHUB_EVENT_NAME": "push", "GITHUB_REF_TYPE": "tag", "GITHUB_REF": "refs/tags/v0.3.0",
+               "GITHUB_REPOSITORY": OFFICIAL, "GITHUB_SHA": self.sha}
+        with chdir(self.repo), patch.dict(os.environ, env, clear=True), patch.object(release, "authorize") as gate, \
+                patch.object(sys, "argv", ["release.py", "authorize"]):
+            release.main()
+            gate.assert_called_once_with(self.sha, "v0.3.0")
+
     def test_reject_wrong_key_endpoint_policy_and_duplicate_json(self):
         config = json.dumps(self.config)
         key = self.config["plugins"]["updater"]["pubkey"]
@@ -328,20 +417,72 @@ exec "$TEST_PYTHON" "$@"
 
 
 COMMIT = "1" * 40
+RUN_ID = "9876543210"
+CREATED = "2026-12-26T02:00:00Z"
+
+
+def release_run():
+    return {"id": int(RUN_ID), "event": "push", "path": ".github/workflows/release.yml", "head_sha": COMMIT,
+            "head_repository": {"full_name": OFFICIAL}, "created_at": CREATED, "run_attempt": 2,
+            "run_started_at": "2026-12-26T04:00:00Z", "updated_at": "2026-12-26T05:00:00Z"}
 
 
 def ci_responses():
     run = {"id": 7, "head_sha": COMMIT, "head_branch": "main", "event": "push", "head_repository": {"full_name": OFFICIAL},
            "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}
-    jobs = [{"name": f"Verify ({name})", "status": "completed", "head_sha": COMMIT, "conclusion": "success"}
+    jobs = [{"name": f"Verify ({name})", "status": "completed", "head_sha": COMMIT, "conclusion": "success",
+             "completed_at": CREATED}
             for name in ("macos-15", "windows-2025")]
-    return [{"object": {"type": "commit", "sha": COMMIT}}, {"workflow_runs": [run]}, {"total_count": 2, "jobs": jobs}]
+    return [{"full_name": OFFICIAL, "visibility": "public"}, {"object": {"type": "commit", "sha": COMMIT}},
+            {"workflow_runs": [run]}, {"total_count": 2, "jobs": jobs}]
+
+
+def approval_replies():
+    return ["[[]]", *map(json.dumps, (release_run(), *ci_responses(), {"object": {"type": "commit", "sha": COMMIT}}))]
 
 
 class PolicyTests(unittest.TestCase):
+    def test_tag_rerun_cannot_wait_for_late_ci_or_use_untrusted_timestamps(self):
+        for field in ("created_at", "macos", "windows"):
+            for value in (None, "2026-02-30T01:00:00Z", "2026-12-26T01:00:00", "invalid", 123,
+                          "2026-12-26T01:59:59Z" if field == "created_at" else "2026-12-26T02:00:00.001Z"):
+                run = release_run()
+                checks = ci_responses()
+                if field == "created_at":
+                    run[field] = value
+                else:
+                    checks[-1]["jobs"][0 if field == "macos" else 1]["completed_at"] = value
+                replies = ["[[]]", *map(json.dumps, (run, *checks))]
+                with self.subTest(field=field, value=value), patch.dict(os.environ, GITHUB_RUN_ID=RUN_ID), \
+                        patch.object(release, "gh", side_effect=replies) as gh, self.assertRaises(release.ReleaseError):
+                    release.authorize(COMMIT, "v0.3.0")
+                self.assertEqual(gh.call_args_list[1].args, ("api", f"repos/{OFFICIAL}/actions/runs/{RUN_ID}"))
+                self.assertTrue(all(call.args[0] == "api" and "PATCH" not in call.args for call in gh.call_args_list))
+
+    def test_release_run_identity_is_mandatory_and_bound_to_the_tag_commit(self):
+        for run_id in ("", "0", "1/attempts/2", "1?other=1"):
+            with patch.dict(os.environ, GITHUB_RUN_ID=run_id), patch.object(release, "gh", return_value="[[]]") as gh, \
+                    self.assertRaisesRegex(release.ReleaseError, "GITHUB_RUN_ID"):
+                release.authorize(COMMIT, "v0.3.0")
+            self.assertEqual(gh.call_count, 1)
+        for change in ({"id": 42}, {"event": "workflow_dispatch"}, {"head_sha": "2" * 40},
+                       {"head_repository": {"full_name": "other/repo"}}, {"path": ".github/workflows/ci.yml"}):
+            with patch.dict(os.environ, GITHUB_RUN_ID=RUN_ID), \
+                    patch.object(release, "gh", side_effect=["[[]]", json.dumps({**release_run(), **change})]), \
+                    self.assertRaisesRegex(release.ReleaseError, "release workflow run"):
+                release.authorize(COMMIT, "v0.3.0")
+
+    def test_only_official_public_repository_can_issue_tags(self):
+        for repo in ({"full_name": OFFICIAL, "visibility": "private"}, {"full_name": OFFICIAL, "visibility": "internal"},
+                     {"full_name": OFFICIAL}, {"full_name": "other/repo", "visibility": "public"}):
+            with patch.object(release, "gh", side_effect=["[[]]", json.dumps(repo)]) as gh, \
+                    self.assertRaisesRegex(release.ReleaseError, "official public"):
+                release.authorize(COMMIT, "v0.3.0", before_tag=True)
+            self.assertEqual(gh.call_args.args, ("api", f"repos/{OFFICIAL}"))
+
     def test_pretag_requires_latest_main_push_and_both_jobs(self):
         for fault in ("main", "event", "branch", "fork", "missing", "cancelled", "skipped", "wrong-sha", "duplicate", None):
-            main, runs, response = ci_responses()
+            repo, main, runs, response = ci_responses()
             run, jobs = runs["workflow_runs"][0], response["jobs"]
             if fault == "main":
                 main["object"]["sha"] = "2" * 40
@@ -361,18 +502,19 @@ class PolicyTests(unittest.TestCase):
                 jobs[0]["head_sha"] = "2" * 40
             elif fault == "duplicate":
                 jobs[1] = jobs[0]
-            replies = ["[[]]", *map(json.dumps, (main, runs, response))]
+            replies = ["[[]]", *map(json.dumps, (repo, main, runs, response))]
             with self.subTest(fault=fault), patch.object(release, "gh", side_effect=replies) as gh, \
+                    patch.dict(os.environ, GITHUB_RUN_ID=""), \
                     patch.object(sys, "argv", ["release.py", "pretag", COMMIT, "v0.3.0"]):
                 if fault:
                     with self.assertRaises(release.ReleaseError):
                         release.main()
                 else:
                     release.main()
-                    self.assertEqual(gh.call_count, 4)
+                    self.assertEqual(gh.call_count, 5)
                     self.assertIn(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={COMMIT}&per_page=1",
-                                  gh.call_args_list[2].args[1])
-                self.assertTrue(all(call.args[0] == "api" and call.args[1].startswith(f"repos/{OFFICIAL}/")
+                                  gh.call_args_list[3].args[1])
+                self.assertTrue(all(call.args[0] == "api" and call.args[1].startswith(f"repos/{OFFICIAL}")
                                     for call in gh.call_args_list))
 
     def test_workflows_pin_actions_and_scope_secrets(self):
@@ -492,6 +634,7 @@ class InstallerTests(unittest.TestCase):
         self.repo, self.tag, self.commit = OFFICIAL, "v0.3.0", COMMIT
         self.endpoint = f"repos/{self.repo}/releases/123"
         self.draft = {"id": 123, "draft": True, "prerelease": False, "tag_name": self.tag, "html_url": "https://example.invalid/draft"}
+        self.enterContext(patch.dict(os.environ, GITHUB_RUN_ID=RUN_ID))
         self.enterContext(patch.object(release, "gh", side_effect=AssertionError("Unexpected GitHub call")))
         self.enterContext(patch.object(release, "committed_release", side_effect=lambda *_: self.info))
 
@@ -683,31 +826,66 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(release.remote_commit(self.tag), self.commit)
         self.assertEqual(gh.call_args.args, ("api", f"repos/{self.repo}/git/tags/" + "2" * 40))
 
-    def mock_publication(self, assets, moved=False):
-        commit = json.dumps({"object": {"type": "commit", "sha": self.commit}})
-        recheck = json.dumps({"object": {"type": "commit", "sha": "2" * 40}}) if moved else commit
+    def mock_publication(self, assets, moved=False, *, body=NOTES, recheck=None):
+        tag = {"object": {"type": "commit", "sha": "2" * 40 if moved else self.commit}}
         return patch.object(release, "gh", side_effect=[
-            "[[]]", *map(json.dumps, ci_responses()), commit, self.draft["html_url"] + "\n", json.dumps([[self.draft]]),
-            json.dumps({**self.draft, "assets": assets}), recheck,
+            *approval_replies(), self.draft["html_url"] + "\n", *map(json.dumps, recheck or ci_responses()),
+            json.dumps(tag), json.dumps([[self.draft]]), json.dumps({**self.draft, "body": body, "assets": assets}),
             json.dumps({**self.draft, "draft": False}),
         ])
 
     def test_only_complete_verified_draft_is_promoted(self):
         assets = self.assemble()
-        with self.mock_publication(assets) as gh, patch("builtins.print"):
+        with self.mock_publication(assets, body=NOTES.replace("\n", "\r\n") + "\r\n") as gh, patch("builtins.print"):
             release.publish(self.repo, self.tag, self.commit, self.out)
-        create = gh.call_args_list[5].args
+        upload = next(call for call in gh.call_args_list if call.args[0] == "release")
+        create = upload.args
         self.assertEqual(create[:3], ("release", "create", self.tag))
         self.assertIn("--verify-tag", create)
         self.assertIn("--draft", create)
-        self.assertIn(f"--notes={NOTES}", create)
+        self.assertEqual(create[create.index("--notes-file") + 1], "-")
+        self.assertEqual(upload.kwargs, {"stdin": NOTES})
         self.assertEqual({Path(path).name for path in create[-9:]}, {*release.ASSETS, release.SUMS})
+        for path in ("git/ref/heads/main", "actions/runs/7/jobs?filter=latest&per_page=100", f"git/ref/tags/{self.tag}"):
+            self.assertEqual(sum(call.args == ("api", f"repos/{self.repo}/{path}") for call in gh.call_args_list), 2)
+        self.assertEqual(gh.call_args_list[-2].args, ("api", self.endpoint))
         self.assertEqual(gh.call_args.args, ("api", "-X", "PATCH", self.endpoint, "-F", "draft=false", "-f", "make_latest=true"))
+
+    def test_draft_notes_must_match_the_committed_changelog(self):
+        assets = self.assemble()
+        for body in (None, "", " " + NOTES, NOTES + "\nextra", NOTES.replace("\n\n", "\n")):
+            with self.subTest(body=body), self.mock_publication(assets, body=body) as gh, \
+                    self.assertRaisesRegex(release.ReleaseError, "release notes"):
+                release.publish(self.repo, self.tag, self.commit, self.out)
+            self.assertEqual(gh.call_args.args, ("api", self.endpoint))
+            self.assertFalse(any("PATCH" in call.args for call in gh.call_args_list))
+
+    def test_main_ci_and_visibility_drift_leave_the_draft_unpublished(self):
+        assets = self.assemble()
+        for change in ("main", "visibility", "run", "job", "late-job"):
+            checks = ci_responses()
+            repo, main, runs, response = checks
+            if change == "main":
+                main["object"]["sha"] = "2" * 40
+            elif change == "visibility":
+                repo["visibility"] = "private"
+            elif change == "run":
+                runs["workflow_runs"][0]["status"] = "in_progress"
+            elif change == "job":
+                response["jobs"][0]["conclusion"] = "failure"
+            else:
+                response["jobs"][1]["completed_at"] = "2026-12-26T02:00:01Z"
+            with self.subTest(change=change), self.mock_publication(assets, recheck=checks) as gh, \
+                    self.assertRaises(release.ReleaseError):
+                release.publish(self.repo, self.tag, self.commit, self.out)
+            self.assertTrue(any("--draft" in call.args for call in gh.call_args_list))
+            self.assertFalse(any("PATCH" in call.args for call in gh.call_args_list))
 
     def test_superseded_before_or_during_upload_never_promotes(self):
         self.assemble()
         newer = {**self.draft, "draft": False, "tag_name": "v0.10.0"}
-        after = ["[[]]", *map(json.dumps, ci_responses()), json.dumps(ci_responses()[0]), self.draft["html_url"]]
+        after = [*approval_replies(), self.draft["html_url"], *map(json.dumps, ci_responses()),
+                 json.dumps({"object": {"type": "commit", "sha": self.commit}})]
         for prefix in ([], after):
             with patch.object(release, "gh", side_effect=[*prefix, json.dumps([[self.draft], [newer]])]) as gh:
                 with self.assertRaisesRegex(release.ReleaseError, "replace latest"):
@@ -717,11 +895,10 @@ class InstallerTests(unittest.TestCase):
     def test_failed_upload_does_not_promote_draft(self):
         self.assemble()
         with patch.object(release, "gh", side_effect=[
-            "[[]]", *map(json.dumps, ci_responses()), json.dumps({"object": {"type": "commit", "sha": self.commit}}),
-            subprocess.CalledProcessError(1, "mock gh release create"),
+            *approval_replies(), subprocess.CalledProcessError(1, "mock gh release create"),
         ]) as gh, self.assertRaises(subprocess.CalledProcessError):
             release.publish(self.repo, self.tag, self.commit, self.out)
-        self.assertEqual(gh.call_count, 6)
+        self.assertEqual(gh.call_count, len(approval_replies()) + 1)
         self.assertIn("--draft", gh.call_args.args)
 
     def test_partial_or_moved_draft_stays_unpublished(self):

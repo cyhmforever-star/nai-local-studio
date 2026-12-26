@@ -6,6 +6,7 @@ import base64
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -50,9 +51,9 @@ class Release:
     pub_date: str
 
 
-def git(*args, allow_no_match=False):
+def git(*args, allow_no_match=False, stdin=None):
     result = subprocess.run(
-        ["git", *args], capture_output=True,
+        ["git", *args], capture_output=True, input=stdin,
         env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0"},
     )
     if result.returncode != 0 and not (allow_no_match and result.returncode == 1):
@@ -155,12 +156,45 @@ def sensitive_path(path):
                  b".key", b".pem", b".p8", b".p12", b".pfx", b".jks", b".keystore", b".priv", b".pkcs8", b".sk")))
 
 
+def history_contents(commit):
+    # Walk every parent, including trees discarded in merges. Never trust a local
+    # remote-tracking ref to tell us which objects are already public.
+    revisions = git("rev-list", commit).stdout.decode("ascii").splitlines()
+    if not revisions or revisions[0] != commit:
+        raise ReleaseError("Expected a locally available Git commit")
+    objects = {}
+    for revision in revisions:
+        scope = "target commit" if revision == commit else "commit history"
+        objects[revision.encode()] = ("commit message", False)
+        for entry in git("ls-tree", "-rz", revision).stdout.split(b"\0"):
+            if not entry:
+                continue
+            info, path = entry.split(b"\t", 1)
+            if sensitive_path(path):
+                raise ReleaseError(f"Sensitive/local files are tracked in the {scope}")
+            yield scope, False, path
+            _, kind, oid = info.split()
+            if kind == b"blob":
+                test = path.startswith((b"src/__tests__/", b"src-tauri/tests/"))
+                if oid not in objects or (objects[oid][1] and not test):
+                    objects[oid] = (scope, test)
+
+    # Read each object once, including binary blobs and symlink text (never follow
+    # links). Unlike git grep, --batch explicitly reports missing historical blobs.
+    data = io.BytesIO(git("cat-file", "--batch", stdin=b"\n".join(objects) + b"\n").stdout)
+    for oid, (scope, test) in objects.items():
+        header = data.readline().split()
+        if len(header) != 3 or header[0] != oid or header[1] not in (b"commit", b"blob"):
+            raise ReleaseError("Incomplete local Git history; refusing to push")
+        content = data.read(int(header[2]))
+        if data.read(1) != b"\n":
+            raise ReleaseError("Truncated Git object; refusing to push")
+        yield scope, test, content
+
+
 def check_sensitive(commit):
-    for scope, command in (
-        ("index", ("ls-files", "-z")), ("target commit", ("ls-tree", "-r", "--name-only", "-z", commit)),
-    ):
-        if any(sensitive_path(path) for path in git(*command).stdout.split(b"\0")):
-            raise ReleaseError(f"Sensitive/local files are tracked in the {scope}")
+    if any(sensitive_path(path) for path in git("ls-files", "-z").stdout.split(b"\0")):
+        raise ReleaseError("Sensitive/local files are tracked in the index")
     # Include tests in key scans. Match both raw minisign boxes and Tauri's base64 wrapping.
     markers = ["-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----", "RWRTY0Iy[A-Za-z0-9+/]{120,}",
                r"TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?[[:space:]]*=[[:space:]]*['\"]?[^$'\"[:space:]]"]
@@ -168,13 +202,26 @@ def check_sensitive(commit):
         for qualifier in ("encrypted ", ""):
             header = f"untrusted comment: {tool} {qualifier}secret key"
             markers.extend((header, base64.b64encode(header.encode()).decode().rstrip("=")[:-1]))
-    for scope, opts, revision in (("worktree", [], []), ("index", ["--cached"], []), ("target commit", [], [commit])):
-        grep = ("grep", *opts, "-q", "-I", "-E", "-e")
-        if git(*grep, "|".join(markers), *revision, "--", ".", allow_no_match=True).returncode == 0:
+    signing = "|".join(markers)
+    token = "pst-[A-Za-z0-9_-]{20,}"
+    for scope, opts in (("worktree", []), ("index", ["--cached"])):
+        grep = ("grep", *opts, "-q", "-a", "-E", "-e")
+        if git(*grep, signing, "--", ".", allow_no_match=True).returncode == 0:
             raise ReleaseError(f"Potential signing secret detected in the {scope} (redacted)")
-        result = git(*grep, "pst-[A-Za-z0-9_-]{20,}", *revision, "--", ".",
+        result = git(*grep, token, "--", ".",
                      ":(exclude)src/__tests__/**", ":(exclude)src-tauri/tests/**", allow_no_match=True)
         if result.returncode == 0:
+            raise ReleaseError(f"NovelAI Persistent API Token detected in the {scope} (pst-<REDACTED>)")
+    key_pattern = re.compile(signing.replace("[:space:]", r"\s").encode())
+    token_pattern = re.compile(token.encode())
+    for scope, test, content in history_contents(commit):
+        if key_pattern.search(content):
+            raise ReleaseError(f"Potential signing secret detected in the {scope} (redacted)")
+        for match in token_pattern.finditer(content):
+            # Only marked fixtures and the sequential dummy in the test trees are exempt.
+            if test and (re.fullmatch(rb"pst-(?:[a-z0-9]+-)*(?:test|fixture)(?:-[a-z0-9]+)+", match[0])
+                         or len(match[0]) == 44 and b"0123456789" in match[0]):
+                continue
             raise ReleaseError(f"NovelAI Persistent API Token detected in the {scope} (pst-<REDACTED>)")
 
 
@@ -294,13 +341,14 @@ def assemble(macos, windows, destination, release):
     (destination / SUMS).write_bytes(manifest({name: sha256(destination / name) for name in ASSETS}))
 
 
-def gh(*args):
-    return subprocess.run(["gh", *args], check=True, capture_output=True, encoding="utf-8",
+def gh(*args, stdin=None):
+    return subprocess.run(["gh", *args], check=True, capture_output=True, encoding="utf-8", input=stdin,
                           env={**os.environ, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1"}).stdout
 
 
-def api(path, *args):
-    return json.loads(gh("api", f"repos/{REPO}/{path}", *args), object_pairs_hook=unique_keys)
+def api(path="", *args):
+    endpoint = f"repos/{REPO}" + (f"/{path}" if path else "")
+    return json.loads(gh("api", endpoint, *args), object_pairs_hook=unique_keys)
 
 
 def remote_commit(tag):
@@ -317,9 +365,35 @@ def remote_commit(tag):
     raise ReleaseError("Remote release tag does not resolve to a commit")
 
 
-def require_green_main(commit):
+def actions_time(value):
+    # GitHub's UTC timestamps. Reject missing time zones, invalid dates and precision loss.
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z", value):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ReleaseError("Missing or invalid GitHub Actions timestamp")
+
+
+def release_created_at(commit):
+    # Re-runs keep the same run ID and created_at, unlike run_started_at or updated_at.
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", run_id):
+        raise ReleaseError("Missing or invalid GITHUB_RUN_ID")
+    run = api(f"actions/runs/{run_id}")
+    if (type(run["id"]) is not int or str(run["id"]) != run_id or run["event"] != "push"
+            or run["head_sha"] != commit or run["head_repository"]["full_name"] != REPO
+            or run["path"] != ".github/workflows/release.yml"):
+        raise ReleaseError("Unexpected release workflow run")
+    return actions_time(run.get("created_at"))
+
+
+def require_green_main(commit, cutoff):
     if not SHA.fullmatch(commit):
         raise ReleaseError("Invalid release commit")
+    repo = api()
+    if not isinstance(repo, dict) or repo.get("full_name") != REPO or repo.get("visibility") != "public":
+        raise ReleaseError("Only the official public repository may release")
     main = api("git/ref/heads/main")["object"]
     if main["type"] != "commit" or main["sha"] != commit:
         raise ReleaseError("Push main separately and wait for CI on this exact commit before tagging")
@@ -338,6 +412,8 @@ def require_green_main(commit):
             or any(job["head_sha"] != commit or job["status"] != "completed" or job["conclusion"] != "success"
                    for job in jobs)):
         raise ReleaseError("Both macOS and Windows CI jobs must have succeeded")
+    if cutoff is not None and any(actions_time(job.get("completed_at")) > cutoff for job in jobs):
+        raise ReleaseError("Both CI jobs must have finished before the original release run")
 
 
 def matching_releases(tag):
@@ -363,9 +439,11 @@ def matching_releases(tag):
 def authorize(commit, tag, *, before_tag=False):
     if matching_releases(tag):
         raise ReleaseError("Release or draft already exists; refusing to overwrite it")
-    require_green_main(commit)
+    cutoff = None if before_tag else release_created_at(commit)
+    require_green_main(commit, cutoff)
     if not before_tag and remote_commit(tag) != commit:
         raise ReleaseError("GitHub tag does not point to the installer source commit")
+    return cutoff
 
 
 def publish(repo, tag, commit, directory):
@@ -382,24 +460,30 @@ def publish(repo, tag, commit, directory):
     # and require canonical bytes (also rejects duplicate keys and unknown fields).
     if (directory / LATEST).read_bytes() != verified_latest(directory, release):
         raise ReleaseError("Unexpected latest.json; refusing to upload")
-    authorize(commit, tag)
+    cutoff = authorize(commit, tag)
     expected = {(name, (directory / name).stat().st_size, f"sha256:{digests[name]}", "uploaded") for name in names}
     # Failed uploads intentionally leave a draft for inspection. Never use --clobber.
     url = gh("release", "create", tag, "--repo", repo, "--verify-tag", "--draft", "--target", commit,
-             "--title", f"NAI Local Studio {tag}", f"--notes={release.notes}",
-             *(str((directory / name).resolve()) for name in names)).strip()
+             "--title", f"NAI Local Studio {tag}", "--notes-file", "-",
+             *(str((directory / name).resolve()) for name in names), stdin=release.notes).strip()
+    # Uploads may be slow. Recheck the live sources against the same immutable cutoff,
+    # then fetch the exact draft as the last read before promotion by numeric ID.
+    require_green_main(commit, cutoff)
+    if remote_commit(tag) != commit:
+        raise ReleaseError("GitHub tag moved while uploading; draft will not be published")
     drafts = matching_releases(tag)
     if (len(drafts) != 1 or drafts[0]["draft"] is not True or drafts[0]["html_url"] != url
             or type(drafts[0]["id"]) is not int or drafts[0]["id"] <= 0):
         raise ReleaseError("Could not uniquely identify the newly created draft; refusing to publish")
     endpoint = f"repos/{repo}/releases/{drafts[0]['id']}"
     draft = api(f"releases/{drafts[0]['id']}")
+    body = draft.get("body")
+    if not isinstance(body, str) or body.replace("\r\n", "\n").rstrip("\n") != release.notes:
+        raise ReleaseError("Draft release notes differ from the committed changelog; refusing to publish")
     actual = [(asset["name"], asset["size"], asset.get("digest"), asset["state"]) for asset in draft["assets"]]
     if (draft["id"] != drafts[0]["id"] or draft["draft"] is not True or draft["prerelease"] is not False
             or draft["tag_name"] != tag or len(actual) != len(names) or set(actual) != expected):
         raise ReleaseError("Draft assets are incomplete or differ from verified installers; refusing to publish")
-    if remote_commit(tag) != commit:
-        raise ReleaseError("GitHub tag moved while uploading; draft will not be published")
     # Promote by numeric ID, never accidentally edit a different release by tag.
     result = json.loads(gh("api", "-X", "PATCH", endpoint, "-F", "draft=false", "-f", "make_latest=true"),
                         object_pairs_hook=unique_keys)
@@ -432,6 +516,10 @@ def main():
     if args.task == "preflight":
         if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", args.commit):
             raise ReleaseError("Expected a full Git commit SHA")
+        # Only a local push needs a complete history. Actions authorizes an already
+        # pushed SHA and may check out just the tip; never fetch implicitly here.
+        if git("rev-parse", "--is-shallow-repository").stdout.strip() != b"false":
+            raise ReleaseError("Local push preflight requires a non-shallow repository")
         check_sensitive(args.commit)
         if args.tag is not None:
             committed_release(args.commit, args.tag)
