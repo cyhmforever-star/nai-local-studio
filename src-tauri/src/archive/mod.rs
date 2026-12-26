@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -119,7 +119,7 @@ pub fn archive_generated_png(
     let dir = fs::canonicalize(archive_dir)?;
     archive_png_as(
         db,
-        &dir,
+        dir.as_path(),
         png_bytes,
         recipe,
         resolved,
@@ -128,11 +128,88 @@ pub fn archive_generated_png(
     )
 }
 
+pub(crate) enum ArchiveDestination<'a> {
+    Directory(&'a Path),
+    Staged { id: &'a str, path: &'a Path },
+}
+
+impl<'a> From<&'a Path> for ArchiveDestination<'a> {
+    fn from(dir: &'a Path) -> Self {
+        Self::Directory(dir)
+    }
+}
+
+pub(crate) fn queued_png_path(dir: &Path, id: &str, model: ModelId, seed: u64) -> PathBuf {
+    dir.join(format!(
+        "NAI_{}_{}_{}_{}.png",
+        Local::now().format("%Y%m%d_%H%M%S"),
+        model_short(model),
+        seed,
+        id,
+    ))
+}
+
+fn write_new_png(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = File::create_new(path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn sync_archive_dir(dir: &Path) -> StudioResult<()> {
+    #[cfg(unix)]
+    match File::open(dir)?.sync_all() {
+        Ok(()) => {}
+        // The file itself was synced; not every mounted filesystem supports
+        // syncing its directory entries.
+        Err(err) if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {}
+        Err(err) => return Err(err.into()),
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn publish_staged_png(dir: &Path, path: &Path, bytes: &[u8]) -> StudioResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {} // A prior retry already published it, or the path is occupied.
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let temp = dir.join(format!(".nai-output-{}", Uuid::new_v4().simple()));
+            write_new_png(&temp, bytes)?;
+            // Atomic, no-clobber publication when the destination filesystem
+            // supports links. Keep the SQLite copy until indexing is complete.
+            let result = fs::hard_link(&temp, path);
+            let _ = fs::remove_file(temp);
+            let result = match result {
+                // Some external/network filesystems report link support as a
+                // permission error. The fallback still never overwrites a file.
+                Err(err) if err.kind() != ErrorKind::AlreadyExists => write_new_png(path, bytes),
+                result => result,
+            };
+            match result {
+                Ok(()) => return sync_archive_dir(dir),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+    if read_regular_file(path)? != bytes {
+        return Err(StudioError::Validation(
+            "归档路径已被不同的文件占用；请将冲突文件移出归档目录后重试。".into(),
+        ));
+    }
+    sync_archive_dir(dir)
+}
+
 /// Keep the authored recipe editable while indexing the exact model sent.
 /// A disappearing preflighted directory must not be recreated after a POST.
-pub(crate) fn archive_png_as(
+pub(crate) fn archive_png_as<'a>(
     db: &StudioDb,
-    dir: &Path,
+    destination: impl Into<ArchiveDestination<'a>>,
     png_bytes: &[u8],
     recipe: &GenerationRecipe,
     resolved: &ResolvedPrompt,
@@ -140,34 +217,45 @@ pub(crate) fn archive_png_as(
     model_hash: Option<&str>,
 ) -> StudioResult<ArchivedImage> {
     let (width, height) = png_dimensions(png_bytes)?;
+    let destination = destination.into();
+    let dir = match destination {
+        ArchiveDestination::Directory(dir) => dir,
+        ArchiveDestination::Staged { id, path } => {
+            let indexed = db
+                .connection()
+                .query_row("SELECT * FROM archived_images WHERE id=?1", [id], from_row)
+                .optional()?;
+            if let Some(image) = indexed {
+                // The index insert may have committed before queue progress did.
+                if read_indexed_png(db, id)? != png_bytes {
+                    return Err(changed_file());
+                }
+                return Ok(image);
+            }
+            path.parent().ok_or(StudioError::InvalidArchiveDirectory)?
+        }
+    };
     if fs::canonicalize(dir)? != dir {
         return Err(StudioError::InvalidArchiveDirectory);
     }
     db_path(dir)?;
     let now = Local::now();
-    let (id, path, mut file) = loop {
-        let id = Uuid::new_v4().simple().to_string();
-        let path = dir.join(format!(
-            "NAI_{}_{}_{}_{}.png",
-            now.format("%Y%m%d_%H%M%S"),
-            model_short(model),
-            resolved.seed,
-            &id[..12],
-        ));
-        match File::create_new(&path) {
-            Ok(file) => break (id, path, file),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
+    let (id, path) = match destination {
+        ArchiveDestination::Staged { id, path } => {
+            db_path(path)?;
+            publish_staged_png(dir, path, png_bytes)?;
+            (id.to_owned(), path.to_owned())
         }
+        ArchiveDestination::Directory(dir) => loop {
+            let id = Uuid::new_v4().simple().to_string();
+            let path = queued_png_path(dir, &id[..12], model, resolved.seed);
+            match write_new_png(&path, png_bytes) {
+                Ok(()) => break (id, path),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        },
     };
-    // Never re-encode or rewrite metadata. Remove an incomplete write, but
-    // preserve a complete paid image for re-indexing if the DB later fails.
-    if let Err(error) = file.write_all(png_bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error.into());
-    }
-    drop(file);
     let image = ArchivedImage {
         id,
         path: db_path(&path)?.into(),
@@ -458,7 +546,9 @@ pub fn reindex_archive_directory(db: &StudioDb, archive_dir: &Path) -> StudioRes
         }
         let Some(path) = path.to_str() else { continue };
         if db.connection().query_row(
-            "SELECT EXISTS(SELECT 1 FROM archived_images WHERE path=?1)",
+            // A pending recovery owns this path even if its index insert failed.
+            "SELECT EXISTS(SELECT 1 FROM archived_images WHERE path=?1
+                           UNION ALL SELECT 1 FROM queue_archive_samples WHERE target_path=?1)",
             [path],
             |row| row.get::<_, bool>(0),
         )? {

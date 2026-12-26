@@ -43,22 +43,34 @@ impl StudioDb {
 
     fn initialize(mut conn: Connection, owner: Option<File>) -> StudioResult<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
+        // A paid send relies on its reservation having reached durable storage.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         let tx = conn.transaction()?;
-        match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
-            0 => {
-                tx.execute_batch(include_str!("schema.sql"))?;
-                write_settings(&tx, &StudioSettings::default())?;
-                tx.pragma_update(None, "user_version", 2)?;
-            }
-            1 => {
-                // Don't scan external drives at startup. Legacy rows are bound
-                // to their PNG on first preview, never by a delete command.
-                tx.execute_batch("ALTER TABLE archived_images ADD COLUMN png_sha256 TEXT")?;
-                tx.pragma_update(None, "user_version", 2)?;
-            }
-            2 => {}
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if !matches!(version, 0..=3) {
             // Don't let an older binary modify a newer schema.
-            _ => return Err(StudioError::Database),
+            return Err(StudioError::Database);
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            let has_fingerprint: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('archived_images') WHERE name='png_sha256')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_fingerprint {
+                // Legacy rows bind to the PNG on first preview, never on delete.
+                tx.execute_batch("ALTER TABLE archived_images ADD COLUMN png_sha256 TEXT")?;
+            }
+            let has_settings: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE id=1)",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_settings {
+                write_settings(&tx, &StudioSettings::default())?;
+            }
+            tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;
         Ok(Self {

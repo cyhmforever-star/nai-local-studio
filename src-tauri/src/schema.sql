@@ -15,6 +15,13 @@ CREATE TABLE IF NOT EXISTS vibe_cache (
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (image_sha256, model, params_sha256)
 );
+-- Committed before the paid POST; kept if submission or billing is uncertain.
+CREATE TABLE IF NOT EXISTS vibe_encode_reservations (
+    image_sha256 TEXT NOT NULL,
+    model TEXT NOT NULL,
+    params_sha256 TEXT NOT NULL,
+    PRIMARY KEY (image_sha256, model, params_sha256)
+);
 CREATE TABLE IF NOT EXISTS snippets (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL UNIQUE,
@@ -37,6 +44,20 @@ CREATE TABLE IF NOT EXISTS queue_items (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS queue_status ON queue_items(status, created_at);
+-- NULL count means the request began but no complete response was staged.
+CREATE TABLE IF NOT EXISTS queue_archive_jobs (
+    item_id TEXT PRIMARY KEY NOT NULL REFERENCES queue_items(id) ON DELETE CASCADE,
+    effective_model TEXT NOT NULL,
+    received_count INTEGER CHECK (received_count >= 0)
+);
+CREATE TABLE IF NOT EXISTS queue_archive_samples (
+    item_id TEXT NOT NULL REFERENCES queue_archive_jobs(item_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    archive_id TEXT NOT NULL UNIQUE,
+    target_path TEXT,
+    png BLOB NOT NULL,
+    PRIMARY KEY (item_id, ordinal)
+);
 CREATE TABLE IF NOT EXISTS archived_images (
     id TEXT PRIMARY KEY NOT NULL,
     path TEXT NOT NULL UNIQUE,

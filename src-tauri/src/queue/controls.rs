@@ -1,6 +1,9 @@
 //! Queue commands serialize read/modify/write with worker claims. No lock is
 //! held over network I/O, and a running request stays non-removable until settled.
-use super::{store, GenerationQueue, QueueState};
+use super::{
+    archive_recovery::{self, ArchiveJob, RECEIVED, UNAVAILABLE},
+    store, GenerationQueue, QueueState,
+};
 use crate::{
     domain::{QueueItem, QueueStatus},
     studio::StudioCore,
@@ -70,16 +73,34 @@ impl StudioCore {
             .iter_mut()
             .filter(|i| matches!(i.status, QueueStatus::Paused | QueueStatus::Pending))
             .collect();
-        if !runnable.is_empty() {
-            let recipes: Vec<_> = runnable.iter().map(|i| &i.recipe).collect();
+        let mut network = Vec::new();
+        for item in &mut runnable {
+            match archive_recovery::lookup(self.db(), &item.id)? {
+                Some(ArchiveJob::Received { count, .. }) if count > 0 => {
+                    item.status = QueueStatus::Pending;
+                    item.error = None;
+                }
+                Some(_) => {
+                    item.status = QueueStatus::MaybeProcessed;
+                    item.error = Some(UNAVAILABLE.into());
+                }
+                None if !item.archived_image_ids.is_empty() => {
+                    item.status = QueueStatus::MaybeProcessed;
+                    item.error = Some(UNAVAILABLE.into());
+                }
+                None => network.push(item),
+            }
+        }
+        if !network.is_empty() {
+            let recipes: Vec<_> = network.iter().map(|i| &i.recipe).collect();
             let prices = self.authorize_batch(&recipes, allow_paid_spend_token.as_deref())?;
-            for (item, price) in runnable.iter_mut().zip(prices) {
+            for (item, price) in network.into_iter().zip(prices) {
                 item.status = QueueStatus::Pending;
                 item.estimated_anlas = price;
                 item.error = None;
             }
-            store::update_queue_items(self.db(), runnable.into_iter().map(|i| &*i))?;
         }
+        store::update_queue_items(self.db(), runnable.into_iter().map(|i| &*i))?;
         state.paused = false;
         drop(state);
         self.event_sink().emit_queue(items.clone());
@@ -126,9 +147,21 @@ impl StudioCore {
                 "Only failed, cancelled, paused, or uncertain items can be retried".into(),
             ));
         }
-        item.estimated_anlas =
-            self.authorize_batch(&[&item.recipe], allow_paid_spend_token.as_deref())?[0];
-        item.status = state.initial_status();
+        match archive_recovery::lookup(self.db(), id)? {
+            Some(ArchiveJob::Received { count, .. }) if count > 0 => {
+                // Explicit local retry proceeds even if network jobs are paused.
+                item.status = QueueStatus::Pending;
+            }
+            Some(_) => return Err(StudioError::MaybeProcessed(UNAVAILABLE.into())),
+            None if !item.archived_image_ids.is_empty() => {
+                return Err(StudioError::MaybeProcessed(UNAVAILABLE.into()));
+            }
+            None => {
+                item.estimated_anlas =
+                    self.authorize_batch(&[&item.recipe], allow_paid_spend_token.as_deref())?[0];
+                item.status = state.initial_status();
+            }
+        }
         item.error = None;
         store::update_queue_item(self.db(), &item)?;
         let items = self.list_queue()?;
@@ -147,12 +180,22 @@ impl StudioCore {
                 "Wait for the running request to settle before removing it".into(),
             ));
         }
-        store::remove_queue_item(self.db(), id)?;
+        if !store::remove_queue_item(self.db(), id)? {
+            return Err(StudioError::Validation(RECEIVED.into()));
+        }
         let items = self.list_queue()?;
         state.prune_sweeps(&items);
         drop(state);
         self.event_sink().emit_queue(items.clone());
         Ok(items)
+    }
+
+    /// A true value means Retry writes only previously received images locally.
+    pub fn queue_item_has_staged_images(&self, id: &str) -> StudioResult<bool> {
+        Ok(matches!(
+            archive_recovery::lookup(self.db(), id)?,
+            Some(ArchiveJob::Received { count, .. }) if count > 0
+        ))
     }
 
     pub fn clear_finished_queue(&self) -> StudioResult<Vec<QueueItem>> {

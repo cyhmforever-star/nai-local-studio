@@ -483,6 +483,25 @@ async fn archive_loss_after_post_does_not_recreate_the_directory_or_resubmit() {
     assert_eq!(queue[0].status, QueueStatus::MaybeProcessed);
     assert_eq!(queue[1].status, QueueStatus::Paused);
     assert!(!dir.path().exists());
+
+    let replacement = TempDir::new().unwrap();
+    core.update_settings(StudioSettings {
+        archive_dir: replacement.path().to_string_lossy().into_owned(),
+        ..core.settings()
+    })
+    .unwrap();
+    core.clear_api_token().unwrap();
+    core.retry_queue_item(&queue[0].id, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_queue_idle())
+        .await
+        .unwrap();
+    let recovered = core.list_queue().unwrap();
+    assert_eq!(recovered[0].status, QueueStatus::Completed);
+    assert_eq!(recovered[1].status, QueueStatus::Paused);
+    assert_eq!(recovered[0].resolved, queue[0].resolved);
+    assert_eq!(recovered[0].archived_image_ids.len(), 1);
+    assert_eq!(fs::read_dir(replacement.path()).unwrap().count(), 1);
+    assert!(!dir.path().exists());
 }
 
 #[tokio::test]
@@ -613,7 +632,10 @@ async fn uncertain_paid_vibe_is_not_implicitly_repeated_by_the_next_item() {
             .count(),
         1
     );
-    paid_confirmation(core.resume_queue(None).unwrap_err());
+    assert!(matches!(
+        core.resume_queue(None),
+        Err(StudioError::MaybeProcessed(_))
+    ));
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! Sequential Generation Queue with SQLite persistence, Anlas Guardrail preflight,
 //! bounded 429 backoff, MaybeProcessed billing safety, and XY Matrix Sweep composition.
+mod archive_recovery;
 mod controls;
 pub mod events;
 pub mod store;

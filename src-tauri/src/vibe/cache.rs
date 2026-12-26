@@ -6,7 +6,7 @@ use crate::{
     StudioError, StudioResult,
 };
 use parking_lot::Mutex;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -61,13 +61,60 @@ impl CacheKey {
         }
     }
 
-    fn lookup(&self, db: &StudioDb) -> StudioResult<Option<EncodedVibePayload>> {
-        let encoding: Option<String> = db.connection().query_row(
+    fn lookup(&self, conn: &Connection) -> StudioResult<Option<EncodedVibePayload>> {
+        let encoding: Option<String> = conn.query_row(
             "SELECT encoding FROM vibe_cache WHERE image_sha256=?1 AND model=?2 AND params_sha256=?3",
             params![self.image, self.model.as_str(), self.params],
             |row| row.get(0),
         ).optional()?;
         Ok(encoding.map(|encoding| self.payload(encoding)))
+    }
+
+    fn reserve(&self, db: &StudioDb) -> StudioResult<Option<EncodedVibePayload>> {
+        let mut conn = db.connection();
+        let tx = conn.transaction()?;
+        let hit = self.lookup(&tx)?;
+        if hit.is_none()
+            && tx.execute(
+                "INSERT INTO vibe_encode_reservations (image_sha256, model, params_sha256)
+                 VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                params![self.image, self.model.as_str(), self.params],
+            )? == 0
+        {
+            return Err(encoding_blocked());
+        }
+        tx.commit()?;
+        Ok(hit)
+    }
+
+    fn is_reserved(&self, conn: &Connection) -> StudioResult<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vibe_encode_reservations
+              WHERE image_sha256=?1 AND model=?2 AND params_sha256=?3)",
+            params![self.image, self.model.as_str(), self.params],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn release(&self, conn: &Connection) -> StudioResult<()> {
+        conn.execute(
+            "DELETE FROM vibe_encode_reservations WHERE image_sha256=?1 AND model=?2 AND params_sha256=?3",
+            params![self.image, self.model.as_str(), self.params],
+        )?;
+        Ok(())
+    }
+
+    fn complete(&self, db: &StudioDb, encoding: &str) -> StudioResult<()> {
+        let mut conn = db.connection();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO vibe_cache (image_sha256, model, params_sha256, encoding)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            params![self.image, self.model.as_str(), self.params, encoding],
+        )?;
+        self.release(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn payload(&self, encoding: String) -> EncodedVibePayload {
@@ -77,6 +124,12 @@ impl CacheKey {
             encoding,
         }
     }
+}
+
+fn encoding_blocked() -> StudioError {
+    StudioError::MaybeProcessed(
+        "此 Vibe 的编码结果不明，可能已经扣费。同图、模型和编码参数不会重新发送；请核对 NovelAI 余额，导入对应的已编码 Vibe，或移除此 Vibe 后继续。".into(),
+    )
 }
 
 /// A parameter-less encoding is reusable only when the source pixels are absent.
@@ -132,7 +185,14 @@ fn pending(db: &StudioDb, vibe: &VibeItem, model: ModelId) -> StudioResult<Optio
         vibe.information_extracted,
         vibe.mask.as_deref(),
     );
-    Ok(key.lookup(db)?.is_none().then_some(key))
+    let conn = db.connection();
+    if key.lookup(&conn)?.is_some() {
+        return Ok(None);
+    }
+    if key.is_reserved(&conn)? {
+        return Err(encoding_blocked());
+    }
+    Ok(Some(key))
 }
 
 pub fn is_vibe_cached(db: &StudioDb, vibe: &VibeItem, model: ModelId) -> StudioResult<bool> {
@@ -207,7 +267,7 @@ impl<'a> VibeCache<'a> {
         let request = in_flight(self.db, &key);
         request
             .get_or_init(|| async {
-                if let Some(hit) = key.lookup(self.db)? {
+                if let Some(hit) = key.reserve(self.db)? {
                     return Ok(hit);
                 }
                 let response = self
@@ -219,22 +279,34 @@ impl<'a> VibeCache<'a> {
                         information_extracted,
                         imported_mask,
                     )
-                    .await?;
-                if response.encoding.is_empty() || response.encoding.contains('\0') {
-                    return Err(StudioError::MaybeProcessed("Invalid Vibe encoding".into()));
-                }
-                // A write failure follows a successful paid call. Do not let the
-                // queue treat it as a safe-to-retry local operation.
-                self.db
-                    .connection()
-                    .execute(
-                        "INSERT INTO vibe_cache (image_sha256, model, params_sha256, encoding)
-                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
-                        params![key.image, model.as_str(), key.params, response.encoding],
-                    )
-                    .map_err(|_| {
-                        StudioError::MaybeProcessed("Could not persist Vibe encoding".into())
-                    })?;
+                    .await;
+                let response = match response {
+                    Ok(payload)
+                        if !payload.encoding.is_empty() && !payload.encoding.contains('\0') =>
+                    {
+                        payload
+                    }
+                    Err(StudioError::RateLimited | StudioError::HttpStatus(429)) => {
+                        key.release(&self.db.connection())
+                            .map_err(|_| encoding_blocked())?;
+                        return Err(StudioError::RateLimited);
+                    }
+                    // These gateway errors are definitive rejections (or local validation).
+                    Err(
+                        err @ (StudioError::Unauthorized
+                        | StudioError::InsufficientAnlas
+                        | StudioError::InvalidToken
+                        | StudioError::Validation(_)),
+                    ) => {
+                        key.release(&self.db.connection())
+                            .map_err(|_| encoding_blocked())?;
+                        return Err(err);
+                    }
+                    // A dropped future/crash also leaves the committed reservation intact.
+                    Ok(_) | Err(_) => return Err(encoding_blocked()),
+                };
+                key.complete(self.db, &response.encoding)
+                    .map_err(|_| encoding_blocked())?;
                 Ok(key.payload(response.encoding))
             })
             .await
