@@ -11,8 +11,8 @@ use std::{
 
 pub struct StudioDb {
     connection: Mutex<Connection>,
-    // Held until the last StudioCore (including its worker) has gone away.
-    _owner: Option<File>,
+    // Held until the last StudioCore drops, or an installed update takes over.
+    owner: Mutex<Option<File>>,
     archive_recovery_dir: Option<PathBuf>,
 }
 
@@ -93,7 +93,7 @@ impl StudioDb {
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(conn),
-            _owner: owner,
+            owner: Mutex::new(owner),
             archive_recovery_dir,
         })
     }
@@ -105,6 +105,15 @@ impl StudioDb {
     /// Short, synchronous queries only. Release the guard before any await.
     pub fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock()
+    }
+
+    pub(crate) fn retire_for_restart(&self) -> StudioResult<()> {
+        // Drain any current query and close SQLite before dropping the sidecar
+        // lock. Late IPC on old core clones sees no tables, never the live DB.
+        let mut connection = self.connection.lock();
+        *connection = Connection::open_in_memory()?;
+        drop(self.owner.lock().take());
+        Ok(())
     }
 
     pub fn load_settings(&self) -> StudioResult<StudioSettings> {

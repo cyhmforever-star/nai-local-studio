@@ -5,18 +5,26 @@ use crate::{
     gateway::FakeNovelAiGateway,
     queue::store,
     vault::MemoryCredentialVault,
+    StudioError,
 };
 use serde_json::{json, Value};
 use std::{cell::Cell, sync::mpsc};
 use tauri::ipc::InvokeResponseBody;
 
-fn core() -> StudioCore {
+fn core(db: StudioDb) -> StudioCore {
     StudioCore::new(
-        StudioDb::in_memory().unwrap(),
+        db,
         Arc::new(MemoryCredentialVault::default()),
         Arc::new(FakeNovelAiGateway::default()),
     )
     .unwrap()
+}
+
+fn assert_locked(path: &std::path::Path) {
+    assert!(matches!(
+        StudioDb::open(path),
+        Err(StudioError::DatabaseInUse)
+    ));
 }
 
 fn transfer() -> (Transfer, mpsc::Receiver<Value>) {
@@ -131,7 +139,9 @@ fn ipc_errors_never_include_plugin_details() {
 
 #[test]
 fn new_work_during_download_prevents_even_entering_the_installer() {
-    let core = core();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("studio.sqlite");
+    let core = core(StudioDb::open(&path).unwrap());
     assert!(core.can_install_update().unwrap());
     let (download, rx) = transfer();
     core.pause_queue().unwrap();
@@ -142,14 +152,21 @@ fn new_work_during_download_prevents_even_entering_the_installer() {
     store::update_queue_item(core.db(), &item).unwrap();
     let result = download.install_verified(&core, &mut Session::Idle, || panic!(), || panic!());
     assert_eq!(result, Err(UpdateError::QueueActive));
+    assert_locked(&path);
     assert_eq!(rx.try_iter().last().unwrap()["stage"], "downloading");
 }
 
 #[test]
-fn installation_failure_releases_both_guards_and_does_not_restart() {
-    let core = core();
+fn rejected_installer_launch_keeps_database_and_offer_but_releases_both_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("studio.sqlite");
+    let core = core(StudioDb::open(&path).unwrap());
     let updates = Updates::default();
     let mut session = updates.begin().unwrap();
+    *session = Session::Offered {
+        version: "0.4.0".into(),
+        signature: "sig".into(),
+    };
     let (mut download, rx) = transfer();
     download.chunk(3, None);
     download.chunk(5, None);
@@ -159,7 +176,8 @@ fn installation_failure_releases_both_guards_and_does_not_restart() {
         || {
             assert!(!core.can_install_update().unwrap());
             assert!(matches!(updates.begin(), Err(UpdateError::Busy)));
-            Err(PluginError::Io(std::io::Error::other("failed")))
+            // ShellExecuteW rejected the launch (SE_ERR_ACCESSDENIED).
+            Err(PluginError::Io(std::io::ErrorKind::PermissionDenied.into()))
         },
         || panic!(),
     );
@@ -169,13 +187,43 @@ fn installation_failure_releases_both_guards_and_does_not_restart() {
         json!({"stage":"installing", "downloaded":8, "total":null})
     );
     drop(session);
+    assert_locked(&path);
+    assert!(core.list_queue().is_ok());
     assert!(core.can_install_update().unwrap());
-    assert!(updates.begin().is_ok());
+    let retry = updates.begin().unwrap();
+    assert_eq!(retry.signature_for("0.4.0"), Ok("sig"));
+    assert!(core.reserve_update_install().unwrap().is_some());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn restart_can_open_the_database_before_the_old_core_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("studio.sqlite");
+    let old = core(StudioDb::open(&path).unwrap());
+    let (download, _rx) = transfer();
+    download
+        .install_verified(
+            &old,
+            &mut Session::Idle,
+            || {
+                assert_locked(&path);
+                Ok(())
+            },
+            || {
+                let next = core(StudioDb::open(&path).unwrap());
+                assert!(next.can_install_update().unwrap());
+                assert!(old.resume_queue(None).is_err());
+                assert!(old.update_settings(old.settings()).is_err());
+                assert_locked(&path);
+            },
+        )
+        .unwrap();
 }
 
 #[test]
 fn successful_install_keeps_both_guards_through_restart_and_reports_cumulative_bytes() {
-    let core = core();
+    let core = core(StudioDb::in_memory().unwrap());
     let updates = Updates::default();
     let mut session = updates.begin().unwrap();
     let (mut download, rx) = transfer();

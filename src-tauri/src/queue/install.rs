@@ -35,28 +35,31 @@ impl StudioCore {
         }
         state.installing_update = true;
         Ok(Some(InstallReservation {
-            queue: self.queue(),
+            core: self,
             restarting: false,
         }))
     }
 }
 
 pub(crate) struct InstallReservation<'a> {
-    queue: &'a GenerationQueue,
+    core: &'a StudioCore,
     restarting: bool,
 }
 
 impl InstallReservation<'_> {
-    /// request_restart schedules an exit; IPC can still arrive before it runs.
-    pub(crate) fn keep_until_exit(mut self) {
+    /// Only after a successful install, while submissions and worker startup
+    /// are still excluded. Keep them excluded even if exit is asynchronous.
+    pub(crate) fn handoff_for_restart(mut self) -> StudioResult<()> {
+        self.core.db().retire_for_restart()?;
         self.restarting = true;
+        Ok(())
     }
 }
 
 impl Drop for InstallReservation<'_> {
     fn drop(&mut self) {
         if !self.restarting {
-            self.queue.state.lock().installing_update = false;
+            self.core.queue().state.lock().installing_update = false;
         }
     }
 }

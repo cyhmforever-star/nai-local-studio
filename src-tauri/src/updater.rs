@@ -156,6 +156,9 @@ async fn latest(app: &AppHandle) -> Result<Option<Update>, UpdateError> {
     )?;
     let updater = app
         .updater_builder()
+        // Windows runs this before ShellExecuteW can fail. Don't hide windows
+        // or drain IPC resources; the plugin exits on successful launch.
+        .on_before_exit(|| {})
         .target(package.target)
         .version_comparator(|current, release| {
             release.version.pre.is_empty()
@@ -308,7 +311,11 @@ impl Transfer {
             .ok_or(UpdateError::QueueActive)?;
         self.send(Stage::Installing);
         install()?;
-        reservation.keep_until_exit();
+        // Tauri can start the new process before the old one exits, and a
+        // failed exit request restarts directly without a RunEvent::Exit.
+        reservation
+            .handoff_for_restart()
+            .map_err(|_| UpdateError::InstallFailed)?;
         *session = Session::Restarting;
         // Windows exits inside install() and the installer relaunches the app.
         if !cfg!(windows) {
