@@ -10,7 +10,7 @@
 
 ## 安装与升级
 
-**从 0.2.0 或更早版本升级？** 旧版没有更新入口，需要先手动安装一次 [0.3.0](https://github.com/cyhmforever-star/nai-local-studio/releases/tag/v0.3.0) 或更高版本。此后可在应用内更新。
+**升级到 0.4.0 前，请先退出应用并按下文备份整个数据目录和自选图库。** 首次启动会把数据库升级到 SQLite v4。0.3.0 用户可在备份后重新打开应用检查更新。0.2.0 及更早版本没有更新入口，可直接手动安装[最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest)。
 
 | 平台 | 首次安装或手动升级 |
 | --- | --- |
@@ -118,15 +118,15 @@ flowchart LR
    - **提示词组**：「保存提示词组」记录正反向原文，包括权重、换行、`__name__`、`||a|b||` 和 V5 Medium 暂不生效的反向词。不包含挂载词条、角色或生成参数。应用会替换两栏，空栏会清空对应内容；已有不同内容时先确认。
    - **衣橱**：在角色正向词中选中衣物后点「存入衣橱」，不选时手填。可另填反向词。在衣橱指定目标角色，或在角色下拉框直接换装。穿搭和角色手写词分开保存，生成时合并。若手写词中已含同一件衣物，请自行删去重复的词；移除穿搭不会删改手写词。这里的穿搭是文本，不是精准参考的服装选项。
    - **角色卡**：从角色保存提示词、反向词、启用状态、位置、穿搭和可选的参考图 / **Vibes** 绑定。编辑卡片默认保留原位置与绑定。穿搭按快照保存，修改或删除衣橱原件不影响已穿角色和已存卡片。
-   - **词条库与通配符**：原有词条仍能插入、挂载或用于 XY 对比，也可另存为画师串，原词条不变。`__name__` 通配符在每次入队时独立抽样。
+   - **词条库与通配符**：插入会复制文字，挂载会按所选顺序引用词条。也可把词条另存为画师串，或用于 XY 对比。队列开始执行每次生成时才会读取挂载词条并抽取 `__name__` 通配符。修改素材会影响尚未执行的任务，包括已暂停的任务。删除被挂载的词条会让相关任务失败，无法匹配的通配符会保留占位符原文。
 4. **中英双语 Danbooru 标签自动补全与权重快捷键**
    - 离线内置高频中文别名与英文 Danbooru 标签索引，可选融合在线 `/ai/generate-image/suggest-tags` 实时建议。
    - 在任意提示词输入框选中标签或将光标置于标签上，按 `Cmd/Ctrl + Up` / `Cmd/Ctrl + Down` 即可按步进精准增减 `1.2::tag::` 数值权重（回到 `1.0` 时自动还原纯标签）。
 5. **开放本地 PNG 归档、全链路元数据逆向导入与 XY Matrix Sweep**
    - **开放目录无损归档**：NovelAI 返回的原始 PNG 字节流原样写入用户指定归档目录（完整保留 `Comment`、`Description`、`Software`、隐写 Alpha LSB 位与可选 `naidata`），同时在 SQLite 中建立标签、模型、Seed、星标与完整 **Generation Recipe** / **Resolved Prompt** 索引。
-   - **拖拽逆向导入（Reverse Metadata Import）**：支持将任意 NovelAI 原图或 `.naiv4vibe` / `.naiv4vibebundle` 直接拖入窗口，按 `PNG Comment (tEXt / iTXt / zTXt)` $\rightarrow$ `WebP / EXIF UserComment` $\rightarrow$ `列优先 Alpha LSB stealth_pngcomp / stealth_pnginfo` + `naidata` 顺序解析，并自动剥离官方自动注入的 Quality Tags、UC Preset、`fur dataset, ` 与 `teXt:` 尾块，还原为干净可编辑的 **Generation Recipe**（支持分项勾选导入范围与一键撤销）。
+   - **拖拽逆向导入（Reverse Metadata Import）**：支持将任意 NovelAI 原图或 `.naiv4vibe` / `.naiv4vibebundle` 直接拖入窗口，按 `PNG Comment (tEXt / iTXt / zTXt)` $\rightarrow$ `WebP / EXIF UserComment` $\rightarrow$ `列优先 Alpha LSB stealth_pngcomp / stealth_pnginfo` + `naidata` 顺序解析，并自动剥离官方自动注入的 Quality Tags、UC Preset、`fur dataset, ` 与 `teXt:` 尾块，还原为干净可编辑的 **Generation Recipe**（可按组切换导入前后的内容，其他组的后续编辑会保留）。
    - **分享与备份**：Vibe 包默认只导出已有向量，不发起编码。仅选择「私用备份（含参考素材）」才应把素材随包保存。图库的「导出含 Vibe 向量的 PNG 副本」不改归档原件，不附加参考原图或遮罩；副本仍可能含原图已有的提示词等元数据，不能当作匿名化工具。原生保存对话框取消不会落盘。
-   - **XY Matrix Sweep**：锁定共享种子，沿 X 轴与可选 Y 轴测试 1–40 格。持久化轴值和格序，重启后可在余格完成时继续拼图。含标题的画布最多 29,360,128 像素；必要时等比缩小拼图单元，不改变原图。含元数据的拼图可重新扫描入库。
+   - **XY Matrix Sweep**：锁定共享种子，沿 X 轴与可选 Y 轴测试 1–40 格。词条轴支持单行逗号分隔或多行逐条填写，多行时每行内的逗号属于提示词。快捷添加的词条会单独占一个取值。持久化轴值和格序，重启后可在余格完成时继续拼图。含标题的画布最多 29,360,128 像素；必要时等比缩小拼图单元，不改变原图。本地图库保留角色的手写词和穿搭快照。拼图 PNG 元数据将两者合并为普通提示词，重新扫描后可以还原合并内容，无法单独移除原穿搭。
 
 ---
 

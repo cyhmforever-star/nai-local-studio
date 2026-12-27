@@ -14,6 +14,7 @@
 - [x] Reach all six searchable library categories from the top of the left inspector. Provide keyboard navigation, confirmed deletion, recoverable errors and readable long names.
 - [x] Save selected or full artist text and raw prompt pairs from the editor. Preview destructive replacements. Allow snippet copying without moving the original.
 - [x] Target a specific character for outfit changes and reuse saved card snapshots after the original outfit changes or is deleted. Cover the flows in `src/__tests__/library-workflows.test.tsx`.
+- [x] Keep drafts across navigation, detach stale snippet targets, protect edits during slow restores and show outfit snapshots in gallery details. Keep quick additions on multi-line XY axes separate from literal prompt text.
 
 ## Out of Scope
 - Raster drawing tools, brush/eraser canvas, inpainting mask editor, and Director Tools / Enhance / Upscale UI.

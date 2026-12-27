@@ -12,7 +12,8 @@
 ## 0.4.0 library extension
 - [x] SQLite v4 adds typed Artist Strings, Prompt Groups and Wardrobe Outfits, retains the v3 library and supports reopening. Reject duplicate names within a kind and invalid update IDs.
 - [x] Apply a clothing snapshot only to its target. Preserve handwritten character fields and resolve clothing text once per enabled character, respecting model UC policy and existing expansion rules.
-- [x] Exercise the public behavior offline in `src-tauri/tests/creative_library_tests.rs`.
+- [x] Preserve legacy queue recovery during migration. Reject incompatible schema changes before advancing the database version.
+- [x] Retain outfits once in portable XY captions and skip inactive Medium negatives. Cover the public behavior in `creative_library_tests.rs`, `library_migration_tests.rs` and `xy_persistence_tests.rs`.
 
 ## Out of Scope
 - Multi-account concurrent parallel API flooding against NovelAI endpoints.

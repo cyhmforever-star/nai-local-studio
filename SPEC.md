@@ -59,9 +59,9 @@ Build a cross-platform native desktop application (macOS local build + Windows c
 ### 3. Prompt Resolution & Conditioning Preprocessing Contract
 - **Library (0.4.0)**: Desktop SQLite v4 adds **Text Presets** without converting or resetting existing records. A blank ID creates; a supplied ID must match an existing item of the same kind. Names are trimmed and unique within a kind (SQLite `NOCASE`). Keep authored strings, including weights, line breaks and randomizers. The browser preview is page-local. CRUD and applying a preset never enqueue a generation.
 - **Composition**: An **Artist String** appends only to Base. A **Prompt Group** replaces both raw fields (including an empty side or currently inactive UC); prompt before overwriting different nonempty content. Mounted Snippets, settings and characters remain unchanged. A **Wardrobe Outfit** replaces only the explicitly targeted snapshot. Removing or editing the source never mutates a recipe or saved card. Card edits retain placement, enabled state, snapshot and existing bindings by default.
-- **Outfit resolution**: Resolve the snapshot's positive and negative text alongside character text. Merge once into the enabled character's outbound fields, respecting the model's UC policy. Never send library IDs or outfit names as prompt metadata. Older cards and recipes without a snapshot remain valid.
+- **Outfit resolution**: Resolve the snapshot's positive and negative text alongside character text. Merge once into the enabled character's outbound fields, respecting the model's UC policy. Never send library IDs or outfit names as prompt metadata. Older cards and recipes without a snapshot remain valid. Local gallery details keep the separate snapshot. Portable XY metadata flattens its text into the base character once, preserving authored choices and excluding private inputs.
 - **Expansion Order**:
-  1. Resolve local `__name__` **Wildcards** and inserted **Snippets** into a concrete string per queued run.
+  1. Read mounted **Snippets** in recipe order when the worker starts each run. Resolve `__name__` **Wildcards** only in active fields. A missing snippet fails that run before generation. An unknown wildcard retains its literal placeholder.
   2. Resolve inline `||opt1|opt2||` randomizer groups uniformly at random per run (recording both authored recipe prompt and drawn actual prompt).
   3. Apply V5 transparent background prefix (`transparent background, ` + `tag_hint_transparent_background`) when enabled.
   4. Append model-specific Quality Tags to the first segment (before any case-insensitive `text:` marker):
@@ -108,7 +108,7 @@ Build a cross-platform native desktop application (macOS local build + Windows c
   3. **Metadata Round-Trip Suite**: Verifies reading and reconstructing recipes from `tEXt`, `iTXt` (`naidata`), `zTXt`, and `stealth_pngcomp` PNG fixtures.
   4. **Queue & XY Matrix Suite**: Verifies batch expansion, `__wildcard__` and `||a|b||` resolution, Vibe SHA-256 cache hits on repeat runs, and XY composite PNG dimensions and headers.
   5. **UI State & Shortcut Suite**: Frontend Vitest suite verifying bilingual tag autocomplete ranking, `Cmd/Ctrl + Up/Down` `weight::tag::` editing, model-driven control visibility, and Guardrail modal flows against a typed `StudioCore` IPC mock.
-  6. **Creative Library Suite**: Exercise v3 migration, reopen, typed CRUD and resolved character payloads with temporary storage. Test selection capture, overwrite confirmation, search, error recovery, slow reads, independent outfit snapshots and card reuse through the React workbench.
+  6. **Creative Library Suite**: Exercise v3 migration, reopen, typed CRUD and resolved character payloads with temporary storage. Test selection capture, overwrite confirmation, search, error recovery, slow reads, independent outfit snapshots and card reuse through the React workbench. Cover cursor invalidation, switching views mid-edit, selective restoration and multi-line XY snippet axes.
 
 ## Out of Scope
 
