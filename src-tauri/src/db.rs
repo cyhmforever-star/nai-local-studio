@@ -92,6 +92,15 @@ impl StudioDb {
             crate::vibe::reserve_legacy_ambiguous(&tx)?;
         }
         if version < 4 {
+            // IF NOT EXISTS can silently accept an unrelated table or view.
+            // Prepare, never execute: require writable columns and both unique
+            // keys before committing a version that older clients cannot open.
+            tx.prepare(
+                "INSERT INTO text_presets(id, kind, name, prompt, negative_prompt)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO NOTHING
+                 ON CONFLICT(kind, name COLLATE NOCASE) DO NOTHING",
+            )?;
             tx.pragma_update(None, "user_version", 4)?;
         }
         tx.commit()?;
