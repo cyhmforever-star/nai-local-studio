@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
-import { BookmarkPlus, Crosshair, MapPin, Plus, Trash2, Users } from 'lucide-react'
+import { BookmarkPlus, Crosshair, MapPin, Plus, Shirt, Trash2, Users, X } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
+import { applyTextPreset, makeCharacterCard, newPreset } from '../lib/library'
+import type { Library } from '../lib/useLibrary'
 import {
   clampFreePosition,
   computeEffectiveState,
@@ -27,7 +29,7 @@ interface CharacterStageProps {
   recipe: GenerationRecipe
   client: StudioIpc
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
-  onSaveCharacterAsCard: (name: string, character: CharacterPrompt) => Promise<boolean>
+  library: Library
   onRegisterInserter: (insertFn: (token: string) => void) => (() => void) | void
 }
 
@@ -35,7 +37,7 @@ export function CharacterStage({
   recipe,
   client,
   onChangeRecipe,
-  onSaveCharacterAsCard,
+  library,
   onRegisterInserter,
 }: CharacterStageProps) {
   const eff = computeEffectiveState(recipe)
@@ -44,6 +46,11 @@ export function CharacterStage({
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null)
   const [savingIdx, setSavingIdx] = useState<number | null>(null)
   const [cardDraftName, setCardDraftName] = useState('')
+  const [bindRefs, setBindRefs] = useState(true)
+  const saving = library.cards.busy
+  const outfits = library.presets.items.filter((p) => p.kind === 'outfit')
+  const activeRefs = recipe.preciseReferences.filter((r) => r.enabled).length
+    + recipe.vibes.filter((v) => v.enabled).length
 
   const activeIdx = Math.min(selectedIdx, Math.max(0, recipe.characters.length - 1))
   const enabledCount = recipe.characters.filter((c) => c.enabled).length
@@ -68,6 +75,7 @@ export function CharacterStage({
 
   function addCharacter() {
     if (!canAdd) return
+    setSelectedIdx(recipe.characters.length)
     onChangeRecipe((prev) => {
       const prevEff = computeEffectiveState(prev)
       if (prev.characters.length >= prevEff.maxCharacters) return prev
@@ -83,7 +91,6 @@ export function CharacterStage({
           enabled: true,
         },
       ]
-      setSelectedIdx(nextChars.length - 1)
       return {
         ...prev,
         useCoords: true,
@@ -110,6 +117,8 @@ export function CharacterStage({
   }
 
   function removeCharacter(idx: number) {
+    setSavingIdx(null)
+    setSelectedIdx(activeIdx > idx ? activeIdx - 1 : activeIdx)
     onChangeRecipe((prev) => ({
       ...prev,
       characters: prev.characters.filter((_, i) => i !== idx),
@@ -156,10 +165,9 @@ export function CharacterStage({
 
   async function confirmSaveCard(idx: number) {
     const target = recipe.characters[idx]
-    if (!target) return
-    const fallback = target.prompt.split(',')[0]?.trim() || `角色 #${idx + 1}`
-    const ok = await onSaveCharacterAsCard(cardDraftName.trim() || fallback, target)
-    if (ok) {
+    if (saving || !target?.prompt.trim() || !cardDraftName.trim()) return
+    const card = makeCharacterCard(recipe, cardDraftName, target, bindRefs ? 'current' : 'none')
+    if (await library.cards.save(card)) {
       setSavingIdx(null)
       setCardDraftName('')
     }
@@ -168,7 +176,7 @@ export function CharacterStage({
   return (
     <section className="panel-section character-stage-section" aria-label="多角色空间提示词与 2D 舞台">
       <div className="section-header">
-        <h3><Users /> 2D 角色坐标舞台</h3>
+        <h3><Users /> 角色舞台</h3>
         <div className="header-inline-controls">
           <span className="meta-pill mono-token">
             {enabledCount} / {eff.maxCharacters} 角色
@@ -194,12 +202,12 @@ export function CharacterStage({
               useCoords: e.target.checked,
             }))}
           />
-          <span>启用空间坐标定位 (useCoords)</span>
+          <span>指定角色位置</span>
         </label>
         <span className="muted-caption">
           {eff.effectiveV5
-            ? 'V5 自由连续坐标 [0.00, 1.00]'
-            : 'V4.5 官方 5×5 磁吸网格 (A1–E5)'}
+            ? 'V5 自由坐标 · 0–1'
+            : 'V4.5 吸附至 5×5 网格'}
         </span>
       </div>
 
@@ -297,7 +305,7 @@ export function CharacterStage({
       {/* Per-Character Cards */}
       {recipe.characters.length === 0 ? (
         <p className="empty-hint">
-          当前为单主体全局提示词模式。点击「添加角色」可在同一画面中独立描述多个人物并隔离属性串色。
+          添加角色，分别设置外貌、服装和位置。也可以从素材库载入角色卡。
         </p>
       ) : (
         <div className="character-list">
@@ -375,9 +383,13 @@ export function CharacterStage({
                     <button
                       type="button"
                       className="chip-btn"
+                      disabled={saving}
+                      aria-expanded={savingIdx === idx}
                       onClick={(e) => {
                         e.stopPropagation()
                         setSavingIdx(savingIdx === idx ? null : idx)
+                        library.cards.clearError()
+                        setBindRefs(true)
                         setCardDraftName(`角色 #${idx + 1}`)
                       }}
                     >
@@ -387,6 +399,7 @@ export function CharacterStage({
                       type="button"
                       className="icon-btn-sm danger-icon"
                       aria-label={`移除角色 #${idx + 1}`}
+                      disabled={saving}
                       onClick={(e) => {
                         e.stopPropagation()
                         removeCharacter(idx)
@@ -437,23 +450,36 @@ export function CharacterStage({
                 )}
 
                 {savingIdx === idx && (
-                  <div className="save-card-inline">
+                  <form className="save-card-inline" onSubmit={(e) => {
+                    e.preventDefault()
+                    void confirmSaveCard(idx)
+                  }}>
                     <input
                       aria-label={`角色 #${idx + 1} 角色卡名称`}
                       placeholder="输入角色卡名称"
+                      disabled={saving}
                       value={cardDraftName}
                       onChange={(e) => setCardDraftName(e.target.value)}
                     />
+                    {activeRefs > 0 && (
+                      <label className="checkbox-row">
+                        <input type="checkbox" checked={bindRefs} disabled={saving}
+                          onChange={(e) => setBindRefs(e.target.checked)} />
+                        同时保存已启用的参考图和 Vibe（{activeRefs}）
+                      </label>
+                    )}
+                    {!char.prompt.trim() && <p className="subtle-note">请先填写角色正向提示词。</p>}
+                    {char.outfit && <p className="subtle-note">同时保存穿搭：{char.outfit.name}</p>}
+                    {library.cards.error && <p className="message" role="alert">{library.cards.error}</p>}
                     <button
-                      type="button"
+                      type="submit"
                       className="outline sm"
-                      onClick={() => void confirmSaveCard(idx)}
+                      disabled={saving || !cardDraftName.trim() || !char.prompt.trim()}
                     >
                       确认保存角色卡
                     </button>
-                  </div>
+                  </form>
                 )}
-
                 <PromptEditor
                   id={`char-prompt-${idx}`}
                   label={`角色 #${idx + 1} 正向提示词`}
@@ -465,7 +491,40 @@ export function CharacterStage({
                   client={client}
                   onChange={(val) => updateCharacter(idx, { prompt: val })}
                   onRegisterInserter={onRegisterInserter}
+                  actions={(readSelection) => (
+                    <div className="wardrobe-actions">
+                      <select aria-label={`角色 #${idx + 1} 选择穿搭`} value="" disabled={!outfits.length}
+                        onChange={(e) => {
+                          const outfit = outfits.find((p) => p.id === e.target.value)
+                          if (outfit) onChangeRecipe((prev) => applyTextPreset(prev, outfit, idx))
+                        }}>
+                        <option value="" disabled>{outfits.length
+                          ? (char.outfit ? '衣橱 · 更换穿搭' : '衣橱 · 选择穿搭')
+                          : library.presets.status === 'ready' ? '衣橱暂无穿搭' : '衣橱未载入'}</option>
+                        {outfits.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                      </select>
+                      <button type="button" className="chip-btn" aria-label={`角色 #${idx + 1} 存入衣橱`}
+                        title="选中服装片段后保存，未选中时手动填写"
+                        onClick={() => library.editPreset(newPreset('outfit', readSelection()))}>
+                        <Shirt /> 存入衣橱
+                      </button>
+                    </div>
+                  )}
                 />
+
+                {char.outfit && (
+                  <div className="outfit-snapshot" id={`outfit-${idx}`} role="group" aria-label={`角色 #${idx + 1} 当前穿搭`}>
+                    <div className="section-header">
+                      <strong><Shirt /> {char.outfit.name}</strong>
+                      <button type="button" className="chip-btn" aria-label={`角色 #${idx + 1} 移除穿搭`}
+                        onClick={() => updateCharacter(idx, { outfit: null })}><X /> 移除穿搭</button>
+                    </div>
+                    <p>{char.outfit.prompt}</p>
+                    {char.outfit.negativePrompt && (
+                      <p className="subtle-note">反向{eff.effectiveMedium ? '（Medium 暂停）' : ''}：{char.outfit.negativePrompt}</p>
+                    )}
+                  </div>
+                )}
 
                 {!eff.effectiveMedium && (
                   <PromptEditor

@@ -1,0 +1,97 @@
+import type { CharacterCard, CharacterPrompt, GenerationRecipe, Outfit, TextPreset } from '../types/domain'
+import { computeEffectiveState, MAX_REFERENCES } from './recipe'
+
+export type ReferenceBinding = 'keep' | 'current' | 'none'
+
+export const presetLabels = { artist: '画师串', prompt: '提示词组', outfit: '穿搭' } as const
+
+export function newPreset(kind: TextPreset['kind'], prompt = '', negativePrompt = ''): TextPreset {
+  return { id: '', kind, name: '', prompt, negativePrompt }
+}
+
+export function validPreset(preset: TextPreset): boolean {
+  if (!preset.name.trim()) return false
+  const positive = /[^,\s]/.test(preset.prompt)
+  switch (preset.kind) {
+    case 'artist': return positive && !preset.negativePrompt
+    case 'prompt': return positive || /[^,\s]/.test(preset.negativePrompt)
+    case 'outfit': return positive
+    default: return false
+  }
+}
+
+/** Trim only join edges. Commas inside weights, lettering or choices belong to the author. */
+export function appendPrompt(current: string, addition: string): string {
+  const fragment = addition.replace(/^[,\s]+|[,\s]+$/g, '')
+  if (!fragment) return current
+  const head = current.replace(/[,\s]+$/g, '')
+  return head ? `${head}, ${fragment}` : fragment
+}
+
+export function outfitSnapshot({ name, prompt, negativePrompt }: Outfit): Outfit {
+  return { name, prompt, negativePrompt }
+}
+
+export function applyTextPreset(
+  recipe: GenerationRecipe,
+  preset: TextPreset,
+  target?: number,
+): GenerationRecipe {
+  if (preset.kind === 'artist') return { ...recipe, prompt: appendPrompt(recipe.prompt, preset.prompt) }
+  if (preset.kind === 'prompt') return { ...recipe, prompt: preset.prompt, negativePrompt: preset.negativePrompt }
+  if (target === undefined || !recipe.characters[target]) return recipe
+  return {
+    ...recipe,
+    characters: recipe.characters.map((c, index) => index === target ? { ...c, outfit: outfitSnapshot(preset) } : c),
+  }
+}
+
+/** A card owns a snapshot; editing text must not rebind to an unrelated live recipe. */
+export function makeCharacterCard(
+  recipe: GenerationRecipe,
+  name: string,
+  character: CharacterPrompt,
+  binding: ReferenceBinding,
+  original?: CharacterCard,
+): CharacterCard {
+  const source = binding === 'keep' ? original : undefined
+  return structuredClone({
+    id: original?.id ?? '',
+    name: name.trim(),
+    character,
+    preciseReferences: binding === 'current'
+      ? recipe.preciseReferences.filter((r) => r.enabled)
+      : source?.preciseReferences ?? [],
+    vibes: binding === 'current' ? recipe.vibes.filter((v) => v.enabled) : source?.vibes ?? [],
+  })
+}
+
+/** Mirror the native binding identity rules. A partial load can change the cost of the wrong image. */
+export function applyCharacterCard(recipe: GenerationRecipe, card: CharacterCard): GenerationRecipe | string {
+  const { maxCharacters } = computeEffectiveState(recipe)
+  if (recipe.characters.length >= maxCharacters) {
+    return `当前模型最多载入 ${maxCharacters} 名角色。请先移除一名角色。`
+  }
+  const preciseReferences = [...recipe.preciseReferences]
+  for (const ref of card.preciseReferences) {
+    if (!preciseReferences.some((r) => r.kind === ref.kind && r.imageBase64 === ref.imageBase64)) {
+      preciseReferences.push(structuredClone(ref))
+    }
+  }
+  const vibes = [...recipe.vibes]
+  for (const vibe of card.vibes) {
+    if (!vibes.some((v) => (vibe.id && v.id === vibe.id) || JSON.stringify(v) === JSON.stringify(vibe))) {
+      vibes.push(structuredClone(vibe))
+    }
+  }
+  if (preciseReferences.length > MAX_REFERENCES || vibes.length > MAX_REFERENCES) {
+    return `载入后精准参考或 Vibe 将超过 ${MAX_REFERENCES} 个，未更改配方。`
+  }
+  return {
+    ...recipe,
+    characters: [...recipe.characters, structuredClone(card.character)],
+    useCoords: recipe.useCoords || Boolean(card.character.enabled && card.character.position),
+    preciseReferences,
+    vibes,
+  }
+}

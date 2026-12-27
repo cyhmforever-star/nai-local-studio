@@ -612,7 +612,7 @@ async fn sqlite_full_without_a_writable_journal_is_explicit_and_never_resent() {
 }
 
 #[test]
-fn v0_v1_v2_migrate_to_v3_without_resetting_settings_or_existing_fingerprints() {
+fn v0_v1_v2_migrate_to_v4_without_resetting_settings_or_existing_fingerprints() {
     for version in [0, 1, 2] {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("studio.sqlite");
@@ -635,7 +635,7 @@ fn v0_v1_v2_migrate_to_v3_without_resetting_settings_or_existing_fingerprints() 
         .unwrap();
         db.connection()
             .execute_batch(
-                "DROP TABLE queue_archive_samples; DROP TABLE queue_archive_jobs;
+                "DROP TABLE text_presets; DROP TABLE queue_archive_samples; DROP TABLE queue_archive_jobs;
              DROP TABLE vibe_encode_reservations; DROP TABLE xy_sweeps;",
             )
             .unwrap();
@@ -656,9 +656,10 @@ fn v0_v1_v2_migrate_to_v3_without_resetting_settings_or_existing_fingerprints() 
             assert_eq!(
                 conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap(),
-                3
+                4
             );
             for table in [
+                "text_presets",
                 "vibe_encode_reservations",
                 "queue_archive_jobs",
                 "queue_archive_samples",

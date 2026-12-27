@@ -57,6 +57,7 @@ export interface ResolvedPrompt {
 export interface CharacterPrompt {
   prompt: string
   uc: string
+  outfit?: Outfit | null
   position: CharacterPosition | null
   enabled: boolean
 }
@@ -155,6 +156,20 @@ export interface Snippet {
   id: string
   name: string
   text: string
+}
+
+export interface Outfit {
+  name: string
+  prompt: string
+  negativePrompt: string
+}
+
+export interface TextPreset {
+  id: string
+  kind: 'artist' | 'prompt' | 'outfit'
+  name: string
+  prompt: string
+  negativePrompt: string
 }
 
 export interface CharacterCard {

@@ -1,0 +1,111 @@
+import { useEffect, useRef, useState } from 'react'
+import type { TextPreset } from '../types/domain'
+import { errorMessage, type StudioIpc } from './ipc'
+import { presetLabels } from './library'
+
+/** Each collection hydrates and retries independently of account/network state. */
+function useCollection<T extends { id: string; name: string }>(
+  list: () => Promise<T[]>,
+  upsert: (item: T) => Promise<T>,
+  erase: (id: string) => Promise<void>,
+  onSaved: (item: T) => void,
+  onRemoved?: (id: string) => void,
+) {
+  const [items, setItems] = useState<T[]>([])
+  const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [attempt, setAttempt] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const writing = useRef(false)
+  const pendingRead = useRef<Set<string> | null>(null)
+
+  useEffect(() => {
+    const changed = new Set<string>()
+    pendingRead.current = changed
+    setStatus('loading')
+    void list().then((rows) => {
+      if (pendingRead.current !== changed) return
+      pendingRead.current = null
+      // Keep local commits (including deletions) made after this read started.
+      setItems((current) => [
+        ...rows.filter((row) => !changed.has(row.id)),
+        ...current.filter((row) => changed.has(row.id)),
+      ])
+      setStatus('ready')
+    }).catch(() => {
+      if (pendingRead.current !== changed) return
+      pendingRead.current = null
+      setStatus('failed')
+    })
+    return () => { pendingRead.current = null }
+  }, [list, attempt])
+
+  async function write(operation: () => Promise<void>) {
+    if (writing.current) return false
+    writing.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await operation()
+      return true
+    } catch (reason) {
+      setError(errorMessage(reason))
+      return false
+    } finally {
+      writing.current = false
+      setBusy(false)
+    }
+  }
+
+  function save(item: T) {
+    return write(async () => {
+      const saved = await upsert(item)
+      pendingRead.current?.add(saved.id)
+      setItems((current) => [...current.filter((row) => row.id !== saved.id), saved])
+      onSaved(saved)
+    })
+  }
+
+  function remove(id: string) {
+    return write(async () => {
+      await erase(id)
+      pendingRead.current?.add(id)
+      setItems((current) => current.filter((row) => row.id !== id))
+      onRemoved?.(id)
+    })
+  }
+
+  return {
+    items, status, busy, error, save, remove,
+    retry: () => setAttempt((value) => value + 1),
+    clearError: () => setError(''),
+  }
+}
+
+export function useLibrary(client: StudioIpc, onSnippetRemoved: (id: string) => void) {
+  const [draft, setDraft] = useState<TextPreset | null>(null)
+  const [notice, setNotice] = useState('')
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => setNotice(''), 3500)
+    return () => window.clearTimeout(timer)
+  }, [notice])
+
+  const snippets = useCollection(client.listSnippets, client.upsertSnippet, client.deleteSnippet,
+    (s) => setNotice(`已保存词条：${s.name}`), onSnippetRemoved)
+  const cards = useCollection(client.listCharacterCards, client.upsertCharacterCard, client.deleteCharacterCard,
+    (c) => setNotice(`已保存角色卡：${c.name}`))
+  const wildcards = useCollection(client.listWildcards, client.upsertWildcard, client.deleteWildcard,
+    (w) => setNotice(`已保存通配符：${w.name}`))
+  const presets = useCollection(client.listTextPresets, client.upsertTextPreset, client.deleteTextPreset,
+    (p) => setNotice(`已保存${presetLabels[p.kind]}：${p.name}`))
+
+  function editPreset(preset: TextPreset | null) {
+    presets.clearError()
+    setDraft(preset)
+  }
+
+  return { snippets, cards, wildcards, presets, draft, editPreset, notice, notify: setNotice }
+}
+
+export type Library = ReturnType<typeof useLibrary>

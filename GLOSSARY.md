@@ -40,8 +40,20 @@ _Avoid_: quota limiter
 A named, reusable fragment of prompt tags (such as an artist mix or aesthetic Framing string) stored locally for one-click insertion or XY Matrix Sweep comparison.
 _Avoid_: template, macro
 
+**Text Preset**:
+A named, locally stored copy of authored text, classified as an Artist String, Prompt Group, or Wardrobe Outfit. Applying it copies text into a Generation Recipe; it creates no live link to the library.
+
+**Artist String** (画师串):
+A positive-only Text Preset appended to the base prompt. No artist prefix is inferred or added. Unlike a Snippet, it is not mounted or used as an XY axis.
+
+**Prompt Group** (提示词组):
+A pair of positive and negative base fields applied together, excluding mounted Snippets, characters and generation settings. Either field may be empty, but not both.
+
+**Wardrobe Outfit** (穿搭):
+A positive and optional negative clothing description copied onto exactly one Character Prompt as a replaceable snapshot. It does not edit the character's handwritten text or select a Precise Reference's Outfit mode.
+
 **Character Card**:
-A reusable preset bundling a Character Prompt, character-specific undesired content, default spatial coordinates, and optional bound Precise References or Vibes.
+A reusable preset bundling a Character Prompt, character-specific undesired content, enabled state, default spatial coordinates or automatic placement, an optional Wardrobe Outfit snapshot, and optional bound Precise References or Vibes.
 _Avoid_: persona, bot card
 
 **Wildcard**:

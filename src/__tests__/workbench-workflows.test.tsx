@@ -234,15 +234,20 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
 
     // Confirm paid Anlas spend -> re-submits with exact allowPaidSpendToken
     const confirmBtn = within(dialog).getByRole('button', { name: /确认消耗 .* Anlas 并执行/ })
-    await user.click(confirmBtn)
-
-    await waitFor(() => {
+    // Stop between the preview worker's two events, even on a busy CI host.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await act(async () => {
+        fireEvent.click(confirmBtn)
+        await vi.advanceTimersByTimeAsync(5)
+      })
       expect(enqueueSpy).toHaveBeenCalledTimes(2)
-    })
-    expect(enqueueSpy.mock.calls[1][2]).toMatch(/^preview-confirm-/)
-
-    // Live DenoisingFrame streams into the Center Stage viewport, then completes into Archived Image
-    expect(await screen.findByText(/实时去噪预览 · Step/)).toBeVisible()
+      expect(enqueueSpy.mock.calls[1][2]).toMatch(/^preview-confirm-/)
+      expect(screen.getByText(/实时去噪预览 · Step/)).toBeVisible()
+      await act(async () => { await vi.advanceTimersByTimeAsync(30) })
+    } finally {
+      vi.useRealTimers()
+    }
     expect(await screen.findByRole('button', { name: /锁定此 Seed/ })).toBeVisible()
 
     // Switch to Queue tab and verify Completed item + MaybeProcessed warning safety
@@ -660,8 +665,8 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.click(screen.getByRole('button', { name: /V4\.5 Full/ }))
     const vibeImgInput = screen.getByLabelText('上传图片提取 Vibe')
     await user.upload(vibeImgInput, makeDummyPngFile('vibe-alpha.png'))
-    await user.upload(vibeImgInput, makeDummyPngFile('vibe-beta.png'))
     expect(await screen.findByText('vibe-alpha')).toBeVisible()
+    await user.upload(vibeImgInput, makeDummyPngFile('vibe-beta.png'))
     expect(await screen.findByText('vibe-beta')).toBeVisible()
     expect(screen.getByText('多 Vibe 强度总和超 1.0 时自动归一化')).toBeVisible()
 
@@ -676,16 +681,19 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     }
 
     // Save a character directly from CharacterStage into Character Cards library
-    await user.click(screen.getByRole('button', { name: /添加角色/ }))
-    await user.type(screen.getByLabelText('角色 #1 正向提示词'), '1boy, blue_eyes')
-    await user.click(screen.getByRole('button', { name: /存为角色卡/ }))
-    const cardNameInput = screen.getByLabelText('角色 #1 角色卡名称')
+    const stage = within(screen.getByLabelText('多角色空间提示词与 2D 舞台'))
+    await user.click(stage.getByRole('button', { name: /添加角色/ }))
+    await user.click(stage.getByLabelText('角色 #1 正向提示词'))
+    await user.paste('1boy, blue_eyes')
+    await user.click(stage.getByRole('button', { name: /存为角色卡/ }))
+    const cardNameInput = stage.getByLabelText('角色 #1 角色卡名称')
     await user.clear(cardNameInput)
     await user.type(cardNameInput, '蓝瞳少年')
-    await user.click(screen.getByRole('button', { name: '确认保存角色卡' }))
+    await user.click(stage.getByRole('button', { name: '确认保存角色卡' }))
 
     await user.click(screen.getByRole('tab', { name: /角色卡/ }))
     expect(await screen.findByText('蓝瞳少年')).toBeVisible()
+    expect((await client.listCharacterCards())[0].vibes).toHaveLength(2)
   })
 
   it('binds destructive gallery confirmation to one image and ignores out-of-order search results', async () => {
@@ -814,6 +822,9 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.upload(await screen.findByLabelText('上传 Img2Img 底图'), makeDummyPngFile('base.png'))
     await user.upload(screen.getByLabelText('上传精准参考图'), makeDummyPngFile('ref.png'))
     await user.upload(screen.getByLabelText('上传图片提取 Vibe'), makeDummyPngFile('suspended.png'))
+    // FileReader and preparation can finish after upload() returns. Wait for the
+    // last conditioning change before using the current quote as the baseline.
+    await screen.findByLabelText('移除 Vibe suspended')
     const submit = screen.getByRole('button', { name: '生成 / 加入队列' })
     await waitFor(() => expect(submit).toBeEnabled())
     const preview = quotes.mock.calls.at(-1)![0]
@@ -1037,7 +1048,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(await screen.findByText('生成中')).toBeVisible()
   })
 
-  it('guards PromptEditor caret on no-op shortcuts, preserves :: on weighted autocomplete, cleans up unmounted inserters, and enforces V5/V4.5 stage/vibe invariants', async () => {
+  it('guards PromptEditor caret on no-op shortcuts, preserves :: on weighted autocomplete, and cleans up unmounted inserters', async () => {
     // Weighted autocomplete with trailing space preserves closing `::`
     const weightedText = '1.2::白发:: '
     const span = extractAutocompleteToken(weightedText, 7)
@@ -1087,31 +1098,37 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(remountedPrompt.value).toContain('restored_night_scene')
     expect(remountedPrompt.value).toContain('backlighting')
     expect(remountedPrompt.value).not.toContain('stale_draft')
+  })
 
-    // 3. V5 Medium disabled UC preset shows 'none' (matching Rust UcPreset::None)
-    await user.click(screen.getByRole('button', { name: 'Medium (14步极速)' }))
+  it('retains V5/V4.5 stage limits, UC controls and pointer capture semantics when switching models', async () => {
+    const user = userEvent.setup()
+    render(<App client={createPreviewIpc(opusAccount)} />)
+
+    // V5 Medium disabled UC preset shows 'none' (matching Rust UcPreset::None)
+    await user.click(await screen.findByRole('button', { name: 'Medium (14步极速)' }))
     const ucSelect = screen.getByLabelText('反向词预设') as HTMLSelectElement
     expect(ucSelect).toBeDisabled()
     expect(ucSelect.value).toBe('none')
     await user.click(screen.getByRole('button', { name: 'High (标准高精)' }))
 
-    // 4. V5 (7 chars) -> V4.5 caps enabled characters at 6, sets X/Y min=0.1 step=0.2, and releases pointer outside stage
+    // V5 (7 chars) -> V4.5 caps enabled characters at 6, sets X/Y min=0.1 step=0.2, and releases pointer outside stage
     const addCharBtn = screen.getByRole('button', { name: /添加角色/ })
     for (let i = 0; i < 7; i += 1) {
       await user.click(addCharBtn)
     }
-    await user.click(screen.getByRole('button', { name: /V4\.5 Full/ }))
+    const models = within(screen.getByLabelText('生成参数与参考控制'))
+    await user.click(models.getByRole('button', { name: /V4\.5 Full/ }))
     const char7Toggle = screen.getByLabelText('启用角色 #7') as HTMLInputElement
     expect(char7Toggle).toBeDisabled()
-    expect(screen.getAllByRole('button', { name: /角色标记 #\d+/ })).toHaveLength(6)
+    const board = screen.getByTestId('character-2d-stage')
+    expect(within(board).getAllByRole('button', { name: /角色标记 #\d+/ })).toHaveLength(6)
 
     const char1X = screen.getByLabelText('角色 #1 X 坐标') as HTMLInputElement
     expect(char1X.min).toBe('0.1')
     expect(char1X.max).toBe('0.9')
     expect(char1X.step).toBe('0.2')
 
-    const board = screen.getByTestId('character-2d-stage')
-    const pin1 = screen.getByRole('button', { name: '角色标记 #1' })
+    const pin1 = within(board).getByRole('button', { name: '角色标记 #1' })
     // Synthetic pointerMove (buttons === 0 in jsdom) drags pin1 cleanly to snapped cell (0.9, 0.1)
     fireEvent.pointerDown(pin1, { clientX: 125, clientY: 125, pointerId: 1 })
     fireEvent.pointerMove(board, { clientX: 225, clientY: 25, pointerId: 1 })
@@ -1120,8 +1137,12 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     fireEvent.pointerUp(document.body, { clientX: 240, clientY: 240, pointerId: 1 })
     fireEvent.pointerMove(board, { clientX: 15, clientY: 15, buttons: 0, pointerId: 1 })
     expect(char1X.value).toBe('0.9')
+  })
 
-    // 5. Vibe cache badge reflects target model (V4.5 Full cached vs V4.5 Curated uncached +2 Anlas)
+  it('updates the Vibe cache badge for the target V4.5 model', async () => {
+    const user = userEvent.setup()
+    render(<App client={createPreviewIpc(opusAccount)} />)
+    await user.click(await screen.findByRole('button', { name: /V4\.5 Full/ }))
     const fullOnlyVibe = new File(
       [
         JSON.stringify({

@@ -127,6 +127,7 @@ fn sqlite_crud_persists_snippets_character_cards_and_normalized_wildcards() {
             name: "Alice Winter".into(),
             character: CharacterPrompt {
                 prompt: "1girl, white_hair, blue_eyes, red_scarf".into(),
+                outfit: None,
                 uc: "hat, glasses".into(),
                 position: Some(CharacterPosition { x: 0.3, y: 0.5 }),
                 enabled: true,
@@ -317,6 +318,7 @@ fn character_cards_snippets_and_wildcards_expand_cleanly_with_nesting_cycles_and
         name: "Heroine".into(),
         character: CharacterPrompt {
             prompt: "1girl, __hair__, __lvl1__, ||smile|grin||".into(),
+            outfit: None,
             uc: "hat, __extra_uc__".into(),
             position: Some(CharacterPosition { x: 0.25, y: 0.5 }),
             enabled: true,
@@ -331,6 +333,7 @@ fn character_cards_snippets_and_wildcards_expand_cleanly_with_nesting_cycles_and
         snippet_ids: vec!["s-light".into()],
         characters: vec![CharacterPrompt {
             prompt: "1boy, __hair__".into(),
+            outfit: None,
             uc: "__extra_uc__".into(),
             position: None,
             enabled: false,

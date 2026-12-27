@@ -307,6 +307,7 @@ fn exact_schema_tables_and_non_secret_settings_survive_restarts() {
             "queue_items",
             "settings",
             "snippets",
+            "text_presets",
             "vibe_cache",
             "vibe_encode_reservations",
             "wildcards",

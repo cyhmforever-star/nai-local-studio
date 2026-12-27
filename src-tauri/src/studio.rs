@@ -7,13 +7,14 @@ use crate::{
     domain::{
         AccountState, ArchivedImage, BootstrapState, CharacterCard, CostEstimate, GenerationRecipe,
         ModelId, QueueItem, ReverseImportResult, Snippet, StudioSettings, TagSuggestion,
-        TagWeightAdjustment, TokenStatus, VibeItem, Wildcard, XySweepSpec,
+        TagWeightAdjustment, TextPreset, TokenStatus, VibeItem, Wildcard, XySweepSpec,
     },
     error::{StudioError, StudioResult},
     gateway::NovelAiGateway,
     library::{
-        delete_character_card, delete_snippet, delete_wildcard, list_character_cards,
-        list_snippets, list_wildcards, upsert_character_card, upsert_snippet, upsert_wildcard,
+        delete_character_card, delete_snippet, delete_text_preset, delete_wildcard,
+        list_character_cards, list_snippets, list_text_presets, list_wildcards,
+        upsert_character_card, upsert_snippet, upsert_text_preset, upsert_wildcard,
     },
     metadata::reverse_import_from_bytes,
     pricing::{price_batch, verify_guardrail_confirmation, BatchPrice},
@@ -570,11 +571,27 @@ impl StudioCore {
         delete_snippet(self.db(), id)
     }
 
+    pub fn list_text_presets(&self) -> StudioResult<Vec<TextPreset>> {
+        list_text_presets(self.db())
+    }
+
+    pub fn upsert_text_preset(&self, preset: TextPreset) -> StudioResult<TextPreset> {
+        upsert_text_preset(self.db(), preset)
+    }
+
+    pub fn delete_text_preset(&self, id: &str) -> StudioResult<()> {
+        delete_text_preset(self.db(), id)
+    }
+
     pub fn list_character_cards(&self) -> StudioResult<Vec<CharacterCard>> {
         list_character_cards(self.db())
     }
 
     pub fn upsert_character_card(&self, mut card: CharacterCard) -> StudioResult<CharacterCard> {
+        card.name = card.name.trim().to_owned();
+        if card.character.prompt.trim().is_empty() {
+            return Err(StudioError::Validation("请填写角色正向提示词".into()));
+        }
         if card.id.trim().is_empty() {
             card.id = Uuid::new_v4().simple().to_string();
         }

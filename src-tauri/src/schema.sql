@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS snippets (
     name TEXT NOT NULL UNIQUE,
     text TEXT NOT NULL
 );
+-- Independent of mounted snippets: applying a preset copies authored text.
+CREATE TABLE IF NOT EXISTS text_presets (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('artist', 'prompt', 'outfit')),
+    name TEXT NOT NULL COLLATE NOCASE,
+    prompt TEXT NOT NULL,
+    negative_prompt TEXT NOT NULL,
+    UNIQUE (kind, name)
+);
 CREATE TABLE IF NOT EXISTS character_cards (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL UNIQUE,

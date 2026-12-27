@@ -2,6 +2,7 @@
 use super::presets::{quality_tags, uc_preset_text, GenerationPlan};
 use crate::{
     domain::{CharacterPosition, CharacterPrompt, GenerationRecipe, ModelId, ResolvedPrompt},
+    library::append_prompt,
     StudioError, StudioResult,
 };
 use rand::Rng;
@@ -96,7 +97,13 @@ fn resolve_characters(
             )));
         }
         taken.push(pos);
-        let prompt = expand_inline_choices(&c.prompt, rng)
+        let mut positive = c.prompt.clone();
+        let mut negative = c.uc.clone();
+        if let Some(outfit) = &c.outfit {
+            append_prompt(&mut positive, &outfit.prompt);
+            append_prompt(&mut negative, &outfit.negative_prompt);
+        }
+        let prompt = expand_inline_choices(&positive, rng)
             .replacen("1girl", "girl", 1)
             .replacen("1boy", "boy", 1);
         if prompt.is_empty() {
@@ -109,11 +116,12 @@ fn resolve_characters(
         let uc = if model == ModelId::V5FullMedium {
             String::new()
         } else {
-            expand_inline_choices(&c.uc, rng)
+            expand_inline_choices(&negative, rng)
         };
         chars.push(CharacterPrompt {
             prompt,
             uc,
+            outfit: None,
             position: Some(pos),
             enabled: true,
         });

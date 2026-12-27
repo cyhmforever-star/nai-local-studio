@@ -64,12 +64,14 @@ impl StudioDb {
         conn.pragma_update(None, "synchronous", "FULL")?;
         let tx = conn.transaction()?;
         let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-        if !matches!(version, 0..=3) {
+        if !matches!(version, 0..=4) {
             // Don't let an older binary modify a newer schema.
             return Err(StudioError::Database);
         }
-        if version < 3 {
+        if version < 4 {
             tx.execute_batch(include_str!("schema.sql"))?;
+        }
+        if version < 3 {
             let has_fingerprint: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('archived_images') WHERE name='png_sha256')",
                 [],
@@ -88,7 +90,9 @@ impl StudioDb {
                 write_settings(&tx, &StudioSettings::default())?;
             }
             crate::vibe::reserve_legacy_ambiguous(&tx)?;
-            tx.pragma_update(None, "user_version", 3)?;
+        }
+        if version < 4 {
+            tx.pragma_update(None, "user_version", 4)?;
         }
         tx.commit()?;
         Ok(Self {

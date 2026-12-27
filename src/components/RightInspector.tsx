@@ -1,11 +1,9 @@
-import { Bookmark, ListOrdered, Sparkles, X } from 'lucide-react'
+import { Bookmark, ListOrdered, Palette, Save, Sparkles, X } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
+import { newPreset } from '../lib/library'
+import type { Library } from '../lib/useLibrary'
 import { computeEffectiveState } from '../lib/recipe'
-import type {
-  CharacterPrompt,
-  GenerationRecipe,
-  Snippet,
-} from '../types/domain'
+import type { GenerationRecipe } from '../types/domain'
 import { CharacterStage } from './CharacterStage'
 import { PromptEditor } from './PromptEditor'
 import { QueuePanel, type QueueView } from './QueuePanel'
@@ -16,11 +14,10 @@ interface RightInspectorProps {
   tab: RightTab
   onTabChange: (tab: RightTab) => void
   recipe: GenerationRecipe
-  snippets: Snippet[]
+  library: Library
   queue: QueueView
   client: StudioIpc
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
-  onSaveCharacterAsCard: (name: string, character: CharacterPrompt) => Promise<boolean>
   onRegisterInserter: (insertFn: (token: string) => void) => (() => void) | void
   onPauseQueue: () => void
   onResumeQueue: () => void
@@ -36,11 +33,10 @@ export function RightInspector({
   tab,
   onTabChange,
   recipe,
-  snippets,
+  library,
   queue,
   client,
   onChangeRecipe,
-  onSaveCharacterAsCard,
   onRegisterInserter,
   onPauseQueue,
   onResumeQueue,
@@ -52,7 +48,7 @@ export function RightInspector({
   onOpenXyModal,
 }: RightInspectorProps) {
   const eff = computeEffectiveState(recipe)
-  const activeSnippets = snippets.filter((s) => recipe.snippetIds.includes(s.id))
+  const activeSnippets = library.snippets.items.filter((s) => recipe.snippetIds.includes(s.id))
   const queueCount = queue.activeCount === null ? (queue.status === 'failed' ? '读取失败' : '…')
     : queue.activeCount > 0 ? `${queue.activeCount}/${queue.rows.length}` : queue.rows.length
 
@@ -105,8 +101,9 @@ export function RightInspector({
             <PromptEditor
               id="base-positive-prompt"
               label="正向提示词 (Base Prompt)"
+              shortLabel="正向提示词"
               rows={4}
-              placeholder="输入英文 Danbooru 标签或中文别名（如：白发、景深、逆光）触发补全；支持 __wildcard__ 与 ||a|b||"
+              placeholder="输入中文或英文标签，例如白发、逆光。支持 __通配符__ 和 ||a|b||。"
               value={recipe.prompt}
               model={recipe.model}
               furryMode={recipe.furryMode}
@@ -114,15 +111,28 @@ export function RightInspector({
               client={client}
               onChange={(val) => onChangeRecipe((prev) => ({ ...prev, prompt: val }))}
               onRegisterInserter={onRegisterInserter}
+              actions={(readSelection) => (
+                <div className="prompt-save-actions">
+                  <button type="button" className="chip-btn" title="优先保存选中的文字，未选中时带入全部正向词"
+                    onClick={() => library.editPreset(newPreset('artist', readSelection() || recipe.prompt))}>
+                    <Palette /> 存为画师串
+                  </button>
+                  <button type="button" className="chip-btn" title="保存正反向原文，不含挂载词条和生成设置"
+                    onClick={() => library.editPreset(newPreset('prompt', recipe.prompt, recipe.negativePrompt))}>
+                    <Save /> 保存提示词组
+                  </button>
+                </div>
+              )}
             />
 
             <PromptEditor
               id="base-negative-prompt"
               label="反向提示词 (Undesired Content)"
+              shortLabel="反向提示词"
               rows={2}
               disabled={eff.effectiveMedium}
               disabledNote="V5 Medium 极速档位跳过反向词预设与自定义反向词（启用精准参考自动升格 High 后可生效）。"
-              placeholder="需要排除的元素标签（与左侧反向词预设自动拼装）"
+              placeholder="想排除的元素，会与反向词预设合并。"
               value={recipe.negativePrompt}
               model={recipe.model}
               furryMode={recipe.furryMode}
@@ -136,7 +146,7 @@ export function RightInspector({
             recipe={recipe}
             client={client}
             onChangeRecipe={onChangeRecipe}
-            onSaveCharacterAsCard={onSaveCharacterAsCard}
+            library={library}
             onRegisterInserter={onRegisterInserter}
           />
         </div>

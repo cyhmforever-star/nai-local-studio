@@ -3,8 +3,8 @@ use crate::{
     domain::{
         AccountState, ArchivedImage, BootstrapState, CharacterCard, CostEstimate, DenoisingFrame,
         GenerationRecipe, ModelId, QueueItem, QueueStatus, ReverseImportResult, Snippet,
-        StudioSettings, TagSuggestion, TagWeightAdjustment, TokenStatus, VibeItem, Wildcard,
-        XySweepSpec,
+        StudioSettings, TagSuggestion, TagWeightAdjustment, TextPreset, TokenStatus, VibeItem,
+        Wildcard, XySweepSpec,
     },
     error::StudioError,
     protocol::presets::GenerationPlan,
@@ -418,6 +418,24 @@ pub fn upsert_snippet(
 #[tauri::command]
 pub fn delete_snippet(core: State<'_, StudioCore>, id: String) -> Result<(), StudioError> {
     core.delete_snippet(&id)
+}
+
+#[tauri::command]
+pub fn list_text_presets(core: State<'_, StudioCore>) -> Result<Vec<TextPreset>, StudioError> {
+    core.list_text_presets()
+}
+
+#[tauri::command]
+pub fn upsert_text_preset(
+    core: State<'_, StudioCore>,
+    preset: TextPreset,
+) -> Result<TextPreset, StudioError> {
+    core.upsert_text_preset(preset)
+}
+
+#[tauri::command]
+pub fn delete_text_preset(core: State<'_, StudioCore>, id: String) -> Result<(), StudioError> {
+    core.delete_text_preset(&id)
 }
 
 #[tauri::command]

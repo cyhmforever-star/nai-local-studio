@@ -164,6 +164,7 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     spec.recipe.use_coords = true;
     spec.recipe.characters = vec![CharacterPrompt {
         prompt: "artist at desk".into(),
+        outfit: None,
         uc: "standing".into(),
         position: Some(CharacterPosition { x: 0.15, y: 0.85 }),
         enabled: true,

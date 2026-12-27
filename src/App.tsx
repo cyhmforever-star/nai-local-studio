@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
-import { FileUp, Monitor } from 'lucide-react'
+import { Check, FileUp, Monitor } from 'lucide-react'
 import {
   CenterStage,
   type ReverseImportNotice,
 } from './components/CenterStage'
 import { ALL_FIELDS, applyImport, readImport, type ReverseImportSelection } from './lib/importRecipe'
+import { applyCharacterCard, applyTextPreset, presetLabels } from './lib/library'
+import { useLibrary } from './lib/useLibrary'
 import { useArchiveMedia } from './lib/useArchiveMedia'
 import { useAppUpdate } from './lib/useAppUpdate'
 import { PRICE_DEBOUNCE_MS, useCostRecipe } from './lib/useCostRecipe'
 import { GalleryView } from './components/GalleryView'
 import { GuardrailModal } from './components/GuardrailModal'
 import { LeftInspector } from './components/LeftInspector'
+import { PresetEditor } from './components/LibraryDialog'
 import type { QueueView } from './components/QueuePanel'
 import { RightInspector, type RightTab } from './components/RightInspector'
 import { Topbar, type View } from './components/Topbar'
@@ -24,22 +27,19 @@ import {
 import {
   createDefaultRecipe,
   fileToBase64,
-  isV5Model,
   MAX_REFERENCES,
 } from './lib/recipe'
 import type {
   ArchiveEntry,
   BootstrapState,
   CharacterCard,
-  CharacterPrompt,
   CostEstimate,
   DenoisingFrame,
   GenerationRecipe,
   QueueRow,
-  Snippet,
   StudioError,
   StudioSettings,
-  Wildcard,
+  TextPreset,
   XySweepSpec,
 } from './types/domain'
 
@@ -65,15 +65,16 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   // Workbench recipe & live studio state
   const [recipe, setRecipe] = useState<GenerationRecipe>(() => createDefaultRecipe())
+  const [editorRevision, setEditorRevision] = useState(0)
   const [batchCount, setBatchCount] = useState(1)
   const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null)
   const [estimateError, setEstimateError] = useState('')
   const [queue, setQueue] = useState<QueueRow[]>([])
   const [queueRead, setQueueRead] = useState<QueueView['status']>('loading')
   const [liveFrame, setLiveFrame] = useState<DenoisingFrame | null>(null)
-  const [snippets, setSnippets] = useState<Snippet[]>([])
-  const [characterCards, setCharacterCards] = useState<CharacterCard[]>([])
-  const [wildcards, setWildcards] = useState<Wildcard[]>([])
+  const library = useLibrary(client, (id) => {
+    setRecipe((prev) => ({ ...prev, snippetIds: prev.snippetIds.filter((s) => s !== id) }))
+  })
   // Keep Workbench recent outputs isolated from Gallery filtered queries
   const [archivedImages, setArchivedImages] = useState<ArchiveEntry[]>([])
   const [galleryImages, setGalleryImages] = useState<ArchiveEntry[]>([])
@@ -203,12 +204,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         if (active) setOperation(null)
       }
 
-      // Non-blocking hydration of local SQLite collections
       if (!active) return
       if (queueRevision.current === initialRevision) void readQueue()
-      void client.listSnippets().then((items) => { if (active) setSnippets(items) }).catch(() => {})
-      void client.listCharacterCards().then((items) => { if (active) setCharacterCards(items) }).catch(() => {})
-      void client.listWildcards().then((items) => { if (active) setWildcards(items) }).catch(() => {})
     }
 
     void load()
@@ -406,6 +403,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     })
   }
 
+  // A new cast can reuse the same indices. Discard the previous cast's open
+  // card form, drag selection and text cursors instead of silently retargeting.
+  function replaceRecipe(next: GenerationRecipe) {
+    if (recipe.characters !== next.characters) setEditorRevision((value) => value + 1)
+    setRecipe(next)
+  }
+
   // Reverse import & Vibe import (used by both OS Drag & Drop and File Input button)
   async function handleIncomingImportFile(file: File, vibeOnly = false) {
     if (importing.current) return
@@ -434,7 +438,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       } else {
         const selection = ALL_FIELDS
         importBackupRef.current = { before: recipe, imported: result.recipe }
-        setRecipe(applyImport(recipe, result.recipe, selection))
+        replaceRecipe(applyImport(recipe, result.recipe, selection))
         setView('workbench')
         setImportNotice({
           title: '已从图片元数据完整还原生成配方',
@@ -462,13 +466,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       [field]: !importNotice.selection[field],
     }
     setImportNotice({ ...importNotice, selection: nextSel })
-    setRecipe(applyImport(snap.before, snap.imported, nextSel))
+    replaceRecipe(applyImport(snap.before, snap.imported, nextSel))
   }
 
   function handleWindowDragEnter(e: DragEvent<HTMLDivElement>) {
     if (!e.dataTransfer?.types?.includes('Files')) return
     e.preventDefault()
-    if (modal) return
+    if (document.querySelector('dialog[open]')) return
     dragDepthRef.current += 1
     setDragOverlay(true)
   }
@@ -489,7 +493,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     e.preventDefault()
     dragDepthRef.current = 0
     setDragOverlay(false)
-    if (modal) return
+    if (document.querySelector('dialog[open]')) return
     const file = e.dataTransfer?.files?.[0]
     if (file) {
       void handleIncomingImportFile(file)
@@ -556,6 +560,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
 
   function handleInsertPromptToken(tokenText: string) {
+    if (document.querySelector('dialog[open]')) return
     if (promptInserterRef.current) {
       promptInserterRef.current(tokenText)
       return
@@ -568,137 +573,27 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }))
   }
 
-  async function handleUpsertSnippet(snippet: Snippet): Promise<boolean> {
-    setError('')
-    try {
-      const saved = await client.upsertSnippet(snippet)
-      setSnippets((prev) => [...prev.filter((s) => s.id !== saved.id), saved])
-      return true
-    } catch (err) {
-      setError(errorMessage(err))
-      return false
-    }
+  function revealEditor(id: string) {
+    setRightTab('prompts')
+    requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView?.({ block: 'nearest' }))
   }
 
-  async function handleDeleteSnippet(id: string): Promise<boolean> {
-    setError('')
-    try {
-      await client.deleteSnippet(id)
-      setSnippets((prev) => prev.filter((s) => s.id !== id))
-      setRecipe((prev) => ({
-        ...prev,
-        snippetIds: prev.snippetIds.filter((s) => s !== id),
-      }))
-      return true
-    } catch (err) {
-      setError(errorMessage(err))
-      return false
-    }
+  function handleApplyPreset(preset: TextPreset, target?: number) {
+    if (preset.kind === 'outfit' && (target === undefined || !recipe.characters[target])) return
+    setRecipe((prev) => applyTextPreset(prev, preset, target))
+    revealEditor(preset.kind === 'outfit' ? `outfit-${target}` : 'base-positive-prompt')
+    library.notify(`已应用${presetLabels[preset.kind]}：${preset.name}`)
   }
 
   function handleApplyCharacterCard(card: CharacterCard) {
-    setRecipe((prev) => {
-      const maxChars = isV5Model(prev.model) ? 32 : 6
-      const enabledCount = prev.characters.filter((c) => c.enabled).length
-      const nextChar = structuredClone(card.character)
-      if (nextChar.enabled && enabledCount >= maxChars) {
-        nextChar.enabled = false
-      }
-      const nextCharacters =
-        prev.characters.length < maxChars || !nextChar.enabled
-          ? [...prev.characters, nextChar]
-          : prev.characters
-
-      // 1:1 mirror of Rust library::apply_character_card deduplication by (kind, imageBase64)
-      const seenRefKeys = new Set(
-        prev.preciseReferences.map((r) => `${r.kind}::${r.imageBase64}`),
-      )
-      const addedRefs = structuredClone(card.preciseReferences).filter((r) => {
-        const key = `${r.kind}::${r.imageBase64}`
-        if (seenRefKeys.has(key)) return false
-        seenRefKeys.add(key)
-        return true
-      })
-      const nextRefs = [...prev.preciseReferences, ...addedRefs].slice(0, 16)
-
-      const addedVibes = structuredClone(card.vibes).filter(
-        (v) =>
-          !prev.vibes.some(
-            (existing) =>
-              (v.id.trim().length > 0 && existing.id === v.id)
-              || JSON.stringify(existing) === JSON.stringify(v),
-          ),
-      )
-      return {
-        ...prev,
-        useCoords: prev.useCoords || Boolean(nextChar.position && nextChar.enabled),
-        characters: nextCharacters,
-        preciseReferences: nextRefs,
-        vibes: [...prev.vibes, ...addedVibes].slice(0, 16),
-      }
-    })
-    setRightTab('prompts')
-  }
-
-  async function handleUpsertCharacterCard(card: CharacterCard): Promise<boolean> {
-    setError('')
-    try {
-      const saved = await client.upsertCharacterCard(card)
-      setCharacterCards((prev) => [...prev.filter((c) => c.id !== saved.id), saved])
-      return true
-    } catch (err) {
-      setError(errorMessage(err))
-      return false
+    const next = applyCharacterCard(recipe, card)
+    if (typeof next === 'string') {
+      setError(next)
+      return
     }
-  }
-
-  async function handleSaveCharacterFromStage(
-    name: string,
-    character: CharacterPrompt,
-  ): Promise<boolean> {
-    return handleUpsertCharacterCard({
-      id: '',
-      name,
-      character: structuredClone(character),
-      preciseReferences: structuredClone(recipe.preciseReferences.filter((r) => r.enabled)),
-      vibes: structuredClone(recipe.vibes.filter((v) => v.enabled)),
-    })
-  }
-
-  async function handleDeleteCharacterCard(id: string): Promise<boolean> {
     setError('')
-    try {
-      await client.deleteCharacterCard(id)
-      setCharacterCards((prev) => prev.filter((c) => c.id !== id))
-      return true
-    } catch (err) {
-      setError(errorMessage(err))
-      return false
-    }
-  }
-
-  async function handleUpsertWildcard(wildcard: Wildcard): Promise<boolean> {
-    setError('')
-    try {
-      const saved = await client.upsertWildcard(wildcard)
-      setWildcards((prev) => [...prev.filter((w) => w.id !== saved.id), saved])
-      return true
-    } catch (err) {
-      setError(errorMessage(err))
-      return false
-    }
-  }
-
-  async function handleDeleteWildcard(id: string): Promise<boolean> {
-    setError('')
-    try {
-      await client.deleteWildcard(id)
-      setWildcards((prev) => prev.filter((w) => w.id !== id))
-      return true
-    } catch (err) {
-      setError(errorMessage(err))
-      return false
-    }
+    setRecipe(next)
+    revealEditor(`char-prompt-${recipe.characters.length}`)
   }
 
   // Mutations invalidate the gallery's current filtered page rather than
@@ -747,7 +642,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     try {
       const restored = img.recipe ?? await client.getArchivedRecipe(img.id)
       if (revision !== restoreRevision.current) return
-      setRecipe(structuredClone(restored))
+      replaceRecipe(structuredClone(restored))
     } catch (err) {
       if (revision === restoreRevision.current) setError(errorMessage(err))
       return
@@ -833,22 +728,15 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             recipe={recipe}
             settings={settings}
             busy={busy}
-            snippets={snippets}
-            characterCards={characterCards}
-            wildcards={wildcards}
+            library={library}
             onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
             onPrepareVibeFromImage={handlePrepareVibeFromImage}
             onImportVibeFile={(file) => handleIncomingImportFile(file, true)}
             onExportVibes={handleExportVibes}
             onChooseDirectory={() => directory()}
             onInsertPromptToken={handleInsertPromptToken}
-            onUpsertSnippet={handleUpsertSnippet}
-            onDeleteSnippet={handleDeleteSnippet}
+            onApplyPreset={handleApplyPreset}
             onApplyCharacterCard={handleApplyCharacterCard}
-            onUpsertCharacterCard={handleUpsertCharacterCard}
-            onDeleteCharacterCard={handleDeleteCharacterCard}
-            onUpsertWildcard={handleUpsertWildcard}
-            onDeleteWildcard={handleDeleteWildcard}
           />
 
           <CenterStage
@@ -893,14 +781,14 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           />
 
           <RightInspector
+            key={editorRevision}
             tab={rightTab}
             onTabChange={setRightTab}
             recipe={recipe}
-            snippets={snippets}
+            library={library}
             queue={queueView}
             client={client}
             onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
-            onSaveCharacterAsCard={handleSaveCharacterFromStage}
             onRegisterInserter={handleRegisterInserter}
             onPauseQueue={() => {
               void updateQueue(() => client.pauseQueue()).catch((err) => setError(errorMessage(err)))
@@ -955,9 +843,14 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
       {client.preview && (
         <footer className="preview-note">
-          <Monitor /> 浏览器预览 · 设置仅在当前页面生效，请勿输入真实令牌
+          <Monitor /> 浏览器预览 · 素材和设置仅在当前页面保留，请勿输入真实令牌
         </footer>
       )}
+
+      {library.notice && (
+        <div className="library-notice" role="status"><Check /><span>{library.notice}</span></div>
+      )}
+      {library.draft && <PresetEditor initial={library.draft} library={library} />}
 
       {modal && (
         <VaultModal
@@ -982,7 +875,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       {xyModalOpen && (
         <XySweepModal
           recipe={recipe}
-          snippets={snippets}
+          snippets={library.snippets.items}
           client={client}
           busy={busy}
           submissionError={error}

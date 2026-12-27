@@ -1406,6 +1406,7 @@ async fn crash_recovery_pause_resume_cancel_tags_library_and_reverse_import() {
             name: "Rei".into(),
             character: CharacterPrompt {
                 prompt: "girl, silver hair".into(),
+                outfit: None,
                 uc: "hat".into(),
                 position: Some(CharacterPosition { x: 0.3, y: 0.5 }),
                 enabled: true,

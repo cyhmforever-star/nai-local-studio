@@ -68,6 +68,10 @@ pub fn apply_snippets_and_wildcards(
     for character in result.characters.iter_mut().filter(|c| c.enabled) {
         expand(&mut character.prompt)?;
         expand(&mut character.uc)?;
+        if let Some(outfit) = &mut character.outfit {
+            expand(&mut outfit.prompt)?;
+            expand(&mut outfit.negative_prompt)?;
+        }
     }
     Ok(result)
 }

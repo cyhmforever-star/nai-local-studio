@@ -1,6 +1,8 @@
 //! Local library storage and per-run composition, before the protocol's inline choices.
 mod expand;
+mod presets;
 pub use expand::apply_snippets_and_wildcards;
+pub(crate) use presets::{delete_text_preset, list_text_presets, upsert_text_preset};
 
 use crate::{
     db::StudioDb,

@@ -1,6 +1,6 @@
 # NAI Local Studio
 
-**NAI Local Studio** 是一款基于 **Tauri v2**（Rust 核心引擎 + React 19 / TypeScript 三栏暗色工作台）构建的跨平台原生桌面客户端，专为 **NovelAI Diffusion V5 与 V4.5** 纯生成与参考条件控制工作流打造。以对齐官方请求协议为目标，内置 **Generation Queue**（生成队列）、**Anlas Guardrail**（Anlas 扣费护栏）、模块化 **Snippets / Character Cards / Wildcards** 预设库、中英双语 Danbooru 标签补全与权重快捷键、无锁定本地 **Archived Image** 无损 PNG 归档与逆向导入，以及 **XY Matrix Sweep**（XY 矩阵对比测绘）。
+**NAI Local Studio** 是一款基于 **Tauri v2**（Rust 核心引擎 + React 19 / TypeScript 三栏暗色工作台）构建的跨平台原生桌面客户端，专为 **NovelAI Diffusion V5 与 V4.5** 纯生成与参考条件控制工作流打造。以对齐官方请求协议为目标，内置 **Generation Queue**（生成队列）、**Anlas Guardrail**（Anlas 扣费护栏）、本地素材库（画师串、提示词组、角色卡、衣橱、词条库和通配符）、中英双语 Danbooru 标签补全与权重快捷键、无锁定本地 **Archived Image** 无损 PNG 归档与逆向导入，以及 **XY Matrix Sweep**（XY 矩阵对比测绘）。
 
 这是非官方客户端，源码按 [MIT 许可证](LICENSE) 开放。下载和检查更新不需要 GitHub 账号；生成图片需要你自己的 NovelAI 账户和令牌。
 
@@ -31,7 +31,7 @@
    - macOS：`~/Library/Application Support/com.cyhm.nai-desktop-studio/`
    - Windows：`%APPDATA%\com.cyhm.nai-desktop-studio\`
 2. **核对 SHA-256，再安装。** Apple Silicon 选 `nai-local-studio-macos-arm64.dmg`；Windows x64 在 `nai-local-studio-windows-x64-setup.exe` 与 `nai-local-studio-windows-x64.msi` 中选一种，升级时优先沿用原安装方式。在下载目录运行 `shasum -a 256 nai-local-studio-macos-arm64.dmg` 或 PowerShell `Get-FileHash .\nai-local-studio-windows-x64-setup.exe -Algorithm SHA256`（MSI 请换文件名），与清单对应行比较。校验和不等于发行者签名：macOS 未使用 Developer ID 或公证，Windows 未配置 Authenticode。若来源、校验和或系统策略有疑问，请停止安装，不要关闭系统防护。
-3. **首次启动自动迁移，不重写 PNG。** 0.3.0 沿用 0.2.0 的 SQLite v3；更早的 v1 / v2 会自动迁移。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。要回退，先退出程序并另存升级后的新图，再恢复旧程序和配套的整份旧备份，不要用旧程序打开已迁移的库。
+3. **首次启动自动迁移，不重写 PNG。** 0.4.0 将旧库迁移到 SQLite v4，保留既有预设、设置、队列与图库索引。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。若要退回 0.3.0，先退出程序，另存升级后新增的图片与素材，再恢复旧程序和升级前的整份 v3 备份；不要用旧程序打开 v4 数据库。
 4. **核对图库和暂停任务。** 图库拒绝读取或删除已检测到替换、为符号链接或超过 128 MiB 的文件。用 Finder 或资源管理器核对后，必要时选「仅移出索引」并重新扫描。未发任务可能处于暂停状态；`MaybeProcessed` 表示服务端可能已经扣费，先检查余额与收图情况。标有「仅重试本地归档」或「仅重试本地拼图」的操作不会重新请求生成。
 
 ---
@@ -58,7 +58,7 @@ flowchart LR
 
   subgraph Storage["三层本地持久化存储"]
     Vault["OS Credential Vault (macOS Keychain / Windows Credential Manager)"]
-    SQLite["Bundled SQLite v3 索引、恢复记录与 Vibe 缓存"]
+    SQLite["Bundled SQLite v4 素材库、索引、恢复记录与 Vibe 缓存"]
     PNGDir["开放无损 PNG 归档目录 (Finder / Explorer / Eagle 直读)"]
   end
 
@@ -112,8 +112,13 @@ flowchart LR
    - **发送与暂停**：临时断网时显示上次余额并标记失效，不能用它授权优惠。即使关闭支出保护，依赖优惠的任务仍需在发送前复核权益。无法验证、费用上涨或归档目录不可写时暂停。`429` 有限退避；付费请求断网、`408`、`5xx` 或响应不完整时不自动重发。Vibe 编码结果不明时保留记录，重启或恢复队列不会自动重复编码。
    - **只恢复已收到的图**：遇到部分响应或归档失败，会暂存已校验的 PNG，数据库写入失败时尝试应用数据目录中的应急暂存。重试本地归档只补缺图，不覆盖已替换的文件。若两种暂存都失败，未写入的图可能无法恢复；不会为此自动重新扣费生成。
    - **取消不是退款**：已发送的请求仍可能完成和扣费。若收到图片，工作室会尝试归档；重试前请先核对账户与文件。
-3. **模块化预设与通配符库（Snippets / Character Cards / Wildcards）**
-   - 本地管理画师串/画风 **Snippets**、绑定角色提示词 + 专属负面词 + 默认 2D 舞台坐标 + 参考图/**Vibes** 的 **Character Cards**，以及每次入队独立抽样的 `__name__` **Wildcards**。
+3. **本地素材库**
+   - 从左栏顶部进入 **素材库**，切换分类后按名称或内容搜索。桌面端写入本地 SQLite；浏览器预览只在当前页面保留，刷新会清空。保存和应用素材都不会发起生成。
+   - **画师串**：在右栏正向提示词中选中片段，点「存为画师串」；不选时带入全文。可以先编辑再保存。应用时追加到正向词，不改反向词，也不会擅自补 `artist:` 前缀。
+   - **提示词组**：「保存提示词组」记录正反向原文，包括权重、换行、`__name__`、`||a|b||` 和 V5 Medium 暂不生效的反向词。不包含挂载词条、角色或生成参数。应用会替换两栏，空栏会清空对应内容；已有不同内容时先确认。
+   - **衣橱**：在角色正向词中选中衣物后点「存入衣橱」，不选时手填。可另填反向词。在衣橱指定目标角色，或在角色下拉框直接换装。穿搭和角色手写词分开保存，生成时合并。若手写词中已含同一件衣物，请自行删去重复的词；移除穿搭不会删改手写词。这里的穿搭是文本，不是精准参考的服装选项。
+   - **角色卡**：从角色保存提示词、反向词、启用状态、位置、穿搭和可选的参考图 / **Vibes** 绑定。编辑卡片默认保留原位置与绑定。穿搭按快照保存，修改或删除衣橱原件不影响已穿角色和已存卡片。
+   - **词条库与通配符**：原有词条仍能插入、挂载或用于 XY 对比，也可另存为画师串，原词条不变。`__name__` 通配符在每次入队时独立抽样。
 4. **中英双语 Danbooru 标签自动补全与权重快捷键**
    - 离线内置高频中文别名与英文 Danbooru 标签索引，可选融合在线 `/ai/generate-image/suggest-tags` 实时建议。
    - 在任意提示词输入框选中标签或将光标置于标签上，按 `Cmd/Ctrl + Up` / `Cmd/Ctrl + Down` 即可按步进精准增减 `1.2::tag::` 数值权重（回到 `1.0` 时自动还原纯标签）。
@@ -133,7 +138,7 @@ flowchart LR
 2. **开放无损 PNG 归档目录（零厂商锁定）**
    - 所有 **Archived Images** 均为标准无损 PNG 文件，可直接用 macOS Finder、Windows Explorer、Eagle、Pixcall 等外部资产管理工具浏览与备份；支持随时执行 `reindexArchive` 重新扫描同步。
 3. **内置 Bundled SQLite 索引与 Vibe SHA-256 永久缓存**
-   - `rusqlite` 内置 SQLite，无需系统预装。除设置、缓存、预设、队列与图片索引外，v3 使用 `vibe_encode_reservations`、`queue_archive_jobs`、`queue_archive_samples` 和 `xy_sweeps` 记录未确认编码、收图与矩阵进度。图库按当前目录分页，按需载入缩略图与大图。
+   - `rusqlite` 内置 SQLite，无需系统预装。除设置、缓存、预设、队列与图片索引外，v4 继续使用 `vibe_encode_reservations`、`queue_archive_jobs`、`queue_archive_samples` 和 `xy_sweeps` 记录未确认编码、收图与矩阵进度。图库按当前目录分页，按需载入缩略图与大图。
    - `/ai/encode-vibe` 以源图内容、模型、编码参数为缓存键。命中本地有效结果时复用；清空缓存、更换模型或修改提取参数可能重新产生费用。
 4. **最小权限 Tauri v2 Capabilities 与严格 CSP**
    - `src-tauri/capabilities/default.json` 仅授予主窗口 `core:event:allow-listen`、`core:event:allow-unlisten` 与 `dialog:allow-open`，不暴露任意 Shell 或未授权文件系统写入接口。
@@ -177,7 +182,7 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 
 构建完成后，macOS 原生安装包输出路径为：
 - 应用包：`src-tauri/target/release/bundle/macos/NAI Local Studio.app`
-- 磁盘映像：`src-tauri/target/release/bundle/dmg/NAI Local Studio_0.3.0_aarch64.dmg`
+- 磁盘映像：`src-tauri/target/release/bundle/dmg/NAI Local Studio_0.4.0_aarch64.dmg`
 
 ---
 

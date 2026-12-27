@@ -1,57 +1,89 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import {
-  Bookmark,
   Check,
   Edit3,
   Layers,
+  Palette,
   Plus,
-  Shuffle,
   Trash2,
   UserPlus,
-  Users,
 } from 'lucide-react'
 import type {
   CharacterCard,
   GenerationRecipe,
-  Snippet,
-  Wildcard,
+  TextPreset,
 } from '../types/domain'
 import { nextDefaultCharacterPosition, isV5Model } from '../lib/recipe'
+import { makeCharacterCard, newPreset, presetLabels, type ReferenceBinding } from '../lib/library'
+import type { Library } from '../lib/useLibrary'
+import { LibraryDialog } from './LibraryDialog'
+import { PresetList } from './PresetList'
 
-type LibraryTab = 'snippets' | 'cards' | 'wildcards'
+const tabs = ['artist', 'prompt', 'cards', 'outfit', 'snippets', 'wildcards'] as const
+type LibraryTab = typeof tabs[number]
+const labels = { ...presetLabels, cards: '角色卡', snippets: '词条', wildcards: '通配符' }
+const deleteNotes = {
+  artist: '已追加的画师串不受影响。', prompt: '已载入的提示词不受影响。',
+  outfit: '已穿上的角色和保存过的角色卡会保留原穿搭。', cards: '已载入的角色不受影响。',
+  snippets: '当前配方会取消挂载。引用这条词条的旧配方可能无法再使用它。',
+  wildcards: '已插入的占位符不会被移除，使用前请手动替换。',
+}
 
 interface LibraryPanelProps {
   recipe: GenerationRecipe
-  snippets: Snippet[]
-  characterCards: CharacterCard[]
-  wildcards: Wildcard[]
+  library: Library
   onToggleSnippetId: (id: string) => void
   onInsertPromptToken: (token: string) => void
-  onUpsertSnippet: (snippet: Snippet) => Promise<boolean>
-  onDeleteSnippet: (id: string) => Promise<boolean>
+  onApplyPreset: (preset: TextPreset, target?: number) => void
   onApplyCharacterCard: (card: CharacterCard) => void
-  onUpsertCharacterCard: (card: CharacterCard) => Promise<boolean>
-  onDeleteCharacterCard: (id: string) => Promise<boolean>
-  onUpsertWildcard: (wildcard: Wildcard) => Promise<boolean>
-  onDeleteWildcard: (id: string) => Promise<boolean>
 }
 
 export function LibraryPanel({
   recipe,
-  snippets,
-  characterCards,
-  wildcards,
+  library,
   onToggleSnippetId,
   onInsertPromptToken,
-  onUpsertSnippet,
-  onDeleteSnippet,
+  onApplyPreset,
   onApplyCharacterCard,
-  onUpsertCharacterCard,
-  onDeleteCharacterCard,
-  onUpsertWildcard,
-  onDeleteWildcard,
 }: LibraryPanelProps) {
   const [tab, setTab] = useState<LibraryTab>('snippets')
+  const [query, setQuery] = useState('')
+  const [deleting, setDeleting] = useState<{ id: string; name: string } | null>(null)
+  const nameInput = useRef<HTMLInputElement>(null)
+  const collection = tab === 'snippets' || tab === 'cards' || tab === 'wildcards' ? library[tab] : library.presets
+  const search = query.trim().toLowerCase()
+  const matches = (...values: (string | undefined)[]) => !search || values.some((v) => v?.toLowerCase().includes(search))
+  const snippets = library.snippets.items.filter((s) => matches(s.name, s.text))
+  const characterCards = library.cards.items.filter(({ name, character: c }) =>
+    matches(name, c.prompt, c.uc, c.outfit?.name, c.outfit?.prompt, c.outfit?.negativePrompt))
+  const wildcards = library.wildcards.items.filter((w) => matches(`__${w.name}__`) || w.entries.some((s) => matches(s)))
+  const presets = library.presets.items.filter((p) => p.kind === tab && matches(p.name, p.prompt, p.negativePrompt))
+  const count = tab === 'snippets' ? snippets.length : tab === 'cards' ? characterCards.length
+    : tab === 'wildcards' ? wildcards.length : presets.length
+  const ready = collection.status === 'ready'
+
+  function selectTab(next: LibraryTab) {
+    if (next === tab) return
+    setTab(next)
+    setQuery('')
+  }
+
+  function focusEditor() {
+    collection.clearError()
+    nameInput.current?.focus({ preventScroll: true })
+    nameInput.current?.scrollIntoView?.({ block: 'center' })
+  }
+
+  function navigateTabs(event: KeyboardEvent<HTMLButtonElement>) {
+    const index = tabs.indexOf(tab)
+    const offsets: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -3, ArrowDown: 3 }
+    const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs[tabs.length - 1]
+      : tabs[(index + offsets[event.key] + tabs.length) % tabs.length]
+    if (!next) return
+    event.preventDefault()
+    selectTab(next)
+    document.getElementById(`library-${next}`)?.focus()
+  }
 
   // Snippet editor state
   const [snipId, setSnipId] = useState('')
@@ -63,54 +95,61 @@ export function LibraryPanel({
   const [cardName, setCardName] = useState('')
   const [cardPrompt, setCardPrompt] = useState('')
   const [cardUc, setCardUc] = useState('')
-  const [bindActiveRefs, setBindActiveRefs] = useState(true)
+  const [binding, setBinding] = useState<ReferenceBinding>('current')
+  const savingCard = library.cards.busy
+  const original = library.cards.items.find((c) => c.id === cardId)
+  const activeCount = recipe.preciseReferences.filter((r) => r.enabled).length
+    + recipe.vibes.filter((v) => v.enabled).length
 
   // Wildcard editor state
   const [wildId, setWildId] = useState('')
   const [wildName, setWildName] = useState('')
   const [wildEntriesText, setWildEntriesText] = useState('')
 
+  function resetSnippet() {
+    setSnipId('')
+    setSnipName('')
+    setSnipText('')
+  }
+
   async function submitSnippet(e: FormEvent) {
     e.preventDefault()
     if (!snipName.trim() || !snipText.trim()) return
-    const ok = await onUpsertSnippet({
+    const ok = await library.snippets.save({
       id: snipId,
       name: snipName.trim(),
       text: snipText.trim(),
     })
-    if (ok) {
-      setSnipId('')
-      setSnipName('')
-      setSnipText('')
-    }
+    if (ok) resetSnippet()
+  }
+
+  function resetCard() {
+    setCardId('')
+    setCardName('')
+    setCardPrompt('')
+    setCardUc('')
+    setBinding('current')
   }
 
   async function submitCard(e: FormEvent) {
     e.preventDefault()
-    if (!cardName.trim() || !cardPrompt.trim()) return
-    const pos = nextDefaultCharacterPosition(recipe.characters, isV5Model(recipe.model))
-    const ok = await onUpsertCharacterCard({
-      id: cardId,
-      name: cardName.trim(),
-      character: {
-        prompt: cardPrompt.trim(),
-        uc: cardUc.trim(),
-        position: pos,
+    if (savingCard || !cardName.trim() || !cardPrompt.trim() || (cardId && !original)) return
+    const character = {
+      ...(original?.character ?? {
+        position: nextDefaultCharacterPosition(recipe.characters, isV5Model(recipe.model)),
         enabled: true,
-      },
-      preciseReferences: bindActiveRefs
-        ? structuredClone(recipe.preciseReferences.filter((r) => r.enabled))
-        : [],
-      vibes: bindActiveRefs
-        ? structuredClone(recipe.vibes.filter((v) => v.enabled))
-        : [],
-    })
-    if (ok) {
-      setCardId('')
-      setCardName('')
-      setCardPrompt('')
-      setCardUc('')
+      }),
+      prompt: cardPrompt,
+      uc: cardUc,
     }
+    const ok = await library.cards.save(makeCharacterCard(recipe, cardName, character, binding, original))
+    if (ok) resetCard()
+  }
+
+  function resetWildcard() {
+    setWildId('')
+    setWildName('')
+    setWildEntriesText('')
   }
 
   async function submitWildcard(e: FormEvent) {
@@ -121,68 +160,44 @@ export function LibraryPanel({
       .map((line) => line.trim())
       .filter(Boolean)
     if (!rawName || entries.length === 0) return
-    const ok = await onUpsertWildcard({
+    const ok = await library.wildcards.save({
       id: wildId,
       name: rawName,
       entries,
     })
-    if (ok) {
-      setWildId('')
-      setWildName('')
-      setWildEntriesText('')
-    }
+    if (ok) resetWildcard()
   }
 
-  return (
-    <section className="panel-section library-panel" aria-label="模块化预设库">
-      <div className="section-header">
-        <h3><Layers /> 模块化资产库</h3>
-        <span className="meta-pill">
-          {snippets.length + characterCards.length + wildcards.length} 项
-        </span>
-      </div>
+  function requestDelete(item: { id: string; name: string } | null) {
+    collection.clearError()
+    setDeleting(item)
+  }
 
-      <div className="sub-tabs" role="tablist" aria-label="资产库分类">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'snippets'}
-          className={tab === 'snippets' ? 'active' : ''}
-          onClick={() => setTab('snippets')}
-        >
-          <Bookmark /> 词条库 ({snippets.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'cards'}
-          className={tab === 'cards' ? 'active' : ''}
-          onClick={() => setTab('cards')}
-        >
-          <Users /> 角色卡 ({characterCards.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'wildcards'}
-          className={tab === 'wildcards' ? 'active' : ''}
-          onClick={() => setTab('wildcards')}
-        >
-          <Shuffle /> 通配符 ({wildcards.length})
-        </button>
-      </div>
+  async function confirmDelete() {
+    if (!deleting || !await collection.remove(deleting.id)) return
+    if (tab === 'cards' && deleting.id === cardId) resetCard()
+    if (tab === 'snippets' && deleting.id === snipId) resetSnippet()
+    if (tab === 'wildcards' && deleting.id === wildId) resetWildcard()
+    library.notify(`已删除${labels[tab]}：${deleting.name}`)
+    setDeleting(null)
+  }
 
-      {tab === 'snippets' && (
+  function renderTab() {
+    if (tab === 'snippets') {
+      return (
         <div className="library-tab-body">
           <form className="compact-form" onSubmit={(e) => void submitSnippet(e)}>
             <input
+              ref={nameInput}
               aria-label="词条名称"
+              disabled={collection.busy}
               placeholder="词条名称（如：冷调胶片光影）"
               value={snipName}
               onChange={(e) => setSnipName(e.target.value)}
             />
             <textarea
               aria-label="词条内容"
+              disabled={collection.busy}
               rows={2}
               placeholder="cinematic lighting, tyndall effect, depth_of_field"
               value={snipText}
@@ -193,19 +208,20 @@ export function LibraryPanel({
                 <button
                   type="button"
                   className="ghost-btn"
-                  onClick={() => { setSnipId(''); setSnipName(''); setSnipText('') }}
+                  disabled={collection.busy}
+                  onClick={resetSnippet}
                 >
                   取消编辑
                 </button>
               )}
-              <button type="submit" className="outline sm">
+              <button type="submit" className="outline sm" disabled={collection.busy || !snipName.trim() || !snipText.trim()}>
                 <Plus /> {snipId ? '保存词条修改' : '新建词条'}
               </button>
             </div>
           </form>
 
           {snippets.length === 0 ? (
-            <p className="empty-hint">暂无本地词条。保存常用画师串或构图词条以便一键挂载与 XY 测试。</p>
+            ready && !search && <p className="empty-hint">保存常用片段，以便插入、挂载或用于 XY 对比。</p>
           ) : (
             <ul className="library-list">
               {snippets.map((s) => {
@@ -235,14 +251,20 @@ export function LibraryPanel({
                       >
                         插入提示词
                       </button>
+                      <button type="button" className="chip-btn" aria-label={`另存为画师串 ${s.name}`}
+                        onClick={() => library.editPreset({ ...newPreset('artist', s.text), name: s.name })}>
+                        <Palette /> 另存为画师串
+                      </button>
                       <button
                         type="button"
                         className="icon-btn-sm"
                         aria-label={`编辑词条 ${s.name}`}
+                        disabled={collection.busy}
                         onClick={() => {
                           setSnipId(s.id)
                           setSnipName(s.name)
                           setSnipText(s.text)
+                          focusEditor()
                         }}
                       >
                         <Edit3 />
@@ -251,7 +273,8 @@ export function LibraryPanel({
                         type="button"
                         className="icon-btn-sm danger-icon"
                         aria-label={`删除词条 ${s.name}`}
-                        onClick={() => void onDeleteSnippet(s.id)}
+                        disabled={collection.busy}
+                        onClick={() => requestDelete(s)}
                       >
                         <Trash2 />
                       </button>
@@ -262,56 +285,65 @@ export function LibraryPanel({
             </ul>
           )}
         </div>
-      )}
+      )
+    }
 
-      {tab === 'cards' && (
+    if (tab === 'cards') {
+      return (
         <div className="library-tab-body">
           <form className="compact-form" onSubmit={(e) => void submitCard(e)}>
             <input
+              ref={nameInput}
               aria-label="角色卡名称"
+              disabled={savingCard}
               placeholder="角色卡名称（如：银发骑士）"
               value={cardName}
               onChange={(e) => setCardName(e.target.value)}
             />
             <textarea
               aria-label="角色卡正向词"
+              disabled={savingCard}
               rows={2}
               placeholder="1girl, silver_hair, blue_eyes, armor"
               value={cardPrompt}
               onChange={(e) => setCardPrompt(e.target.value)}
             />
-            <input
+            <textarea
               aria-label="角色卡反向词"
+              rows={2}
+              disabled={savingCard}
               placeholder="角色专属反向词 (可选)"
               value={cardUc}
               onChange={(e) => setCardUc(e.target.value)}
             />
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={bindActiveRefs}
-                onChange={(e) => setBindActiveRefs(e.target.checked)}
-              />
-              <span>同时绑定当前已启用的精准参考 / Vibe ({recipe.preciseReferences.filter((r) => r.enabled).length + recipe.vibes.filter((v) => v.enabled).length})</span>
-            </label>
+            <select aria-label="角色卡参考绑定" value={binding} disabled={savingCard}
+              onChange={(e) => setBinding(e.target.value as ReferenceBinding)}>
+              {original && (
+                <option value="keep">保留原参考图和 Vibe（{original.preciseReferences.length + original.vibes.length}）</option>
+              )}
+              <option value="current">绑定当前参考图和 Vibe（{activeCount}）</option>
+              <option value="none">不绑定参考图或 Vibe</option>
+            </select>
+            {original?.character.outfit && <p className="subtle-note">保留穿搭：{original.character.outfit.name}</p>}
             <div className="form-actions">
               {cardId && (
                 <button
                   type="button"
                   className="ghost-btn"
-                  onClick={() => { setCardId(''); setCardName(''); setCardPrompt(''); setCardUc('') }}
+                  disabled={savingCard}
+                  onClick={resetCard}
                 >
                   取消编辑
                 </button>
               )}
-              <button type="submit" className="outline sm">
+              <button type="submit" className="outline sm" disabled={savingCard || !cardName.trim() || !cardPrompt.trim()}>
                 <Plus /> {cardId ? '更新角色卡' : '保存角色卡'}
               </button>
             </div>
           </form>
 
           {characterCards.length === 0 ? (
-            <p className="empty-hint">暂无角色卡。也可在右侧多角色舞台中将任意角色一键存为角色卡。</p>
+            ready && !search && <p className="empty-hint">也可以在右侧角色舞台保存角色、位置和穿搭。</p>
           ) : (
             <ul className="library-list">
               {characterCards.map((card) => (
@@ -319,6 +351,7 @@ export function LibraryPanel({
                   <div className="library-card-main">
                     <div className="library-card-title">
                       <strong>{card.name}</strong>
+                      {!card.character.enabled && <span className="meta-pill">已停用</span>}
                       {card.preciseReferences.length > 0 && (
                         <span className="meta-pill">参考 ×{card.preciseReferences.length}</span>
                       )}
@@ -327,6 +360,8 @@ export function LibraryPanel({
                       )}
                     </div>
                     <code className="mono-excerpt">{card.character.prompt}</code>
+                    {card.character.uc && <p className="mono-excerpt">反向：{card.character.uc}</p>}
+                    {card.character.outfit && <p className="mono-excerpt">穿搭：{card.character.outfit.name}</p>}
                   </div>
                   <div className="library-card-actions">
                     <button
@@ -340,11 +375,14 @@ export function LibraryPanel({
                       type="button"
                       className="icon-btn-sm"
                       aria-label={`编辑角色卡 ${card.name}`}
+                      disabled={savingCard}
                       onClick={() => {
+                        setBinding('keep')
                         setCardId(card.id)
                         setCardName(card.name)
                         setCardPrompt(card.character.prompt)
                         setCardUc(card.character.uc)
+                        focusEditor()
                       }}
                     >
                       <Edit3 />
@@ -353,7 +391,8 @@ export function LibraryPanel({
                       type="button"
                       className="icon-btn-sm danger-icon"
                       aria-label={`删除角色卡 ${card.name}`}
-                      onClick={() => void onDeleteCharacterCard(card.id)}
+                      disabled={savingCard}
+                      onClick={() => requestDelete(card)}
                     >
                       <Trash2 />
                     </button>
@@ -363,19 +402,24 @@ export function LibraryPanel({
             </ul>
           )}
         </div>
-      )}
+      )
+    }
 
-      {tab === 'wildcards' && (
+    if (tab === 'wildcards') {
+      return (
         <div className="library-tab-body">
           <form className="compact-form" onSubmit={(e) => void submitWildcard(e)}>
             <input
+              ref={nameInput}
               aria-label="通配符名称"
+              disabled={collection.busy}
               placeholder="通配符标识（如：weather，无需输入双下划线）"
               value={wildName}
               onChange={(e) => setWildName(e.target.value)}
             />
             <textarea
               aria-label="通配符候选项"
+              disabled={collection.busy}
               rows={3}
               placeholder={'每行一个候选词条：\nsunny_day, blue_sky\nrain, umbrella\nstarry_sky, moonlight'}
               value={wildEntriesText}
@@ -386,19 +430,20 @@ export function LibraryPanel({
                 <button
                   type="button"
                   className="ghost-btn"
-                  onClick={() => { setWildId(''); setWildName(''); setWildEntriesText('') }}
+                  disabled={collection.busy}
+                  onClick={resetWildcard}
                 >
                   取消编辑
                 </button>
               )}
-              <button type="submit" className="outline sm">
+              <button type="submit" className="outline sm" disabled={collection.busy || !wildName.trim() || !wildEntriesText.trim()}>
                 <Plus /> {wildId ? '更新通配符' : '新建通配符'}
               </button>
             </div>
           </form>
 
           {wildcards.length === 0 ? (
-            <p className="empty-hint">暂无通配符。创建后点击即可在当前提示词框插入 __name__ 动态抽样标记。</p>
+            ready && !search && <p className="empty-hint">每行一个候选项。用 __name__ 标记在生成时随机抽取。</p>
           ) : (
             <ul className="library-list">
               {wildcards.map((w) => (
@@ -422,10 +467,12 @@ export function LibraryPanel({
                       type="button"
                       className="icon-btn-sm"
                       aria-label={`编辑通配符 ${w.name}`}
+                      disabled={collection.busy}
                       onClick={() => {
                         setWildId(w.id)
                         setWildName(w.name)
                         setWildEntriesText(w.entries.join('\n'))
+                        focusEditor()
                       }}
                     >
                       <Edit3 />
@@ -434,7 +481,8 @@ export function LibraryPanel({
                       type="button"
                       className="icon-btn-sm danger-icon"
                       aria-label={`删除通配符 ${w.name}`}
-                      onClick={() => void onDeleteWildcard(w.id)}
+                      disabled={collection.busy}
+                      onClick={() => requestDelete(w)}
                     >
                       <Trash2 />
                     </button>
@@ -444,6 +492,51 @@ export function LibraryPanel({
             </ul>
           )}
         </div>
+      )
+    }
+
+    return (
+      <PresetList key={tab} kind={tab} library={library} recipe={recipe} items={presets}
+        onApply={onApplyPreset} onDelete={requestDelete} />
+    )
+  }
+
+  return (
+    <section className="panel-section library-panel" id="studio-library" tabIndex={-1} aria-label="素材库">
+      <div className="section-header">
+        <h3><Layers /> 素材库</h3>
+        <span className="meta-pill">{labels[tab]} · {count} 项</span>
+      </div>
+
+      <div className="sub-tabs" role="tablist" aria-label="素材库分类">
+        {tabs.map((key) => (
+          <button key={key} id={`library-${key}`} type="button" role="tab" aria-selected={tab === key}
+            aria-controls="library-content" tabIndex={tab === key ? 0 : -1} className={tab === key ? 'active' : ''}
+            onClick={() => selectTab(key)} onKeyDown={navigateTabs}>
+            {key === 'outfit' ? '衣橱' : key === 'snippets' ? '词条库' : labels[key]}
+          </button>
+        ))}
+      </div>
+
+      <div id="library-content" className="library-tab-body" role="tabpanel" aria-labelledby={`library-${tab}`}>
+        <input type="search" aria-label="搜索素材" placeholder="在本分类搜索名称或内容" value={query}
+          onChange={(e) => setQuery(e.target.value)} />
+        {collection.status === 'loading' && <p role="status" className="subtle-note">正在读取本地素材…</p>}
+        {collection.status === 'failed' && (
+          <div className="library-read-error">
+            <p className="message" role="alert">素材读取失败，列表可能不完整。</p>
+            <button type="button" className="outline sm" onClick={collection.retry}>重试读取素材</button>
+          </div>
+        )}
+        {collection.error && !deleting && !library.draft && <p className="message" role="alert">{collection.error}</p>}
+        {ready && search && count === 0 && <p className="empty-hint">本分类没有匹配的素材。</p>}
+        {renderTab()}
+      </div>
+      {deleting && (
+        <LibraryDialog title={`删除${labels[tab]}？`} confirm="确认删除" destructive
+          busy={collection.busy} error={collection.error} onCancel={() => requestDelete(null)} onConfirm={confirmDelete}>
+          <p>将永久删除「{deleting.name}」。{deleteNotes[tab]}</p>
+        </LibraryDialog>
       )}
     </section>
   )

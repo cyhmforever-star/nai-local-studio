@@ -49,6 +49,7 @@ fn solid_b64(w: u32, h: u32, pixel: [u8; 4]) -> String {
 fn char_prompt(prompt: &str, uc: &str, pos: Option<(f64, f64)>, enabled: bool) -> CharacterPrompt {
     CharacterPrompt {
         prompt: prompt.into(),
+        outfit: None,
         uc: uc.into(),
         position: pos.map(|(x, y)| CharacterPosition { x, y }),
         enabled,

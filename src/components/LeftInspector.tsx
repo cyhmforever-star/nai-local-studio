@@ -1,5 +1,6 @@
 import { type ChangeEvent } from 'react'
 import { VIBE_FILES } from '../lib/importRecipe'
+import type { Library } from '../lib/useLibrary'
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -9,6 +10,7 @@ import {
   FileUp,
   FolderOpen,
   ImagePlus,
+  Layers,
   Lock,
   Sliders,
   Sparkles,
@@ -24,11 +26,10 @@ import type {
   PreciseRefType,
   PreciseReference,
   QualityTags,
-  Snippet,
   StudioSettings,
+  TextPreset,
   UcPreset,
   VibeItem,
-  Wildcard,
 } from '../types/domain'
 import {
   clampDimension64,
@@ -52,44 +53,30 @@ interface LeftInspectorProps {
   recipe: GenerationRecipe
   settings: StudioSettings
   busy: boolean
-  snippets: Snippet[]
-  characterCards: CharacterCard[]
-  wildcards: Wildcard[]
+  library: Library
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
   onPrepareVibeFromImage: (file: File) => Promise<void>
   onImportVibeFile: (file: File) => Promise<void>
   onExportVibes: (includeSources: boolean) => Promise<void>
   onChooseDirectory: () => void
   onInsertPromptToken: (token: string) => void
-  onUpsertSnippet: (snippet: Snippet) => Promise<boolean>
-  onDeleteSnippet: (id: string) => Promise<boolean>
+  onApplyPreset: (preset: TextPreset, target?: number) => void
   onApplyCharacterCard: (card: CharacterCard) => void
-  onUpsertCharacterCard: (card: CharacterCard) => Promise<boolean>
-  onDeleteCharacterCard: (id: string) => Promise<boolean>
-  onUpsertWildcard: (wildcard: Wildcard) => Promise<boolean>
-  onDeleteWildcard: (id: string) => Promise<boolean>
 }
 
 export function LeftInspector({
   recipe,
   settings,
   busy,
-  snippets,
-  characterCards,
-  wildcards,
+  library,
   onChangeRecipe,
   onPrepareVibeFromImage,
   onImportVibeFile,
   onExportVibes,
   onChooseDirectory,
   onInsertPromptToken,
-  onUpsertSnippet,
-  onDeleteSnippet,
+  onApplyPreset,
   onApplyCharacterCard,
-  onUpsertCharacterCard,
-  onDeleteCharacterCard,
-  onUpsertWildcard,
-  onDeleteWildcard,
 }: LeftInspectorProps) {
   const eff = computeEffectiveState(recipe)
   const v5FullSelected = isV5FullFamily(recipe.model)
@@ -224,10 +211,24 @@ export function LeftInspector({
 
   const selectedModelCardId: ModelId = v5FullSelected ? 'nai-diffusion-5-full' : recipe.model
 
+  function jumpTo(id: string) {
+    const section = document.getElementById(id)
+    section?.scrollIntoView?.({ block: 'start' })
+    section?.focus({ preventScroll: true })
+  }
+
   return (
     <aside className="left-inspector" aria-label="生成参数与参考控制">
+      <nav className="inspector-jumps" aria-label="工作台快捷导航">
+        <button type="button" aria-controls="studio-parameters" onClick={() => jumpTo('studio-parameters')}>
+          <Sliders /> 参数与参考
+        </button>
+        <button type="button" aria-controls="studio-library" onClick={() => jumpTo('studio-library')}>
+          <Layers /> 素材库
+        </button>
+      </nav>
       {/* 1. Model & Effort Selector */}
-      <section className="panel-section">
+      <section className="panel-section" id="studio-parameters" tabIndex={-1}>
         <div className="section-header">
           <h3><Cpu /> 模型与算力档位</h3>
           <span className="meta-pill mono-token">{eff.tokenBudget} Tokens</span>
@@ -1021,9 +1022,7 @@ export function LeftInspector({
       {/* 6. Modular Library */}
       <LibraryPanel
         recipe={recipe}
-        snippets={snippets}
-        characterCards={characterCards}
-        wildcards={wildcards}
+        library={library}
         onToggleSnippetId={(id) => onChangeRecipe((prev) => ({
           ...prev,
           snippetIds: prev.snippetIds.includes(id)
@@ -1031,13 +1030,8 @@ export function LeftInspector({
             : [...prev.snippetIds, id],
         }))}
         onInsertPromptToken={onInsertPromptToken}
-        onUpsertSnippet={onUpsertSnippet}
-        onDeleteSnippet={onDeleteSnippet}
+        onApplyPreset={onApplyPreset}
         onApplyCharacterCard={onApplyCharacterCard}
-        onUpsertCharacterCard={onUpsertCharacterCard}
-        onDeleteCharacterCard={onDeleteCharacterCard}
-        onUpsertWildcard={onUpsertWildcard}
-        onDeleteWildcard={onDeleteWildcard}
       />
 
       {/* 7. Persistent Archive Directory Strip */}

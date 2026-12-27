@@ -23,12 +23,14 @@ import type {
   StudioSettings,
   TagSuggestion,
   TagWeightAdjustment,
+  TextPreset,
   TokenStatus,
   UpdateProgress,
   VibeItem,
   Wildcard,
   XySweepSpec,
 } from '../types/domain'
+import { appendPrompt, validPreset } from './library'
 import {
   adjustTagWeightPure,
   computeEffectiveState,
@@ -98,6 +100,9 @@ export interface StudioIpc {
   listSnippets(): Promise<Snippet[]>
   upsertSnippet(snippet: Snippet): Promise<Snippet>
   deleteSnippet(id: string): Promise<void>
+  listTextPresets(): Promise<TextPreset[]>
+  upsertTextPreset(preset: TextPreset): Promise<TextPreset>
+  deleteTextPreset(id: string): Promise<void>
   listCharacterCards(): Promise<CharacterCard[]>
   upsertCharacterCard(card: CharacterCard): Promise<CharacterCard>
   deleteCharacterCard(id: string): Promise<void>
@@ -187,6 +192,9 @@ const desktop: StudioIpc = {
   listSnippets: () => invoke('list_snippets'),
   upsertSnippet: (snippet) => invoke('upsert_snippet', { snippet }),
   deleteSnippet: (id) => invoke('delete_snippet', { id }),
+  listTextPresets: () => invoke('list_text_presets'),
+  upsertTextPreset: (preset) => invoke('upsert_text_preset', { preset }),
+  deleteTextPreset: (id) => invoke('delete_text_preset', { id }),
   listCharacterCards: () => invoke('list_character_cards'),
   upsertCharacterCard: (card) => invoke('upsert_character_card', { card }),
   deleteCharacterCard: (id) => invoke('delete_character_card', { id }),
@@ -585,6 +593,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
   let queuePaused = false
   let workerRunning = false
   let snippets: Snippet[] = []
+  let presets: TextPreset[] = []
   let characterCards: CharacterCard[] = []
   let wildcards: Wildcard[] = []
   let archived: ArchivedImage[] = []
@@ -614,16 +623,11 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     }
   }
 
-  function expandPromptPreview(recipe: GenerationRecipe): string {
-    const activeSnippets = snippets
-      .filter((s) => recipe.snippetIds.includes(s.id))
-      .map((s) => s.text.trim())
-      .filter(Boolean)
-    let text = [...activeSnippets, recipe.prompt.trim()].filter(Boolean).join(', ')
+  function expandText(text: string): string {
     for (const w of wildcards) {
       if (w.entries.length > 0) {
         const pattern = new RegExp(`__${w.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}__`, 'g')
-        text = text.replace(pattern, w.entries[0])
+        text = text.replace(pattern, () => w.entries[0])
       }
     }
     text = text.replace(/\|\|([^|]+)(?:\|[^|]+)*\|\|/g, '$1')
@@ -668,19 +672,25 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       }
       const runningItem = queue[idx]
       const seed = runningItem.recipe.seed ?? (100000 + Math.floor(Math.random() * 899999))
-      const resolvedPrompt = expandPromptPreview(runningItem.recipe)
+      const { recipe } = runningItem
+      const { effectiveSteps: totalSteps, effectiveModel, effectiveMedium } = computeEffectiveState(recipe)
+      const resolvedPrompt = expandText(recipe.snippetIds.reduce((text, id) =>
+        appendPrompt(text, snippets.find((s) => s.id === id)?.text ?? ''), recipe.prompt))
       const resolved = {
         prompt: resolvedPrompt,
-        negativePrompt: runningItem.recipe.negativePrompt,
+        negativePrompt: effectiveMedium ? '' : expandText(recipe.negativePrompt),
         seed,
-        characters: runningItem.recipe.characters,
+        characters: recipe.characters.filter((c) => c.enabled).map(({ outfit, ...c }) => ({
+          ...c,
+          prompt: expandText(appendPrompt(c.prompt, outfit?.prompt ?? '')),
+          uc: effectiveMedium ? '' : expandText(appendPrompt(c.uc, outfit?.negativePrompt ?? '')),
+        })),
       }
       queue = queue.map((item, i) => (
         i === idx ? { ...item, status: 'Running', resolved } : item
       ))
       emit('QueueUpdated', [...queue])
 
-      const { effectiveSteps: totalSteps, effectiveModel } = computeEffectiveState(runningItem.recipe)
       emit('DenoisingFrame', {
         step: Math.max(1, Math.floor(totalSteps / 2)),
         totalSteps,
@@ -709,7 +719,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
           seed,
           width: runningItem.recipe.width,
           height: runningItem.recipe.height,
-          tags: extractPromptTags({ ...runningItem.recipe, prompt: resolvedPrompt }),
+          tags: extractPromptTags({ ...runningItem.recipe, ...resolved }),
           starred: false,
           recipe: structuredClone(runningItem.recipe),
           resolved,
@@ -984,11 +994,40 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       }
       snippets = snippets.filter((s) => s.id !== id)
     },
+    async listTextPresets() {
+      return structuredClone(presets)
+    },
+    async upsertTextPreset(preset) {
+      if (!validPreset(preset)) {
+        throw { code: 'Validation', data: '请填写素材名称和有效的提示词' } satisfies StudioError
+      }
+      if (preset.id && !presets.some((p) => p.id === preset.id && p.kind === preset.kind)) {
+        throw { code: 'NotFound', data: 'Library item' } satisfies StudioError
+      }
+      const name = preset.name.trim()
+      // Match SQLite NOCASE (ASCII only), including for non-Latin names.
+      const fold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase())
+      if (presets.some((p) => p.id !== preset.id && p.kind === preset.kind && fold(p.name) === fold(name))) {
+        throw { code: 'Validation', data: '此分类下已有同名素材，请换个名称' } satisfies StudioError
+      }
+      const saved = { ...preset, id: preset.id || previewId('preset'), name }
+      presets = [...presets.filter((p) => p.id !== saved.id), saved]
+      return { ...saved }
+    },
+    async deleteTextPreset(id) {
+      if (!presets.some((p) => p.id === id)) {
+        throw { code: 'NotFound', data: 'Library item' } satisfies StudioError
+      }
+      presets = presets.filter((p) => p.id !== id)
+    },
     async listCharacterCards() {
-      return [...characterCards]
+      return structuredClone(characterCards)
     },
     async upsertCharacterCard(card) {
       const cleanName = card.name.trim()
+      if (!card.character.prompt.trim()) {
+        throw { code: 'Validation', data: '请填写角色正向提示词' } satisfies StudioError
+      }
       if (!cleanName) {
         throw { code: 'Validation', data: 'Library ID and name are required' } satisfies StudioError
       }
@@ -997,7 +1036,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
       }
       const saved = { ...card, id, name: cleanName }
-      characterCards = [...characterCards.filter((c) => c.id !== saved.id), saved]
+      characterCards = [...characterCards.filter((c) => c.id !== saved.id), structuredClone(saved)]
       return saved
     },
     async deleteCharacterCard(id) {

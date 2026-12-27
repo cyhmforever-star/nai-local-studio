@@ -6,6 +6,7 @@ import {
   useState,
   type ChangeEvent,
   type KeyboardEvent,
+  type ReactNode,
 } from 'react'
 import { Command, Sparkles } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
@@ -22,6 +23,7 @@ import type { ModelId, TagSuggestion } from '../types/domain'
 interface PromptEditorProps {
   id: string
   label: string
+  shortLabel?: string
   value: string
   placeholder?: string
   rows?: number
@@ -31,6 +33,7 @@ interface PromptEditorProps {
   furryMode: boolean
   tokenBudget?: number
   client: StudioIpc
+  actions?: (readSelection: () => string) => ReactNode
   onChange: (nextValue: string) => void
   onRegisterInserter?: (insertFn: (token: string) => void) => (() => void) | void
 }
@@ -38,6 +41,7 @@ interface PromptEditorProps {
 export function PromptEditor({
   id,
   label,
+  shortLabel,
   value,
   placeholder,
   rows = 4,
@@ -47,6 +51,7 @@ export function PromptEditor({
   furryMode,
   tokenBudget,
   client,
+  actions,
   onChange,
   onRegisterInserter,
 }: PromptEditorProps) {
@@ -61,6 +66,11 @@ export function PromptEditor({
   const [activeIndex, setActiveIndex] = useState(0)
   const [open, setOpen] = useState(false)
   const [tokenSpan, setTokenSpan] = useState<AutocompleteTokenSpan | null>(null)
+
+  function readSelection() {
+    const el = textareaRef.current
+    return el ? el.value.slice(el.selectionStart, el.selectionEnd) : ''
+  }
 
   useLayoutEffect(() => {
     const pending = pendingSelectionRef.current
@@ -161,7 +171,7 @@ export function PromptEditor({
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     const el = textareaRef.current
-    if (!el) return
+    if (!el || document.querySelector('dialog[open]')) return
 
     if ((e.metaKey || e.ctrlKey) && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       e.preventDefault()
@@ -186,7 +196,8 @@ export function PromptEditor({
       void client
         .adjustTagWeight(value, selStart, selEnd, delta)
         .then((remote) => {
-          if (seq === weightSeqRef.current && remote.prompt !== localAdjusted.prompt) {
+          if (seq === weightSeqRef.current && latestValueRef.current === localAdjusted.prompt
+            && remote.prompt !== localAdjusted.prompt) {
             pendingSelectionRef.current = {
               start: remote.selectionStart,
               end: remote.selectionEnd,
@@ -227,7 +238,7 @@ export function PromptEditor({
   return (
     <div className={`prompt-editor ${disabled ? 'is-disabled' : ''}`}>
       <div className="prompt-editor-header">
-        <label htmlFor={id}>{label}</label>
+        <label htmlFor={id} title={label}>{shortLabel ?? label}</label>
         <div className="prompt-editor-badges">
           {tokenBudget !== undefined && (
             <span
@@ -247,6 +258,7 @@ export function PromptEditor({
         <textarea
           ref={textareaRef}
           id={id}
+          aria-label={label}
           rows={rows}
           disabled={disabled}
           value={value}
@@ -255,10 +267,12 @@ export function PromptEditor({
           onFocus={handleFocus}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
-          onBlur={() => {
-            window.setTimeout(() => setOpen(false), 120)
+          onSelect={(event) => {
+            if (event.currentTarget.selectionStart !== event.currentTarget.selectionEnd) setTokenSpan(null)
           }}
+          onBlur={() => setTokenSpan(null)}
         />
+        {actions?.(readSelection)}
 
         {open && suggestions.length > 0 && !disabled && (
           <ul

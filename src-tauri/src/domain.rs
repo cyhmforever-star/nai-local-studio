@@ -154,6 +154,9 @@ pub struct ResolvedPrompt {
 pub struct CharacterPrompt {
     pub prompt: String,
     pub uc: String,
+    /// Authored snapshot, not a reference to a mutable wardrobe item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outfit: Option<Outfit>,
     /// None leaves placement to the model.
     pub position: Option<CharacterPosition>,
     pub enabled: bool,
@@ -293,6 +296,32 @@ pub struct Snippet {
     pub id: String,
     pub name: String,
     pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextPresetKind {
+    Artist,
+    Prompt,
+    Outfit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextPreset {
+    pub id: String,
+    pub kind: TextPresetKind,
+    pub name: String,
+    pub prompt: String,
+    pub negative_prompt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outfit {
+    pub name: String,
+    pub prompt: String,
+    pub negative_prompt: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

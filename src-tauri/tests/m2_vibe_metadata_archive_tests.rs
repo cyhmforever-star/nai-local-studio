@@ -1482,6 +1482,7 @@ fn reverse_import_strips_furry_auto_text_quality_transparent_uc_and_restores_cha
         authored.recipe.characters[0],
         CharacterPrompt {
             prompt: "fox girl, speech bubble \"SECOND\"".into(),
+            outfit: None,
             uc: "hat".into(),
             position: Some(CharacterPosition { x: 0.75, y: 0.8 }),
             enabled: true,
@@ -1491,6 +1492,7 @@ fn reverse_import_strips_furry_auto_text_quality_transparent_uc_and_restores_cha
         authored.recipe.characters[1],
         CharacterPrompt {
             prompt: "cat boy, sign \"FIRST\"".into(),
+            outfit: None,
             uc: "glasses".into(),
             position: Some(CharacterPosition { x: 0.25, y: 0.2 }),
             enabled: true,
@@ -1677,6 +1679,7 @@ fn verbatim_png_archive_sqlite_search_star_missing_file_resilience_and_reindex()
         seed: Some(1001),
         characters: vec![CharacterPrompt {
             prompt: "{Blue Eyes}, 1.5::school uniform::".into(),
+            outfit: None,
             uc: String::new(),
             position: None,
             enabled: true,

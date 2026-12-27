@@ -5,10 +5,15 @@
 
 ## Acceptance Criteria
 - [ ] Left pane dynamically adapts controls to the selected V5 / V4.5 model and Effort Mode (hiding custom UC/CFG rescale on V5 Medium, toggling Outfit & Prefer-Same-Outfit on V5 Precise Reference vs Fidelity on V4.5, suspending Vibes on V5 or when Precise References are active, and managing upload-only Img2Img).
-- [ ] Center pane provides Base & UC prompt editors with bilingual Chinese/English autocomplete dropdown and `Cmd/Ctrl + Up/Down` numeric weight shortcuts, an interactive 2D spatial stage for up to 32 free-positioned V5 characters or 6 5x5-snapped V4.5 characters, live MessagePack denoising preview viewport, and real-time Anlas cost badge + Guardrail confirmation dialog.
-- [ ] Right collapsible drawer switches smoothly between live Generation Queue (progress, `MaybeProcessed` warning state, pause/resume/cancel), Snippets / Character Cards / Wildcards manager, and XY Matrix Sweep configurator + composite sheet viewer.
+- [ ] Center pane provides a live MessagePack denoising preview viewport, real-time Anlas cost badge, Guardrail confirmation dialog and entry to XY Matrix Sweep.
+- [ ] Right inspector switches between the live Generation Queue (progress, `MaybeProcessed` warning state, pause/resume/cancel) and Base & UC editors with bilingual autocomplete, `Cmd/Ctrl + Up/Down` numeric weight shortcuts and a 2D stage for up to 32 free-positioned V5 or 6 grid-snapped V4.5 characters.
 - [ ] Fullscreen Gallery filters Archived Images by tag, model, search text, and star rating, inspects full recipes, restores any image to the workbench in one click, and global drag-and-drop opens selective import for any NovelAI PNG (including stealth metadata) or `.naiv4vibe` / `.naiv4vibebundle`.
 - [ ] Vitest component/logic tests and `pnpm build` pass with zero TypeScript errors.
+
+## 0.4.0 workbench extension
+- [x] Reach all six searchable library categories from the top of the left inspector. Provide keyboard navigation, confirmed deletion, recoverable errors and readable long names.
+- [x] Save selected or full artist text and raw prompt pairs from the editor. Preview destructive replacements. Allow snippet copying without moving the original.
+- [x] Target a specific character for outfit changes and reuse saved card snapshots after the original outfit changes or is deleted. Cover the flows in `src/__tests__/library-workflows.test.tsx`.
 
 ## Out of Scope
 - Raster drawing tools, brush/eraser canvas, inpainting mask editor, and Director Tools / Enhance / Upscale UI.
