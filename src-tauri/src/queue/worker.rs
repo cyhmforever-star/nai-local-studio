@@ -9,7 +9,7 @@ use crate::{
     domain::{GenerationRecipe, ModelId, QueueItem, QueueStatus, ResolvedPrompt},
     gateway::PreviewCallback,
     library::apply_snippets_and_wildcards,
-    protocol::request::prepare_generation_request,
+    protocol::{prompt::flatten_outfit, request::prepare_generation_request},
     studio::StudioCore,
     vibe::encode_or_get_cached_vibe,
     xy::{encode_archival_grid, render_xy_grid},
@@ -480,7 +480,14 @@ fn archive_grid(core: &StudioCore, dir: Option<&Path>, done: SweepContext) -> St
         prompt,
         negative_prompt: done.base_recipe.negative_prompt.clone(),
         seed: done.seed,
-        characters: done.base_recipe.characters.clone(),
+        // A sheet describes the authored base across all cells. Flatten the
+        // snapshots without re-drawing any cell's wildcards or inline choices.
+        characters: done
+            .base_recipe
+            .characters
+            .iter()
+            .map(flatten_outfit)
+            .collect(),
     };
     let output = sweeps::grid_output(db, &done.sweep_id)?;
     let (output, png) = match output.as_ref().map(sweeps::GridOutput::read_png) {

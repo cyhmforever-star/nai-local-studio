@@ -11,8 +11,12 @@ mod worker;
 pub use events::{NoopEventSink, RecordingEventSink, StudioEventSink};
 
 use crate::{
-    domain::{CostEstimate, GenerationRecipe, QueueItem, QueueStatus, XyParameter, XySweepSpec},
+    domain::{
+        CostEstimate, EffortMode, GenerationRecipe, QueueItem, QueueStatus, XyParameter,
+        XySweepSpec,
+    },
     error::{StudioError, StudioResult},
+    protocol::presets::effective_effort,
     studio::StudioCore,
     xy::{expand_xy_sweep_with_library, XyCellPlan},
 };
@@ -158,6 +162,14 @@ pub(crate) fn enqueue_xy_sweep(
     let mut base_recipe = spec.recipe;
     base_recipe.seed = Some(seed);
     base_recipe.n_samples = 1;
+    // Keep the representative effort reproducible after removing the
+    // reference that triggered promotion. Each cell retains its own recipe.
+    let effort = effective_effort(&base_recipe);
+    base_recipe.model = effort.model;
+    if effort.promoted {
+        base_recipe.effort = EffortMode::High;
+        base_recipe.steps = effort.steps;
+    }
     // Queue items own conditioning data; the grid's representative recipe
     // must not retain or export private inputs or learned Vibe vectors.
     base_recipe.img2img = None;

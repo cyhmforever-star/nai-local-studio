@@ -73,6 +73,23 @@ fn default_center(taken: &[CharacterPosition], freeform: bool) -> CharacterPosit
     CharacterPosition { x, y }
 }
 
+/// Wire captions and portable XY metadata share the same join rules. Leave
+/// the editable snapshot in the recipe and keep its name out of both copies.
+pub(crate) fn flatten_outfit(c: &CharacterPrompt) -> CharacterPrompt {
+    let mut prompt = c.prompt.clone();
+    let mut uc = c.uc.clone();
+    if let Some(outfit) = &c.outfit {
+        append_prompt(&mut prompt, &outfit.prompt);
+        append_prompt(&mut uc, &outfit.negative_prompt);
+    }
+    CharacterPrompt {
+        prompt,
+        uc,
+        outfit: None,
+        ..*c
+    }
+}
+
 fn resolve_characters(
     recipe: &GenerationRecipe,
     model: ModelId,
@@ -97,34 +114,24 @@ fn resolve_characters(
             )));
         }
         taken.push(pos);
-        let mut positive = c.prompt.clone();
-        let mut negative = c.uc.clone();
-        if let Some(outfit) = &c.outfit {
-            append_prompt(&mut positive, &outfit.prompt);
-            append_prompt(&mut negative, &outfit.negative_prompt);
-        }
-        let prompt = expand_inline_choices(&positive, rng)
+        let mut character = flatten_outfit(c);
+        character.prompt = expand_inline_choices(&character.prompt, rng)
             .replacen("1girl", "girl", 1)
             .replacen("1boy", "boy", 1);
-        if prompt.is_empty() {
+        if character.prompt.is_empty() {
             warnings.push(format!(
                 "Character {} has an empty prompt and was omitted",
                 i + 1
             ));
             continue;
         }
-        let uc = if model == ModelId::V5FullMedium {
+        character.uc = if model == ModelId::V5FullMedium {
             String::new()
         } else {
-            expand_inline_choices(&negative, rng)
+            expand_inline_choices(&character.uc, rng)
         };
-        chars.push(CharacterPrompt {
-            prompt,
-            uc,
-            outfit: None,
-            position: Some(pos),
-            enabled: true,
-        });
+        character.position = Some(pos);
+        chars.push(character);
     }
     Ok(chars)
 }
@@ -342,10 +349,12 @@ pub(super) fn resolve(
     let base = expand_inline_choices(&recipe.prompt, rng);
     let negative = if plan.model == ModelId::V5FullMedium {
         if !recipe.negative_prompt.is_empty()
-            || recipe
-                .characters
-                .iter()
-                .any(|c| c.enabled && !c.uc.is_empty())
+            || recipe.characters.iter().filter(|c| c.enabled).any(|c| {
+                !c.uc.is_empty()
+                    || c.outfit
+                        .as_ref()
+                        .is_some_and(|o| !o.negative_prompt.is_empty())
+            })
         {
             warnings.push("V5 Full Medium ignores custom negative prompts".into());
         }

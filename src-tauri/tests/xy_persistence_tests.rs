@@ -1,13 +1,16 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{ImageFormat, Rgba, RgbaImage};
 use nai_studio::{
     db::StudioDb,
     domain::{
         AccountState, ArchivedImage, CharacterPosition, CharacterPrompt, CostEstimate,
-        DenoisingFrame, GeneratedArtifact, GenerationRecipe, ModelId, QueueItem, QueueStatus,
-        StudioSettings, VibeItem, XyAxis, XyParameter, XySweepSpec,
+        DenoisingFrame, EffortMode, GeneratedArtifact, GenerationRecipe, ModelId, Outfit,
+        PreciseRefType, PreciseReference, QueueItem, QueueStatus, StudioSettings, VibeItem, XyAxis,
+        XyParameter, XySweepSpec,
     },
     gateway::{FakeNovelAiGateway, GatewayCall},
     metadata::{embed_png_text_chunks, extract_raw_metadata, reverse_import_from_bytes},
+    protocol::compile_generation_request,
     queue::StudioEventSink,
     studio::StudioCore,
     vault::MemoryCredentialVault,
@@ -169,6 +172,25 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
         position: Some(CharacterPosition { x: 0.15, y: 0.85 }),
         enabled: true,
     }];
+    let mut portable = spec.recipe.characters.clone();
+    let dressed = CharacterPrompt {
+        prompt: "silver hair, ".into(),
+        uc: "helmet".into(),
+        outfit: Some(Outfit {
+            name: "fake-private-outfit-name".into(),
+            prompt: "blue coat".into(),
+            negative_prompt: "red scarf".into(),
+        }),
+        position: Some(CharacterPosition { x: 0.65, y: 0.55 }),
+        enabled: true,
+    };
+    portable.push(CharacterPrompt {
+        prompt: "silver hair, blue coat".into(),
+        uc: "helmet, red scarf".into(),
+        outfit: None,
+        ..dressed
+    });
+    spec.recipe.characters.push(dressed);
     spec.recipe.vibes = vec![VibeItem {
         id: "fake-vibe-id".into(),
         name: "test-only inactive Vibe".into(),
@@ -260,7 +282,16 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
         (imported.width, imported.height),
         (recipe.width, recipe.height)
     );
-    assert_eq!(imported.characters, recipe.characters);
+    assert_eq!(imported.characters, portable);
+    // The local editable recipe keeps the independent snapshot. Portable text
+    // must be immediately reusable without duplicating clothing or its UC.
+    assert_eq!(entries[0].recipe.characters, recipe.characters);
+    assert_eq!(entries[0].resolved.characters, portable);
+    assert!(entries[0].tags.contains(&"blue coat".into()));
+    for restored in [&entries[0].recipe, &imported] {
+        let compiled = compile_generation_request(restored).unwrap();
+        assert_eq!(compiled.resolved.characters, portable);
+    }
 
     let (rebuilt, _) = open(&temp.path().join("rebuilt.sqlite"), &archive);
     assert_eq!(rebuilt.reindex_archive().unwrap(), 5);
@@ -269,8 +300,110 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     assert_eq!(entries[0].seed, SEED);
     assert_eq!(entries[0].model, ModelId::V45Full);
     assert!(entries[0].tags.contains(&"xy-grid".into()));
+    assert!(entries[0].tags.contains(&"blue coat".into()));
+    assert_eq!(entries[0].recipe.characters, portable);
+    assert_eq!(entries[0].resolved.characters, portable);
     core.delete_archived_image(&first_cell_id, false).unwrap();
     assert_eq!(core.reindex_archive().unwrap(), 1);
+}
+
+async fn check_medium_grid(reference_enabled: bool) {
+    let temp = TempDir::new().unwrap();
+    let archive = temp.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let (core, gateway) = open(&temp.path().join("studio.sqlite"), &archive);
+    core.refresh_account_state().await.unwrap();
+    fixture(&gateway, &COLORS[..1]);
+    let mut spec = spec();
+    spec.x.values = vec![spec.recipe.scale.to_string()];
+    spec.y = None;
+    spec.recipe.model = if reference_enabled {
+        ModelId::V5FullMedium
+    } else {
+        ModelId::V5Full
+    };
+    spec.recipe.effort = EffortMode::Medium;
+    spec.recipe.steps = 14;
+    let mut png = Cursor::new(Vec::new());
+    RgbaImage::new(64, 64)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let private_image = STANDARD.encode(png.into_inner());
+    spec.recipe.precise_references.push(PreciseReference {
+        image_base64: private_image.clone(),
+        kind: PreciseRefType::Character,
+        strength: 1.0,
+        fidelity: 1.0,
+        prefer_same_outfit: false,
+        enabled: reference_enabled,
+    });
+    let quote = core.estimate_xy_cost(&spec).unwrap();
+    assert_eq!(quote.total_anlas, if reference_enabled { 5 } else { 0 });
+    let queued = core
+        .enqueue_xy_sweep(spec.clone(), quote.allow_paid_spend_token)
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    assert_eq!(queued[0].recipe, spec.recipe);
+    assert_sent(&gateway, 1);
+    let request = gateway
+        .calls()
+        .into_iter()
+        .find_map(|call| match call {
+            GatewayCall::GenerateImage { request, .. } => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    let (model, steps) = if reference_enabled {
+        (ModelId::V5Full, 28)
+    } else {
+        (ModelId::V5FullMedium, 14)
+    };
+    assert_eq!(request["model"], model.as_str());
+    assert_eq!(request["parameters"]["steps"], steps);
+    let sheet = grid(&core).pop().unwrap();
+    let png = fs::read(&sheet.path).unwrap();
+    let fields = extract_raw_metadata(&png).unwrap();
+    assert!(fields
+        .values()
+        .all(|v| !v.contains(&private_image) && !v.contains("director_reference")));
+    let imported = reverse_import_from_bytes(&png, true).unwrap().recipe;
+    for recipe in [sheet.recipe, imported] {
+        assert!(recipe.precise_references.is_empty());
+        let restored = compile_generation_request(&recipe).unwrap();
+        assert_eq!(restored.effective_model, model);
+        assert_eq!(restored.request["parameters"]["steps"], steps);
+    }
+    assert_eq!(sheet.model, model);
+}
+
+#[tokio::test]
+async fn xy_reimport_keeps_medium_when_selected_as_effort() {
+    check_medium_grid(false).await;
+}
+
+#[tokio::test]
+async fn xy_reimport_keeps_promoted_high_without_its_private_reference() {
+    check_medium_grid(true).await;
+}
+
+#[tokio::test]
+async fn xy_validates_the_cells_after_applying_the_steps_axis() {
+    let temp = TempDir::new().unwrap();
+    let (core, gateway) = open(&temp.path().join("studio.sqlite"), temp.path());
+    core.refresh_account_state().await.unwrap();
+    core.pause_queue().unwrap();
+    let mut spec = spec();
+    spec.recipe.steps = 0;
+    assert!(compile_generation_request(&spec.recipe).is_err());
+    let items = core.enqueue_xy_sweep(spec, None).unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.recipe.steps)
+            .collect::<Vec<_>>(),
+        [20, 20, 23, 23]
+    );
+    assert_sent(&gateway, 0);
 }
 
 #[tokio::test]

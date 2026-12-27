@@ -2,10 +2,12 @@ use nai_studio::{
     db::StudioDb,
     domain::{
         CharacterCard, CharacterPosition, CharacterPrompt, EffortMode, GenerationRecipe, ModelId,
-        Outfit, Snippet, TextPreset, TextPresetKind, Wildcard,
+        Outfit, PreciseRefType, PreciseReference, QualityTags, Snippet, TextPreset, TextPresetKind,
+        Wildcard,
     },
     gateway::FakeNovelAiGateway,
     library::{apply_snippets_and_wildcards, upsert_snippet, upsert_wildcard},
+    metadata::{embed_png_text_chunks, reverse_import_from_bytes},
     protocol::compile_generation_request,
     vault::MemoryCredentialVault,
     StudioCore, StudioError,
@@ -22,6 +24,14 @@ fn studio(db: StudioDb, gateway: &Arc<FakeNovelAiGateway>) -> StudioCore {
         gateway.clone(),
     )
     .unwrap()
+}
+
+fn sample_png() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(64, 64)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
 }
 
 fn preset(kind: TextPresetKind) -> TextPreset {
@@ -206,6 +216,34 @@ fn future_schema_is_rejected_before_touching_any_tables() {
 }
 
 #[test]
+fn mounted_snippets_keep_recipe_order_through_request_assembly() {
+    let db = StudioDb::in_memory().unwrap();
+    for id in ["A", "B"] {
+        upsert_snippet(
+            &db,
+            &Snippet {
+                id: id.into(),
+                name: id.into(),
+                text: format!("text {id}"),
+            },
+        )
+        .unwrap();
+    }
+    let recipe = GenerationRecipe {
+        prompt: "base".into(),
+        snippet_ids: vec!["B".into(), "A".into()],
+        quality_tags: QualityTags::None,
+        ..Default::default()
+    };
+    let expanded =
+        apply_snippets_and_wildcards(&db, &recipe, &mut StdRng::seed_from_u64(1)).unwrap();
+    assert_eq!(expanded.prompt, "base, text B, text A");
+    assert!(expanded.snippet_ids.is_empty());
+    let compiled = compile_generation_request(&expanded).unwrap();
+    assert_eq!(compiled.request["input"], "base, text B, text A");
+}
+
+#[test]
 fn wardrobe_is_a_per_character_snapshot_and_composes_once_before_wire_encoding() {
     let db = StudioDb::in_memory().unwrap();
     upsert_wildcard(
@@ -269,6 +307,23 @@ fn wardrobe_is_a_per_character_snapshot_and_composes_once_before_wire_encoding()
         assert!(wire.contains("blue coat"));
         assert!(!wire.contains("未发往服务的搭配名"));
         assert!(!wire.contains("__coat__"));
+        let png = embed_png_text_chunks(
+            &sample_png(),
+            &[
+                ("Source", compiled.effective_model.as_str()),
+                ("Comment", &compiled.request["parameters"].to_string()),
+            ],
+        )
+        .unwrap();
+        let restored = reverse_import_from_bytes(&png, false).unwrap().recipe;
+        assert_eq!(restored.characters, *chars);
+        assert_eq!(
+            compile_generation_request(&restored)
+                .unwrap()
+                .resolved
+                .characters,
+            *chars
+        );
         assert_eq!(recipe.characters[0], first);
         assert_eq!(recipe.characters[1], second);
     }
@@ -280,6 +335,126 @@ fn wardrobe_is_a_per_character_snapshot_and_composes_once_before_wire_encoding()
     let compiled = compile_generation_request(&recipe).unwrap();
     assert_eq!(compiled.resolved.characters.len(), 1);
     assert!(!compiled.request.to_string().contains("__coat__"));
+}
+
+fn medium_with_outfit(negative: &str) -> GenerationRecipe {
+    GenerationRecipe {
+        model: ModelId::V5Full,
+        effort: EffortMode::Medium,
+        characters: vec![CharacterPrompt {
+            prompt: "silver hair".into(),
+            uc: String::new(),
+            position: None,
+            enabled: true,
+            outfit: Some(Outfit {
+                name: "local wardrobe name".into(),
+                prompt: "coat".into(),
+                negative_prompt: negative.into(),
+            }),
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn medium_skips_oversized_inactive_negative_wildcards_but_high_keeps_the_limit() {
+    let db = StudioDb::in_memory().unwrap();
+    // Short authored text, over 1 MiB after nested expansion.
+    for (name, value) in [
+        ("large", "__leaf__".repeat(256)),
+        ("leaf", "x".repeat(4096)),
+    ] {
+        upsert_wildcard(
+            &db,
+            &Wildcard {
+                id: name.into(),
+                name: name.into(),
+                entries: vec![value],
+            },
+        )
+        .unwrap();
+    }
+    let mut rng = StdRng::seed_from_u64(1);
+    let mut recipe = medium_with_outfit("__large__");
+    for (model, effort) in [
+        (ModelId::V5Full, EffortMode::Medium),
+        (ModelId::V5FullMedium, EffortMode::High),
+    ] {
+        recipe.model = model;
+        recipe.effort = effort;
+        let expanded = apply_snippets_and_wildcards(&db, &recipe, &mut rng).unwrap();
+        assert_eq!(expanded, recipe);
+        let compiled = compile_generation_request(&expanded).unwrap();
+        assert_eq!(compiled.effective_model, ModelId::V5FullMedium);
+        assert_eq!(compiled.resolved.characters[0].prompt, "silver hair, coat");
+        assert!(!compiled.request.to_string().contains("__large__"));
+    }
+    recipe.negative_prompt = "__large__".into();
+    recipe.characters[0].uc = "__large__".into();
+    assert_eq!(
+        apply_snippets_and_wildcards(&db, &recipe, &mut rng).unwrap(),
+        recipe
+    );
+    recipe.negative_prompt.clear();
+    recipe.characters[0].uc.clear();
+    recipe.model = ModelId::V5Full;
+    recipe.effort = EffortMode::High;
+    assert!(matches!(
+        apply_snippets_and_wildcards(&db, &recipe, &mut rng),
+        Err(StudioError::Validation(message)) if message.contains("Wildcard expansion too large")
+    ));
+}
+
+#[test]
+fn medium_warns_for_enabled_outfit_only_uc_and_restores_it_on_reference_promotion() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let db = StudioDb::in_memory().unwrap();
+    upsert_wildcard(
+        &db,
+        &Wildcard {
+            id: "excluded".into(),
+            name: "excluded".into(),
+            entries: vec!["red scarf".into()],
+        },
+    )
+    .unwrap();
+    let mut recipe = medium_with_outfit("__excluded__");
+    recipe.precise_references.push(PreciseReference {
+        image_base64: STANDARD.encode(sample_png()),
+        kind: PreciseRefType::Character,
+        strength: 1.0,
+        fidelity: 1.0,
+        prefer_same_outfit: false,
+        enabled: false,
+    });
+    let compile = |recipe: &GenerationRecipe| {
+        let expanded =
+            apply_snippets_and_wildcards(&db, recipe, &mut StdRng::seed_from_u64(1)).unwrap();
+        compile_generation_request(&expanded).unwrap()
+    };
+    let ignored = |warnings: &[String]| {
+        warnings
+            .iter()
+            .any(|w| w.contains("ignores custom negative"))
+    };
+    let medium = compile(&recipe);
+    assert!(ignored(&medium.warnings));
+    assert_eq!(
+        medium.request["parameters"]["characterPrompts"][0]["uc"],
+        ""
+    );
+    recipe.characters[0].enabled = false;
+    assert!(!ignored(&compile(&recipe).warnings));
+    recipe.characters[0].enabled = true;
+    recipe.precise_references[0].enabled = true;
+    let high = compile(&recipe);
+    assert_eq!(high.effective_model, ModelId::V5Full);
+    assert!(!ignored(&high.warnings));
+    assert_eq!(
+        high.request["parameters"]["characterPrompts"][0]["uc"],
+        "red scarf"
+    );
+    assert!(!high.request.to_string().contains("local wardrobe name"));
 }
 
 #[test]

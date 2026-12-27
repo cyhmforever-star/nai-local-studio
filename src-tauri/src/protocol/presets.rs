@@ -96,6 +96,40 @@ pub fn uc_preset_text(model: ModelId, preset: UcPreset) -> &'static str {
     }
 }
 
+/// The grid's base settings may only be valid after applying an axis. Share
+/// effort resolution with wildcard expansion and pricing without validating
+/// unrelated settings or preparing any private images.
+pub(crate) struct EffectiveEffort {
+    pub model: ModelId,
+    pub promoted: bool,
+    pub steps: u32,
+}
+
+pub(crate) fn effective_effort(r: &GenerationRecipe) -> EffectiveEffort {
+    let requested_medium = r.model == ModelId::V5FullMedium
+        || (r.model == ModelId::V5Full && r.effort == EffortMode::Medium);
+    let promoted = requested_medium && r.precise_references.iter().any(|v| v.enabled);
+    let model = if promoted {
+        ModelId::V5Full
+    } else if requested_medium {
+        ModelId::V5FullMedium
+    } else {
+        r.model
+    };
+    let steps = if model == ModelId::V5FullMedium {
+        14
+    } else if promoted && r.steps == 14 {
+        28
+    } else {
+        r.steps
+    };
+    EffectiveEffort {
+        model,
+        promoted,
+        steps,
+    }
+}
+
 /// All decisions which affect the price or which conditioning sources are sent
 /// are made once here, before drawing a seed or doing any image work.
 pub(crate) struct GenerationPlan<'a> {
@@ -116,24 +150,12 @@ impl<'a> GenerationPlan<'a> {
     pub fn new(r: &'a GenerationRecipe) -> StudioResult<Self> {
         let (width, height) = validate_dimensions_and_samples(r.width, r.height, r.n_samples)?;
         let references: Vec<_> = r.precise_references.iter().filter(|v| v.enabled).collect();
-        let requested_medium = r.model == ModelId::V5FullMedium
-            || (r.model == ModelId::V5Full && r.effort == EffortMode::Medium);
-        let promoted = requested_medium && !references.is_empty();
-        let model = if promoted {
-            ModelId::V5Full
-        } else if requested_medium {
-            ModelId::V5FullMedium
-        } else {
-            r.model
-        };
+        let EffectiveEffort {
+            model,
+            promoted,
+            steps,
+        } = effective_effort(r);
         let medium = model == ModelId::V5FullMedium;
-        let steps = if medium {
-            14
-        } else if promoted && r.steps == 14 {
-            28
-        } else {
-            r.steps
-        };
         let sampler = match r.sampler.as_str() {
             _ if medium => EULER_A,
             "ddim" | "ddim_v3" => EULER_A,

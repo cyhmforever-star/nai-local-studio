@@ -1,8 +1,9 @@
 use super::{append_prompt, list_wildcards};
 use crate::{
     db::StudioDb,
-    domain::GenerationRecipe,
+    domain::{GenerationRecipe, ModelId},
     error::{StudioError, StudioResult},
+    protocol::presets::effective_effort,
 };
 use rand::{seq::SliceRandom, Rng};
 use regex::Regex;
@@ -63,14 +64,23 @@ pub fn apply_snippets_and_wildcards(
         *field = output;
         Ok(())
     };
+    // Suspended negative fields must not consume a draw or the expansion
+    // budget. Keep their text intact for the protocol's ignored-UC warning.
+    let use_uc = effective_effort(recipe).model != ModelId::V5FullMedium;
     expand(&mut result.prompt)?;
-    expand(&mut result.negative_prompt)?;
+    if use_uc {
+        expand(&mut result.negative_prompt)?;
+    }
     for character in result.characters.iter_mut().filter(|c| c.enabled) {
         expand(&mut character.prompt)?;
-        expand(&mut character.uc)?;
+        if use_uc {
+            expand(&mut character.uc)?;
+        }
         if let Some(outfit) = &mut character.outfit {
             expand(&mut outfit.prompt)?;
-            expand(&mut outfit.negative_prompt)?;
+            if use_uc {
+                expand(&mut outfit.negative_prompt)?;
+            }
         }
     }
     Ok(result)
