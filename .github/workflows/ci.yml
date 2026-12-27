@@ -21,9 +21,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - macos-15
-          - windows-2025
+        # A release candidate can request local macOS verification. The release gate
+        # independently checks the status of that exact commit before accepting a tag.
+        os: >-
+          ${{ fromJSON(github.repository == 'cyhmforever-star/nai-local-studio' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          startsWith(github.event.head_commit.message, 'release(local-macos): ') &&
+          '["windows-2025"]' || '["macos-15","windows-2025"]') }}
 
     env:
       CARGO_TERM_COLOR: always

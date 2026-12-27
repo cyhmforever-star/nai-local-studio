@@ -10,10 +10,12 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 
@@ -37,6 +39,9 @@ UPDATES = {"darwin-aarch64": APP, "windows-x86_64": NSIS, "windows-x86_64-msi": 
 LATEST = "latest.json"
 SUMS = "SHA256SUMS"
 ASSETS = sorted([DMG, *UPDATES.values(), *(name + ".sig" for name in UPDATES.values()), LATEST])
+LOCAL_PREFIX = "release(local-macos): "
+LOCAL_CONTEXT = "NAI Local Studio / macOS arm64"
+LOCAL_DESCRIPTION = "Local macOS tests and signed packages OK, SHA256 "
 
 
 class ReleaseError(Exception):
@@ -49,6 +54,19 @@ class Release:
     pubkey: str
     notes: str
     pub_date: str
+
+
+@dataclass(frozen=True)
+class Verification:
+    completed: datetime
+    macos_digest: str | None = None
+
+
+@dataclass(frozen=True)
+class LocalPublication:
+    run_id: str
+    tag_oid: str
+    tagged_at: datetime
 
 
 def git(*args, allow_no_match=False, stdin=None):
@@ -334,6 +352,13 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def macos_digest(commit, digests):
+    # Bind the unsigned DMG as well as the version-signed updater and its signature.
+    files = {name: digests[name] for name in (DMG, APP, APP + ".sig")}
+    payload = json.dumps({"commit": commit, "files": files}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
 def manifest(digests):
     return "".join(f"{digests[name]}  {name}\n" for name in ASSETS).encode("ascii")
 
@@ -404,9 +429,10 @@ def actions_time(value):
     raise ReleaseError("Missing or invalid GitHub timestamp")
 
 
-def release_created_at(commit):
+def release_created_at(commit, run_id=None):
     # Re-runs keep the same run ID and created_at, unlike run_started_at or updated_at.
-    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if run_id is None:
+        run_id = os.environ.get("GITHUB_RUN_ID", "")
     if not re.fullmatch(r"[1-9][0-9]{0,19}", run_id):
         raise ReleaseError("Missing or invalid GITHUB_RUN_ID")
     run = api(f"actions/runs/{run_id}")
@@ -417,7 +443,7 @@ def release_created_at(commit):
     return actions_time(run.get("created_at"))
 
 
-def require_green_main(commit, cutoff):
+def require_official_main(commit):
     if not SHA.fullmatch(commit):
         raise ReleaseError("Invalid release commit")
     repo = api()
@@ -426,6 +452,28 @@ def require_green_main(commit, cutoff):
     main = api("git/ref/heads/main")["object"]
     if main["type"] != "commit" or main["sha"] != commit:
         raise ReleaseError("Push main separately and wait for CI on this exact commit before tagging")
+
+
+def local_status(commit):
+    # Read newest first. A pending or failed replacement must supersede any
+    # previous success. Only the official owner's authenticated status counts.
+    statuses = api(f"commits/{commit}/statuses?per_page=100")
+    if not isinstance(statuses, list) or any(not isinstance(s, dict) or not isinstance(s.get("context"), str)
+                                            for s in statuses):
+        raise ReleaseError("Invalid GitHub commit status response")
+    status = next((s for s in statuses if s["context"].lower() == LOCAL_CONTEXT.lower()), {})
+    description = status.get("description")
+    creator = status.get("creator")
+    if (status.get("context") != LOCAL_CONTEXT or status.get("state") != "success"
+            or not isinstance(creator, dict) or creator.get("login") != REPO.split("/")[0]
+            or not isinstance(description, str)
+            or not re.fullmatch(re.escape(LOCAL_DESCRIPTION) + r"[0-9a-f]{64}", description)):
+        raise ReleaseError("Missing or invalid owner-verified local macOS acceptance for this commit")
+    return Verification(actions_time(status.get("created_at")), description[len(LOCAL_DESCRIPTION):])
+
+
+def require_green_main(commit, cutoff):
+    require_official_main(commit)
     runs = api(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={commit}&per_page=1")["workflow_runs"]
     if len(runs) != 1:
         raise ReleaseError("Missing CI run for main")
@@ -437,14 +485,22 @@ def require_green_main(commit, cutoff):
     response = api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
     jobs = response["jobs"]
     expected = {"Verify (macos-15)", "Verify (windows-2025)"}
+    head = run.get("head_commit") or {}
+    local = (isinstance(head, dict) and head.get("id") == commit
+             and str(head.get("message", "")).startswith(LOCAL_PREFIX))
+    if local:
+        expected.remove("Verify (macos-15)")
     if (response["total_count"] != len(jobs) or len(jobs) != len(expected) or {job["name"] for job in jobs} != expected
             or any(job["head_sha"] != commit or job["status"] != "completed" or job["conclusion"] != "success"
                    for job in jobs)):
-        raise ReleaseError("Both macOS and Windows CI jobs must have succeeded")
+        raise ReleaseError("Expected successful CI jobs for every hosted platform")
     completed = max(actions_time(job.get("completed_at")) for job in jobs)
+    acceptance = local_status(commit) if local else None
+    if acceptance:
+        completed = max(completed, acceptance.completed)
     if completed >= cutoff.replace(microsecond=0):
-        raise ReleaseError("Both CI jobs must finish strictly before tagging and the original release run")
-    return completed
+        raise ReleaseError("Both platforms must pass strictly before tagging and the original release run")
+    return Verification(completed, acceptance.macos_digest if acceptance else None)
 
 
 def matching_releases(tag):
@@ -472,9 +528,9 @@ def require_unreleased(tag):
         raise ReleaseError("Release or draft already exists; refusing to overwrite it")
 
 
-def authorize(commit, tag, oid, tagged_at=None):
+def authorize(commit, tag, oid, tagged_at=None, *, run_id=None):
     require_unreleased(tag)
-    created = release_created_at(commit)
+    created = release_created_at(commit, run_id)
     require_tag_ref(tag, oid)
     annotation = api(f"git/tags/{oid}")
     target = annotation["object"]
@@ -487,11 +543,87 @@ def authorize(commit, tag, oid, tagged_at=None):
         raise ReleaseError("GitHub tagger date does not match the scanned tag")
     # A tagger can set their clock, but cannot backdate a successful CI job on GitHub.
     cutoff = min(created, timestamp)
-    require_green_main(commit, cutoff)
-    return cutoff
+    checks = require_green_main(commit, cutoff)
+    return cutoff, checks.macos_digest
 
 
-def publish(repo, tag, commit, directory):
+def local_source(commit):
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        raise ReleaseError("Local macOS acceptance requires native Apple Silicon")
+    if (not SHA.fullmatch(commit) or checked_out_commit() != commit
+            or git("status", "--porcelain", "--untracked-files=no").stdout
+            or not git("show", "-s", "--format=%B", commit).stdout.startswith(LOCAL_PREFIX.encode())):
+        raise ReleaseError("Expected a clean, explicitly marked local macOS release commit")
+    check_sensitive(commit)
+    version, _ = committed_config(commit)
+    return committed_release(commit, "v" + version)
+
+
+def macos_receipt(commit, directory, info, *, create=False):
+    safe_path(directory)
+    macos = directory / "macos"
+    names = sources("macos-arm64", info.version, True).values()
+    require_files(macos, names)
+    verify_packages(macos, info.version, info.pubkey, "macos-arm64")
+    digest = macos_digest(commit, {name: sha256(macos / name) for name in names})
+    data = {"commit": commit, "version": info.version, "sha256": digest}
+    encoded = (json.dumps(data, sort_keys=True) + "\n").encode("ascii")
+    receipt = directory / "receipt.json"
+    if create:
+        with receipt.open("xb") as output:
+            output.write(encoded)
+    require_asset(receipt)
+    if receipt.stat().st_size != len(encoded) or receipt.read_bytes() != encoded:
+        raise ReleaseError("Local macOS receipt does not match this commit and these installers")
+    return digest
+
+
+def stage_local_macos(commit, bundle, destination):
+    info = local_source(commit)
+    safe_path(destination)
+    destination.mkdir(mode=0o700)
+    stage("macos-arm64", bundle, destination / "macos", info.version, signed=True)
+    return macos_receipt(commit, destination, info, create=True)
+
+
+def attest_local_macos(commit, directory):
+    info = local_source(commit)
+    digest = macos_receipt(commit, directory, info)
+    tag = "v" + info.version
+    if gh("api", "user", "--jq", ".login").strip() != REPO.split("/")[0]:
+        raise ReleaseError("Only the repository owner can attest local macOS acceptance")
+    require_official_main(commit)
+    require_unreleased(tag)
+    refs = api(f"git/matching-refs/tags/{tag}")
+    if (local_tag(commit, tag, optional=True)[0] or not isinstance(refs, list)
+            or any(ref["ref"] == f"refs/tags/{tag}" for ref in refs)):
+        raise ReleaseError("Local acceptance must precede both local and remote tags")
+    api(f"statuses/{commit}", "-X", "POST", "-f", "state=success", "-f", f"context={LOCAL_CONTEXT}",
+        "-f", f"description={LOCAL_DESCRIPTION}{digest}")
+    if local_status(commit).macos_digest != digest:
+        raise ReleaseError("GitHub did not confirm the local macOS acceptance")
+    return digest
+
+
+def publish_local_macos(commit, tag, directory, run_id):
+    from windows_artifact import stage_windows
+
+    info = local_source(commit)
+    if tag_version(tag) != info.version:
+        raise ReleaseError("Tag does not match the local release")
+    digest = macos_receipt(commit, directory, info)
+    oid, tagged_at = local_tag(commit, tag)
+    _, accepted = authorize(commit, tag, oid, tagged_at, run_id=run_id)
+    if accepted != digest:
+        raise ReleaseError("Local macOS receipt differs from the accepted build")
+    with tempfile.TemporaryDirectory(prefix="nai-publish-") as temp:
+        root = Path(temp).resolve()
+        stage_windows(sys.modules[__name__], run_id, commit, tag, root / "windows")
+        assemble(directory / "macos", root / "windows", root / "combined", info)
+        publish(REPO, tag, commit, root / "combined", local=LocalPublication(run_id, oid, tagged_at))
+
+
+def publish(repo, tag, commit, directory, *, local=None):
     tag_version(tag)
     if repo != REPO or not SHA.fullmatch(commit):
         raise ReleaseError("Invalid GitHub repository or source commit")
@@ -505,8 +637,11 @@ def publish(repo, tag, commit, directory):
     # and require canonical bytes (also rejects duplicate keys and unknown fields).
     if (directory / LATEST).read_bytes() != verified_latest(directory, release):
         raise ReleaseError("Unexpected latest.json; refusing to upload")
-    oid = os.environ.get("RELEASE_TAG_OID", "")
-    cutoff = authorize(commit, tag, oid)
+    oid = local.tag_oid if local else os.environ.get("RELEASE_TAG_OID", "")
+    cutoff, accepted = authorize(commit, tag, oid, local.tagged_at if local else None,
+                                 run_id=local.run_id if local else None)
+    if accepted != (macos_digest(commit, digests) if local else None):
+        raise ReleaseError("Release path or macOS package hashes differ from the accepted build")
     expected = {(name, (directory / name).stat().st_size, f"sha256:{digests[name]}", "uploaded") for name in names}
     # Failed uploads intentionally leave a draft for inspection. Never use --clobber.
     url = gh("release", "create", tag, "--repo", repo, "--verify-tag", "--draft", "--target", commit,
@@ -514,7 +649,8 @@ def publish(repo, tag, commit, directory):
              *(str((directory / name).resolve()) for name in names), stdin=release.notes).strip()
     # Uploads may be slow. Recheck the live sources against the same immutable cutoff,
     # then fetch the exact draft as the last read before promotion by numeric ID.
-    require_green_main(commit, cutoff)
+    if require_green_main(commit, cutoff).macos_digest != accepted:
+        raise ReleaseError("Platform acceptance changed during upload")
     require_tag_ref(tag, oid)
     drafts = matching_releases(tag)
     if (len(drafts) != 1 or drafts[0]["draft"] is not True or drafts[0]["html_url"] != url
@@ -561,6 +697,15 @@ def main():
     for field in ("macos", "windows", "destination"):
         collect.add_argument(field, type=Path)
     tasks.add_parser("publish").add_argument("directory", type=Path)
+    local = tasks.add_parser("stage-local-macos")
+    local.add_argument("commit")
+    local.add_argument("bundle", type=Path)
+    local.add_argument("destination", type=Path)
+    tasks.add_parser("attest-local-macos").add_argument("directory", type=Path)
+    final = tasks.add_parser("publish-local-macos")
+    final.add_argument("tag")
+    final.add_argument("directory", type=Path)
+    final.add_argument("run_id")
     args = parser.parse_args()
 
     if args.task == "preflight":
@@ -574,15 +719,21 @@ def main():
                 sys.stdout.write(oid)  # No CRLF in Git Bash command substitution.
     elif args.task == "pretag":
         require_unreleased(args.tag)
-        completed = require_green_main(args.commit, datetime.now(UTC))
+        completed = require_green_main(args.commit, datetime.now(UTC)).completed
         sys.stdout.write(completed.isoformat().replace("+00:00", "Z"))
     elif args.task == "verify-tag":
         oid, tagged_at = local_tag(args.commit, args.tag)
         if args.previous_oid and oid != args.previous_oid:
             raise ReleaseError("Local tag changed during preflight")
         if actions_time(args.completed_at) >= tagged_at:
-            raise ReleaseError("Both CI jobs must finish strictly before the local tagger date")
+            raise ReleaseError("Both platforms must pass strictly before the local tagger date")
         sys.stdout.write(oid)
+    elif args.task == "stage-local-macos":
+        print(stage_local_macos(args.commit, args.bundle, args.destination))
+    elif args.task == "attest-local-macos":
+        print(attest_local_macos(checked_out_commit(), args.directory))
+    elif args.task == "publish-local-macos":
+        publish_local_macos(checked_out_commit(), args.tag, args.directory, args.run_id)
     else:
         commit = checked_out_commit()
         if args.task in ("check", "stage"):
@@ -600,7 +751,10 @@ def main():
             check_sensitive(commit)
             committed_release(commit, tag)
             oid, tagged_at = local_tag(commit, tag)
-            authorize(commit, tag, oid, tagged_at)
+            _, digest = authorize(commit, tag, oid, tagged_at)
+            if output := os.environ.get("GITHUB_OUTPUT"):
+                with open(output, "a", encoding="utf-8") as out:
+                    out.write("local_macos=" + ("true" if digest else "false") + "\n")
             print(oid)
         elif args.task == "assemble":
             assemble(args.macos, args.windows, args.destination, committed_release(commit, tag))

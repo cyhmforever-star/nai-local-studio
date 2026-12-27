@@ -2,9 +2,9 @@
 
 ## 0.4.0 — creative library and workbench
 
-### Local results — 2026-12-27, macOS arm64
+### Local results — 2026-12-27 UTC, macOS arm64
 
-**304 offline tests passed.** This counts 132 default Rust tests, 1 opt-in Rust test, 114 Vitest tests in 8 files and 57 release tests. The default Rust run skips the opt-in case. Browser scenarios, repeated runs and package checks are additional.
+**327 offline tests passed.** This counts 132 default Rust tests, 1 opt-in Rust test, 114 Vitest tests in 8 files and 80 release tests. The default Rust run skips the opt-in case. Browser scenarios, repeated runs and package checks are additional.
 
 | Area | What passed |
 | --- | --- |
@@ -15,6 +15,7 @@
 | macOS WebKit | A nonpersistent WKWebView loaded the production frontend from loopback in preview mode at both sizes. Selection, confirmed prompt replacement, dressing a character, saving a card, deleting the source outfit, simulated generation, gallery inspection and restoration passed. |
 | Update UI | Both browsers blocked installation on an unknown or busy queue, handled a missed completion event via manual refresh, allowed a delayed queue retry, and displayed scrollable notes and progress with or without a total. Update commands were mocked. |
 | Build and packaging | TypeScript, Vite, Rust formatting, locked offline Clippy with warnings denied, release consistency and shell syntax passed. Tauri CLI 2.13.1 built the local 0.4.0 arm64 app and DMG with updater artifacts disabled. Read-only DMG verification, bundle identity, version, system-only linkage and strict resource seal verification passed. |
+| Local macOS release | Tests covered the marked main commit, owner status, strict pre-tag timestamps, a separate signing process, Windows artifact and ZIP validation, and checks before and after draft upload. Mocked DMGs with a missing app executable, wrong version, identifier, executable name or architecture all failed under macOS Bash 3.2. Four Apple Silicon preparation cases run only on native arm64 macOS. |
 
 These checks used synthetic inputs, temporary storage and a fake gateway. They spent **0 Anlas** and did not open a user database, access a NovelAI account, launch an installed copy or run a Windows installer. The local DMG uses ad hoc signing. Public updater signatures and platform code signing are separate checks.
 
@@ -25,7 +26,7 @@ Use the [offline commands below](#reproduce-from-the-repository-root). Run them 
 1. In browser preview, save a selection containing weights and line breaks. Copy a snippet to an artist string and check that the source remains. Save both raw prompt fields in Medium, switch to High, cancel a replacement, then confirm it. Check that Seed and mounted snippets stay unchanged.
 2. Give the second of two characters an outfit. Save a card without references, change and delete the source, then restore the card. Check the snapshot and remove it. The original character text and independent negative prompt must remain.
 3. In a temporary or simulated archive, verify the character and clothing fields separately in the gallery. Restore a recipe while another read is pending. Toggle only Seed after a selective import and verify subsequent text edits survive.
-4. Before upgrading existing data, follow the [backup instructions](README.md#upgrade). For a release, verify both native CI jobs on the exact main commit before creating its annotated tag. Follow the [update acceptance checklist](#update-acceptance-checklist) for the public assets.
+4. Before upgrading existing data, follow the [backup instructions](README.md#upgrade). Verify both platforms on the exact main commit before creating its annotated tag. Use the two hosted jobs by default. For a marked local macOS release, follow the [maintainer instructions](README.md#在-apple-silicon-本机验收-macos使用-github-构建-windows) and confirm the owner status and Windows CI. Follow the [update acceptance checklist](#update-acceptance-checklist) for the public assets.
 
 ---
 

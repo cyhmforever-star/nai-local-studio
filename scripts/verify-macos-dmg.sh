@@ -20,11 +20,12 @@ mounted=1
 app="$mount/NAI Local Studio.app"
 plist="$app/Contents/Info.plist"
 exe="$app/Contents/MacOS/nai-desktop-studio"
-[[ -d "$app" && ! -L "$app" && -f "$exe" && ! -L "$exe" ]]
+# macOS Bash 3.2 does not apply errexit to a bare [[ ... ]] condition.
+[[ -d "$app" && ! -L "$app" && -f "$exe" && ! -L "$exe" ]] || exit 1
 plutil -lint "$plist"
-[[ $(plutil -extract CFBundleIdentifier raw -o - "$plist") == com.cyhm.nai-desktop-studio ]]
-[[ $(plutil -extract CFBundleShortVersionString raw -o - "$plist") == "$version" ]]
-[[ $(plutil -extract CFBundleExecutable raw -o - "$plist") == nai-desktop-studio ]]
-[[ $(lipo -archs "$exe") == arm64 ]]
+[[ $(plutil -extract CFBundleIdentifier raw -o - "$plist") == com.cyhm.nai-desktop-studio ]] || exit 1
+[[ $(plutil -extract CFBundleShortVersionString raw -o - "$plist") == "$version" ]] || exit 1
+[[ $(plutil -extract CFBundleExecutable raw -o - "$plist") == nai-desktop-studio ]] || exit 1
+[[ $(lipo -archs "$exe") == arm64 ]] || exit 1
 codesign --verify --deep --strict --verbose=2 "$app"
 echo "Verified NAI Local Studio $version (macOS arm64) and its resource seal."

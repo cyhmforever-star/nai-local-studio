@@ -20,10 +20,12 @@ jobs:
     permissions:
       actions: read
       contents: read
+      statuses: read
     outputs:
       verified: ${{ steps.gate.outputs.verified }}
       version: ${{ steps.gate.outputs.version }}
       tag_oid: ${{ steps.gate.outputs.tag_oid }}
+      local_macos: ${{ steps.gate.outputs.local_macos }}
     steps:
       - name: Manual runs only produce ordinary installers, even on tags
         if: github.event_name == 'workflow_dispatch'
@@ -44,7 +46,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Require the exact main SHA and both successful push CI jobs
+      - name: Require the exact main SHA and successful verification on both platforms
         id: gate
         if: github.event_name == 'push'
         env:
@@ -65,17 +67,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: windows-x64
-            os: windows-2025
-            target: x86_64-pc-windows-msvc
-            bundles: nsis,msi
-            artifact_name: nai-local-studio-windows-x64-installers
-          - label: macos-arm64
-            os: macos-15
-            target: aarch64-apple-darwin
-            bundles: app,dmg
-            artifact_name: nai-local-studio-macos-arm64-bundle
+        # Select complete rows so that matrix.include cannot add an excluded runner back.
+        include: >-
+          ${{ fromJSON(format(
+          github.event_name == 'push' && needs.authorize.outputs.verified == 'true' &&
+          needs.authorize.outputs.local_macos == 'true' && '[{0}]' || '[{0},{1}]',
+          '{"label":"windows-x64","os":"windows-2025","target":"x86_64-pc-windows-msvc",
+          "bundles":"nsis,msi","artifact_name":"nai-local-studio-windows-x64-installers"}',
+          '{"label":"macos-arm64","os":"macos-15","target":"aarch64-apple-darwin",
+          "bundles":"app,dmg","artifact_name":"nai-local-studio-macos-arm64-bundle"}'
+          )) }}
 
     env:
       CI: 'true'
@@ -250,13 +251,17 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [authorize, bundle]
+    # Local macOS releases combine the verified Windows artifacts with the local
+    # package and invoke the same draft checks outside Actions.
     if: >-
       github.repository == 'cyhmforever-star/nai-local-studio' && github.event_name == 'push' &&
-      github.ref_type == 'tag' && needs.authorize.outputs.verified == 'true'
+      github.ref_type == 'tag' && needs.authorize.outputs.verified == 'true' &&
+      needs.authorize.outputs.local_macos == 'false'
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: write
+      statuses: read
     concurrency:
       group: release-publish
       cancel-in-progress: false

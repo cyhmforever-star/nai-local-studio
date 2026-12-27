@@ -15,6 +15,9 @@ import unittest
 from unittest.mock import patch
 
 import release
+from test_local_workflows import LocalWorkflowTests
+from test_prepare_mac import PrepareLocalMacTests, VerifyMacDmgTests
+from test_windows_artifact import WindowsArtifactTests
 
 SCRIPTS = Path(__file__).resolve().parent
 OFFICIAL = "cyhmforever-star/nai-local-studio"
@@ -455,6 +458,37 @@ exec "$TEST_PYTHON" "$@"
         with self.assertRaisesRegex(release.ReleaseError, "non-shallow"):
             self.gate()
 
+    def test_verified_gate_exposes_the_selected_runner_mode_only_on_success(self):
+        self.env["GIT_COMMITTER_DATE"] = TAGGED
+        self.git("tag", "-am", "release", "v0.3.0")
+        oid = self.git("rev-parse", "refs/tags/v0.3.0").strip()
+        replies = [[[]], release_run(self.sha), *tag_responses(self.sha, oid)]
+        output = self.root / "gate-output"
+        self.env["GITHUB_OUTPUT"] = str(output)
+        with self.assertRaises(release.ReleaseError):
+            self.gate(*replies, *local_ci(self.sha)[:-1], [])
+        self.assertFalse(output.exists())
+        self.assertEqual(self.gate(*replies, *local_ci(self.sha)), oid)
+        self.assertEqual(self.gate(*replies, *ci_responses(self.sha)), oid)
+        self.assertEqual(output.read_text().splitlines(), ["local_macos=true", "local_macos=false"])
+
+    def test_local_source_requires_marked_clean_commit_and_native_architecture(self):
+        with chdir(self.repo), patch.dict(os.environ, self.env, clear=True), patch.object(sys, "platform", "darwin"), \
+                patch.object(release.platform, "machine", return_value="arm64") as machine:
+            with self.assertRaisesRegex(release.ReleaseError, "explicitly marked"):
+                release.local_source(self.sha)
+            self.git("commit", "--allow-empty", "-qm", release.LOCAL_PREFIX + "accept")
+            sha = self.git("rev-parse", "HEAD").strip()
+            self.assertEqual(release.local_source(sha).version, "0.3.0")
+            with self.assertRaises(release.ReleaseError):
+                release.local_source(self.sha)
+            self.write("package.json", "{}")
+            with self.assertRaisesRegex(release.ReleaseError, "clean"):
+                release.local_source(sha)
+            machine.return_value = "x86_64"
+            with self.assertRaisesRegex(release.ReleaseError, "Apple Silicon"):
+                release.local_source(sha)
+
     def test_gate_scans_tag_and_history_and_binds_git_and_api_timestamps(self):
         self.env["GIT_COMMITTER_DATE"] = "2026-12-26T12:03:41+08:00"
         self.git("tag", "-am", "release", "v0.3.0")
@@ -567,6 +601,14 @@ def ci_responses(commit=COMMIT, completed=COMPLETED):
             {"workflow_runs": [run]}, {"total_count": 2, "jobs": jobs}]
 
 
+def local_ci(commit=COMMIT, digest="a" * 64):
+    repo, main, runs, jobs = ci_responses(commit)
+    runs["workflow_runs"][0]["head_commit"] = {"id": commit, "message": release.LOCAL_PREFIX + "test"}
+    status = {"state": "success", "context": release.LOCAL_CONTEXT, "creator": {"login": "cyhmforever-star"},
+              "description": release.LOCAL_DESCRIPTION + digest, "created_at": "2026-12-26T04:00:00Z"}
+    return [repo, main, runs, {"total_count": 1, "jobs": jobs["jobs"][1:]}, [status]]
+
+
 def tag_responses(commit=COMMIT, oid=TAG_OID):
     return [{"object": {"type": "tag", "sha": oid}}, {"sha": oid, "tag": "v0.3.0", "tagger": {"date": TAGGED},
                                                        "object": {"type": "commit", "sha": commit}}]
@@ -577,6 +619,46 @@ def approval_replies():
 
 
 class PolicyTests(unittest.TestCase):
+    def test_local_acceptance_requires_the_latest_owner_status_on_the_exact_sha(self):
+        valid = local_ci()
+        with patch.object(release, "api", side_effect=valid) as api:
+            accepted = release.require_green_main(COMMIT, release.actions_time(TAGGED))
+        self.assertEqual(accepted, release.Verification(release.actions_time("2026-12-26T04:00:00Z"), "a" * 64))
+        api.assert_called_with(f"commits/{COMMIT}/statuses?per_page=100")
+        status, = valid[-1]
+        for change in ({"state": "pending"}, {"state": "failure"}, {"creator": {"login": "other"}},
+                       {"creator": None}, {"description": release.LOCAL_DESCRIPTION + "f" * 63},
+                       {"context": release.LOCAL_CONTEXT.lower()}, {"created_at": TAGGED}, {"created_at": None}):
+            with self.subTest(change=change), patch.object(release, "api", side_effect=[
+                *valid[:-1], [{**status, **change}, status],
+            ]), self.assertRaises(release.ReleaseError):
+                release.require_green_main(COMMIT, release.actions_time(TAGGED))
+        for invalid in ([], {}, [None], [{"context": "other"}]):
+            with patch.object(release, "api", side_effect=[*valid[:-1], invalid]), self.assertRaises(release.ReleaseError):
+                release.require_green_main(COMMIT, release.actions_time(TAGGED))
+
+    def test_local_acceptance_cannot_replace_windows_or_change_an_unmarked_workflow(self):
+        for fault in ("sha", "prefix", "absent", "failed", "wrong-job", "late", "extra"):
+            replies = local_ci()
+            run, job = replies[2]["workflow_runs"][0], replies[3]["jobs"][0]
+            if fault == "sha":
+                run["head_commit"]["id"] = "2" * 40
+            elif fault == "prefix":
+                run["head_commit"]["message"] = "docs: " + release.LOCAL_PREFIX
+            elif fault == "absent":
+                del run["head_commit"]
+            elif fault == "failed":
+                job["conclusion"] = "failure"
+            elif fault == "wrong-job":
+                job["name"] = "Verify (macos-15)"
+            elif fault == "late":
+                job["completed_at"] = TAGGED
+            else:
+                replies[3] = ci_responses()[3]
+            with self.subTest(fault=fault), patch.object(release, "api", side_effect=replies), \
+                    self.assertRaises(release.ReleaseError):
+                release.require_green_main(COMMIT, release.actions_time(TAGGED))
+
     def test_tag_rerun_cannot_wait_for_late_ci_or_use_untrusted_timestamps(self):
         for field in ("created_at", "tagger", "macos", "windows"):
             late = (TAGGED, CREATED, "2026-12-26T04:03:48Z") if field in ("macos", "windows") else (
@@ -808,6 +890,88 @@ class InstallerTests(unittest.TestCase):
         return [{"name": name, "size": (self.out / name).stat().st_size,
                  "digest": "sha256:" + hashlib.sha256((self.out / name).read_bytes()).hexdigest(), "state": "uploaded"}
                 for name in [*release.ASSETS, release.SUMS]]
+
+    def local_build(self):
+        self.enterContext(patch.object(release, "local_source", return_value=self.info))
+        directory = self.root / "local mac"
+        return directory, release.stage_local_macos(COMMIT, self.bundle, directory)
+
+    def test_mac_receipt_binds_the_signed_app_dmg_and_exact_commit(self):
+        directory, digest = self.local_build()
+        files = {p.name: release.sha256(p) for p in self.mac.iterdir()}
+        self.assertEqual(digest, release.macos_digest(COMMIT, files))
+        self.assertEqual(release.macos_receipt(COMMIT, directory, self.info), digest)
+        with self.assertRaises(FileExistsError):
+            release.stage_local_macos(COMMIT, self.bundle, directory)
+        with self.assertRaisesRegex(release.ReleaseError, "receipt"):
+            release.macos_receipt("3" * 40, directory, self.info)
+        for name in files:
+            path = directory / "macos" / name
+            original = path.read_bytes()
+            path.write_bytes(b"other" + original if name == release.DMG else original + b"X")
+            with self.subTest(name=name), self.assertRaises(release.ReleaseError):
+                release.attest_local_macos(COMMIT, directory)
+            path.write_bytes(original)
+        (directory / "receipt.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(release.ReleaseError, "receipt"):
+            release.attest_local_macos(COMMIT, directory)
+
+    def test_attest_requires_the_owner_and_untagged_main_then_confirms_the_public_digest(self):
+        directory, digest = self.local_build()
+        repo, main, _, _, statuses = local_ci(digest=digest)
+        owner = "cyhmforever-star\n"
+        with patch.object(release, "local_tag", return_value=(None, None)) as tag:
+            replies = [owner, *map(json.dumps, (repo, main, [[]], [], statuses[0], statuses))]
+            with patch.object(release, "gh", side_effect=replies) as gh:
+                self.assertEqual(release.attest_local_macos(COMMIT, directory), digest)
+            tag.assert_called_once_with(COMMIT, self.tag, optional=True)
+            self.assertEqual(gh.call_args_list[-2].args, (
+                "api", f"repos/{OFFICIAL}/statuses/{COMMIT}", "-X", "POST", "-f", "state=success",
+                "-f", f"context={release.LOCAL_CONTEXT}", "-f", f"description={release.LOCAL_DESCRIPTION}{digest}",
+            ))
+            for failure in (["someone-else"], [*replies[:4], json.dumps([{"ref": "refs/tags/v0.3.0"}])], replies[:5]):
+                if len(failure) == 5 and failure[-1] == "[]":
+                    tag.return_value = (TAG_OID, None)
+                with patch.object(release, "gh", side_effect=failure) as gh, self.assertRaises(release.ReleaseError):
+                    release.attest_local_macos(COMMIT, directory)
+                self.assertFalse(any("POST" in call.args for call in gh.call_args_list))
+
+    def test_hybrid_publisher_checks_local_receipt_before_fetching_windows(self):
+        directory, digest = self.local_build()
+        tagged = release.actions_time(TAGGED)
+        with patch.object(release, "local_tag", return_value=(TAG_OID, tagged)), \
+                patch.object(release, "authorize", return_value=(tagged, "0" * 64)) as auth, \
+                patch("windows_artifact.stage_windows") as fetch, patch.object(release, "publish") as promote:
+            with self.assertRaisesRegex(release.ReleaseError, "accepted build"):
+                release.publish_local_macos(COMMIT, self.tag, directory, RUN_ID)
+            fetch.assert_not_called()
+            promote.assert_not_called()
+            auth.return_value = (tagged, digest)
+            fetch.side_effect = lambda *args: shutil.copytree(self.windows, args[-1])
+            release.publish_local_macos(COMMIT, self.tag, directory, RUN_ID)
+            self.assertEqual(fetch.call_args.args[:-1], (release, RUN_ID, COMMIT, self.tag))
+            self.assertEqual(promote.call_args.args[:3], (OFFICIAL, self.tag, COMMIT))
+            self.assertEqual(promote.call_args.kwargs, {"local": release.LocalPublication(RUN_ID, TAG_OID, tagged)})
+
+    def test_hybrid_publish_rechecks_the_local_digest_before_and_after_draft_upload(self):
+        assets = self.assemble()
+        local = release.LocalPublication(RUN_ID, TAG_OID, release.actions_time(TAGGED))
+        digest = release.macos_digest(COMMIT, {p.name: release.sha256(p) for p in self.mac.iterdir()})
+        for fault in ("before", "after", "cloud", None):
+            checks = local_ci(digest="0" * 64 if fault == "before" else digest)
+            recheck = local_ci(digest="0" * 64 if fault == "after" else digest)
+            replies = ["[[]]", *map(json.dumps, (release_run(), *tag_responses(), *checks)),
+                       self.draft["html_url"], *map(json.dumps, recheck), json.dumps(tag_responses()[0]),
+                       json.dumps([[self.draft]]), json.dumps({**self.draft, "body": NOTES, "assets": assets}),
+                       json.dumps({**self.draft, "draft": False})]
+            with self.subTest(fault=fault), patch.object(release, "gh", side_effect=replies) as gh, patch("builtins.print"):
+                if fault:
+                    with self.assertRaises(release.ReleaseError):
+                        release.publish(OFFICIAL, self.tag, COMMIT, self.out, local=None if fault == "cloud" else local)
+                else:
+                    release.publish(OFFICIAL, self.tag, COMMIT, self.out, local=local)
+                self.assertEqual(any("--draft" in call.args for call in gh.call_args_list), fault in ("after", None))
+                self.assertEqual(any("PATCH" in call.args for call in gh.call_args_list), fault is None)
 
     def test_assemble_exact_ascii_names_and_checksums(self):
         self.assemble()

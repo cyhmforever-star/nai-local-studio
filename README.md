@@ -189,8 +189,8 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 ## 6. 跨平台构建与发布（GitHub Actions）
 
 本项目内置两套跨平台 GitHub Actions 工作流：
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：向 `main`、`feat/**` 推送或提出 PR 时，在 `macos-15` 和 `windows-2025` 上分别执行发布脚本回归、前端测试与构建、Rust 格式化检查、Clippy 与测试（零付费 API 调用）。
-- [`.github/workflows/release.yml`](.github/workflows/release.yml)：手动触发只构建常规安装包，不发布更新。正式版使用与 `main` 上已验证提交对应的稳定标签 `vX.Y.Z`，在两个原生运行器上构建。
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 默认在 `macos-15` 和 `windows-2025` 上分别执行发布脚本回归、前端测试与构建、Rust 格式化检查、Clippy 与测试（零付费 API 调用）。适用于向 `main`、`feat/**` 推送或提出 PR。下文的本机 macOS 验收仅适用于明确标记的官方主干提交。
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) 手动触发只构建常规安装包，不发布更新。正式版使用与 `main` 上已验证提交对应的稳定标签 `vX.Y.Z`，默认在两个原生运行器上构建。
   - `windows-2025`（`x86_64-pc-windows-msvc`）：NSIS EXE、WiX MSI 及各自的更新签名。Tauri 按安装类型选择包，`windows-x86_64` 使用 EXE，`windows-x86_64-msi` 使用 MSI。
   - `macos-15`（`aarch64-apple-darwin`）：供用户安装的 DMG，以及 `darwin-aarch64` 更新使用的 `.app.tar.gz` 和 `.sig`。
   - 汇总任务校验版本、安装包和签名，生成 Tauri v2 `latest.json` 及覆盖其他八个附件的 `SHA256SUMS`。九个附件先上传到同一草稿，核对更新说明、文件名、大小、SHA-256 和标签提交后再公开。不会自动覆盖已有 Release 或同名草稿。
@@ -213,13 +213,42 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 ./scripts/publish-github.sh --trigger-release
 ```
 
-正式发布前，使用完整克隆，确认仓库公开、`main` 与远端一致、更新签名密钥已配置，并且版本号尚未发布。**先等 `main` 同一提交的 macOS 和 Windows CI 都成功，再由脚本创建并推送附注标签。** 标签时间必须晚于两项检查的完成时间，同秒也不接受。请勿预先打标、使用轻量或嵌套标签，或用重跑发布任务代替这项检查。最后一行会触发公开发布。
+正式发布前，使用完整克隆，确认仓库公开、`main` 与远端一致、更新签名密钥已配置，并且版本号尚未发布。**先等 `main` 同一提交的 macOS 和 Windows 验收都成功，再由脚本创建并推送附注标签。** 标签时间必须晚于两项检查的完成时间，同秒也不接受。请勿预先打标、使用轻量或嵌套标签，或用重跑发布任务代替这项检查。默认双平台 CI 模式下，最后一行会触发公开发布。
 
 ```bash
 tag="v$(node -p "require('./package.json').version")"
 ./scripts/publish-github.sh --dry-run --branch main --tag "$tag"
 ./scripts/publish-github.sh --branch main --tag "$tag"
 ```
+
+### 在 Apple Silicon 本机验收 macOS，使用 GitHub 构建 Windows
+
+仓库所有者可以让官方 `main` 的候选提交标题以 `release(local-macos): ` 开头（含尾部空格）。该次主干 CI 只调度 Windows，必须另行完成下列本机验收。普通推送、PR 和手动试构建不受影响。
+
+请先审查候选提交，在原生 arm64 终端备好锁定的 pnpm 和 Cargo 依赖缓存。使用匹配应用内置公钥的官方更新私钥，权限为 `0600`，同目录保留同名加 `.pub` 的公钥文件。需要密码时通过安全环境提供 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。命令行仅传入文件路径。请使用新的绝对输出路径，保留整个目录到发布完成。
+
+```bash
+tag="v$(node -p "require('./package.json').version")"
+mac="$HOME/nai-macos-$(git rev-parse HEAD)"
+./scripts/publish-github.sh --branch main
+bash scripts/prepare-local-macos.sh "$mac" /absolute/path/to/official.key
+python3 -B scripts/release.py attest-local-macos "$mac"
+
+# 等该提交的 Windows 主干 CI 成功后，创建并推送附注标签
+./scripts/publish-github.sh --branch main --tag "$tag"
+
+# 确认下列运行对应本次标签和提交，等待 Windows 打包成功后在本机发布
+gh run list --workflow release.yml --event push --commit "$(git rev-parse HEAD)" --limit 3
+read -r run_id
+gh run watch "$run_id" --exit-status &&
+  python3 -B scripts/release.py publish-local-macos "$tag" "$mac" "$run_id"
+```
+
+准备脚本从提交导出干净源码，离线测试、构建并比较 DMG 和更新包内的应用，再由独立的 Tauri CLI 签署带版本号的更新包。验收命令以所有者身份将提交及三个文件的联合 SHA-256 记入公开提交状态 `NAI Local Studio / macOS arm64`。该状态是所有者的本机验收声明。标签工作流会复查声明时间和 Windows CI，仅签署 Windows 包，并跳过云端发布任务。
+
+本机发布命令核对标签、工作流运行、Windows 产物摘要和两个签名，再将已验收的 macOS 文件合并，沿用同一套九附件草稿校验。上传过程中如主干、标签、验收或附件发生变化，将停止公开发布。若已有草稿，请先核对原因，脚本不会覆盖。
+
+### 手动试构建
 
 也可以直接在终端通过 `gh` 手动触发并下载构建产物：
 

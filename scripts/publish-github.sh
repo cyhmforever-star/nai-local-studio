@@ -19,7 +19,7 @@ Usage: ./scripts/publish-github.sh [options]
 
   --dry-run, -n          Offline local checks and preview only; no remote probe or gh required
   --branch <name>        Local branch to push to the existing origin (default: main)
-  --tag <vX.Y.Z>         Tag main only after the same commit passed both hosted CI jobs (requires gh)
+  --tag <vX.Y.Z>         Tag main only after the same commit passed both platform checks (requires gh)
   --trigger-release      Dispatch a build-only release.yml run on the branch (requires gh)
   --allow-dirty          Allow tracked changes; checks/push still use the committed branch SHA
   --help, -h             Show this help message
@@ -111,11 +111,11 @@ if [[ "$dry_run" -eq 0 ]]; then
       fail 'Release checks and cloud dispatch require authenticated GitHub CLI (gh)'
   fi
   if [[ -n "$tag" && -z "$remote_tag" ]]; then
-    # Never create even a local tag before checking remote main, both jobs and release ordering.
+    # Never create even a local tag before checking remote main, both platforms and release ordering.
     completed_at=$("$python" -B scripts/release.py pretag "$commit" "$tag")
   fi
 elif [[ -n "$tag" ]]; then
-  echo '[dry-run] Remote tag not queried; real mode also requires official main and successful dual-platform CI.'
+  echo '[dry-run] Remote tag not queried; real mode also requires official main and both platform checks.'
 fi
 
 echo "==> Verified branch commit: $commit"
