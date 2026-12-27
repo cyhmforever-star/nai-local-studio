@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
-import { Check, FileUp, Monitor } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react'
+import { FileUp, Monitor } from 'lucide-react'
 import {
   CenterStage,
   type ReverseImportNotice,
 } from './components/CenterStage'
-import { ALL_FIELDS, applyImport, readImport, type ReverseImportSelection } from './lib/importRecipe'
+import { ALL_FIELDS, applyImport, isVibeFile, readImport, type ReverseImportSelection } from './lib/importRecipe'
 import { applyCharacterCard, applyTextPreset, presetLabels } from './lib/library'
 import { useLibrary } from './lib/useLibrary'
 import { useArchiveMedia } from './lib/useArchiveMedia'
@@ -92,6 +92,10 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const importing = useRef(false)
   const promptInserterRef = useRef<((token: string) => void) | null>(null)
   const restoreRevision = useRef(0)
+  // Only full recipe imports compete with local base/reference uploads.
+  const imageReadRevision = useRef(0)
+  const latestRecipe = useRef(recipe)
+  useLayoutEffect(() => { latestRecipe.current = recipe }, [recipe])
   const importBackupRef = useRef<{
     before: GenerationRecipe
     imported: GenerationRecipe
@@ -406,21 +410,36 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   // A new cast can reuse the same indices. Discard the previous cast's open
   // card form, drag selection and text cursors instead of silently retargeting.
   function replaceRecipe(next: GenerationRecipe) {
-    if (recipe.characters !== next.characters) setEditorRevision((value) => value + 1)
+    if (recipe.characters !== next.characters) {
+      setEditorRevision((value) => value + 1)
+      library.setCardCapture(null)
+    }
     setRecipe(next)
+  }
+
+  // A complete replacement can return after another restore or a local edit.
+  // Compare the immutable recipe captured when this particular read began.
+  function canRestore(revision: number) {
+    if (revision !== restoreRevision.current) return false
+    if (latestRecipe.current === recipe) return true
+    library.notify('读取期间配方已更改，已保留当前编辑。如需回填，请重试。')
+    return false
   }
 
   // Reverse import & Vibe import (used by both OS Drag & Drop and File Input button)
   async function handleIncomingImportFile(file: File, vibeOnly = false) {
     if (importing.current) return
     importing.current = true
+    const revision = ++restoreRevision.current
+    if (!vibeOnly && !isVibeFile(file.name)) imageReadRevision.current++
     setError('')
     try {
       const base64 = await fileToBase64(file)
       const result = await readImport(client, base64, file.name, vibeOnly)
       if ('vibes' in result) {
+        if (revision !== restoreRevision.current) return
         const importedVibes = result.vibes
-        if (recipe.vibes.length + importedVibes.length > MAX_REFERENCES) {
+        if (latestRecipe.current.vibes.length + importedVibes.length > MAX_REFERENCES) {
           setError(`最多挂载 ${MAX_REFERENCES} 个 Vibe，超出上限，本次未导入。`)
           return
         }
@@ -436,6 +455,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           warnings: [],
         })
       } else {
+        if (!canRestore(revision)) return
+        imageReadRevision.current++
         const selection = ALL_FIELDS
         importBackupRef.current = { before: recipe, imported: result.recipe }
         replaceRecipe(applyImport(recipe, result.recipe, selection))
@@ -452,7 +473,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         })
       }
     } catch (err) {
-      setError(errorMessage(err))
+      if (revision === restoreRevision.current) setError(errorMessage(err))
     } finally {
       importing.current = false
     }
@@ -466,7 +487,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       [field]: !importNotice.selection[field],
     }
     setImportNotice({ ...importNotice, selection: nextSel })
-    replaceRecipe(applyImport(snap.before, snap.imported, nextSel))
+    replaceRecipe(applyImport(snap.before, snap.imported, { [field]: nextSel[field] }, recipe))
   }
 
   function handleWindowDragEnter(e: DragEvent<HTMLDivElement>) {
@@ -508,6 +529,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       return
     }
     importing.current = true
+    const revision = ++restoreRevision.current
     setError('')
     try {
       const base64 = await fileToBase64(file)
@@ -518,12 +540,17 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         infoDefault,
         0.6,
       )
+      if (revision !== restoreRevision.current) return
+      if (latestRecipe.current.vibes.length >= MAX_REFERENCES) {
+        setError(`最多挂载 ${MAX_REFERENCES} 个 Vibe，超出上限，本次未导入。`)
+        return
+      }
       setRecipe((prev) => ({
         ...prev,
         vibes: [...prev.vibes, item],
       }))
     } catch (err) {
-      setError(errorMessage(err))
+      if (revision === restoreRevision.current) setError(errorMessage(err))
     } finally {
       importing.current = false
     }
@@ -639,12 +666,14 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   async function handleRestoreImageRecipe(img: ArchiveEntry) {
     const revision = ++restoreRevision.current
+    imageReadRevision.current++
     try {
       const restored = img.recipe ?? await client.getArchivedRecipe(img.id)
-      if (revision !== restoreRevision.current) return
+      if (!canRestore(revision)) return
+      imageReadRevision.current++
       replaceRecipe(structuredClone(restored))
     } catch (err) {
-      if (revision === restoreRevision.current) setError(errorMessage(err))
+      if (revision === restoreRevision.current && latestRecipe.current === recipe) setError(errorMessage(err))
       return
     }
     setArchivedImages((prev) =>
@@ -726,6 +755,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         <main className="workbench-shell">
           <LeftInspector
             recipe={recipe}
+            restoreRevision={imageReadRevision}
             settings={settings}
             busy={busy}
             library={library}
@@ -757,6 +787,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             estimateError={estimateError}
             batchCount={batchCount}
             importNotice={importNotice}
+            libraryNotice={library.notice}
             onToggleImportSelection={handleToggleImportSelection}
             onDismissImportNotice={() => { importBackupRef.current = null; setImportNotice(null) }}
             onSelectRecentImage={(img) => setActiveImageId(img.id)}
@@ -847,9 +878,6 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         </footer>
       )}
 
-      {library.notice && (
-        <div className="library-notice" role="status"><Check /><span>{library.notice}</span></div>
-      )}
       {library.draft && <PresetEditor initial={library.draft} library={library} />}
 
       {modal && (

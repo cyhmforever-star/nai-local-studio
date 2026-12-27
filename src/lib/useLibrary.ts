@@ -1,7 +1,28 @@
 import { useEffect, useRef, useState } from 'react'
 import type { TextPreset } from '../types/domain'
 import { errorMessage, type StudioIpc } from './ipc'
-import { presetLabels } from './library'
+import { presetLabels, type ReferenceBinding } from './library'
+
+export const libraryTabs = ['artist', 'prompt', 'cards', 'outfit', 'snippets', 'wildcards'] as const
+export type LibraryTab = typeof libraryTabs[number]
+
+// The gallery unmounts the inspector. Keep its unsaved text in this session,
+// separate from persisted rows and the live recipe's reference data.
+function useInlineEditor<T extends Record<string, string>>(empty: T) {
+  const [initial, setInitial] = useState(empty)
+  const [draft, setDraft] = useState(empty)
+  const dirty = Object.keys(draft).some((key) => draft[key] !== initial[key])
+  function reset(next = empty) {
+    setInitial(next)
+    setDraft(next)
+  }
+  function patch(changes: Partial<T>) {
+    setDraft((current) => ({ ...current, ...changes }))
+  }
+  return { draft, dirty, reset, patch }
+}
+
+export type InlineEditor<T extends Record<string, string>> = ReturnType<typeof useInlineEditor<T>>
 
 /** Each collection hydrates and retries independently of account/network state. */
 function useCollection<T extends { id: string; name: string }>(
@@ -83,6 +104,12 @@ function useCollection<T extends { id: string; name: string }>(
 }
 
 export function useLibrary(client: StudioIpc, onSnippetRemoved: (id: string) => void) {
+  const [tab, setTab] = useState<LibraryTab>('snippets')
+  const [query, setQuery] = useState('')
+  const snippetEditor = useInlineEditor({ id: '', name: '', text: '' })
+  const cardEditor = useInlineEditor({ id: '', name: '', prompt: '', uc: '', binding: 'current' as ReferenceBinding })
+  const [cardCapture, setCardCapture] = useState<{ index: number; name: string; bindRefs: boolean } | null>(null)
+  const wildcardEditor = useInlineEditor({ id: '', name: '', entriesText: '' })
   const [draft, setDraft] = useState<TextPreset | null>(null)
   const [notice, setNotice] = useState('')
   useEffect(() => {
@@ -105,7 +132,10 @@ export function useLibrary(client: StudioIpc, onSnippetRemoved: (id: string) => 
     setDraft(preset)
   }
 
-  return { snippets, cards, wildcards, presets, draft, editPreset, notice, notify: setNotice }
+  return {
+    snippets, cards, wildcards, presets, draft, editPreset, notice, notify: setNotice,
+    tab, setTab, query, setQuery, snippetEditor, cardEditor, wildcardEditor, cardCapture, setCardCapture,
+  }
 }
 
 export type Library = ReturnType<typeof useLibrary>

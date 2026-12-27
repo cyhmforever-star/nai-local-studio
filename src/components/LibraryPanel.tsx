@@ -15,18 +15,16 @@ import type {
 } from '../types/domain'
 import { nextDefaultCharacterPosition, isV5Model } from '../lib/recipe'
 import { makeCharacterCard, newPreset, presetLabels, type ReferenceBinding } from '../lib/library'
-import type { Library } from '../lib/useLibrary'
+import { libraryTabs as tabs, type InlineEditor, type Library, type LibraryTab } from '../lib/useLibrary'
 import { LibraryDialog } from './LibraryDialog'
 import { PresetList } from './PresetList'
 
-const tabs = ['artist', 'prompt', 'cards', 'outfit', 'snippets', 'wildcards'] as const
-type LibraryTab = typeof tabs[number]
 const labels = { ...presetLabels, cards: '角色卡', snippets: '词条', wildcards: '通配符' }
 const deleteNotes = {
   artist: '已追加的画师串不受影响。', prompt: '已载入的提示词不受影响。',
   outfit: '已穿上的角色和保存过的角色卡会保留原穿搭。', cards: '已载入的角色不受影响。',
-  snippets: '当前配方会取消挂载。引用这条词条的旧配方可能无法再使用它。',
-  wildcards: '已插入的占位符不会被移除，使用前请手动替换。',
+  snippets: '当前配方会取消挂载。仍挂载它的待执行或已暂停任务会失败，旧配方需手动卸载缺失词条。',
+  wildcards: '待执行或已暂停任务中的占位符将按原文使用。请在生成前手动替换。',
 }
 
 interface LibraryPanelProps {
@@ -46,9 +44,9 @@ export function LibraryPanel({
   onApplyPreset,
   onApplyCharacterCard,
 }: LibraryPanelProps) {
-  const [tab, setTab] = useState<LibraryTab>('snippets')
-  const [query, setQuery] = useState('')
+  const { tab, setTab, query, setQuery, snippetEditor, cardEditor, wildcardEditor } = library
   const [deleting, setDeleting] = useState<{ id: string; name: string } | null>(null)
+  const [switching, setSwitching] = useState<{ name: string; open: () => void } | null>(null)
   const nameInput = useRef<HTMLInputElement>(null)
   const collection = tab === 'snippets' || tab === 'cards' || tab === 'wildcards' ? library[tab] : library.presets
   const search = query.trim().toLowerCase()
@@ -69,9 +67,25 @@ export function LibraryPanel({
   }
 
   function focusEditor() {
-    collection.clearError()
     nameInput.current?.focus({ preventScroll: true })
     nameInput.current?.scrollIntoView?.({ block: 'center' })
+  }
+
+  function requestEdit<T extends Record<string, string>>(editor: InlineEditor<T>, next: T) {
+    if (editor.draft.id === next.id) {
+      focusEditor()
+      return
+    }
+    const open = () => {
+      collection.clearError()
+      editor.reset(next)
+    }
+    if (editor.dirty) {
+      setSwitching({ name: next.name, open })
+    } else {
+      open()
+      focusEditor()
+    }
   }
 
   function navigateTabs(event: KeyboardEvent<HTMLButtonElement>) {
@@ -85,50 +99,24 @@ export function LibraryPanel({
     document.getElementById(`library-${next}`)?.focus()
   }
 
-  // Snippet editor state
-  const [snipId, setSnipId] = useState('')
-  const [snipName, setSnipName] = useState('')
-  const [snipText, setSnipText] = useState('')
-
-  // Character Card editor state
-  const [cardId, setCardId] = useState('')
-  const [cardName, setCardName] = useState('')
-  const [cardPrompt, setCardPrompt] = useState('')
-  const [cardUc, setCardUc] = useState('')
-  const [binding, setBinding] = useState<ReferenceBinding>('current')
+  const { id: snipId, name: snipName, text: snipText } = snippetEditor.draft
+  const validSnippet = Boolean(snipName.trim()) && /[^,\s]/.test(snipText)
+  const { id: cardId, name: cardName, prompt: cardPrompt, uc: cardUc, binding } = cardEditor.draft
+  const { id: wildId, name: wildName, entriesText: wildEntriesText } = wildcardEditor.draft
   const savingCard = library.cards.busy
   const original = library.cards.items.find((c) => c.id === cardId)
   const activeCount = recipe.preciseReferences.filter((r) => r.enabled).length
     + recipe.vibes.filter((v) => v.enabled).length
 
-  // Wildcard editor state
-  const [wildId, setWildId] = useState('')
-  const [wildName, setWildName] = useState('')
-  const [wildEntriesText, setWildEntriesText] = useState('')
-
-  function resetSnippet() {
-    setSnipId('')
-    setSnipName('')
-    setSnipText('')
-  }
-
   async function submitSnippet(e: FormEvent) {
     e.preventDefault()
-    if (!snipName.trim() || !snipText.trim()) return
+    if (!validSnippet) return
     const ok = await library.snippets.save({
       id: snipId,
       name: snipName.trim(),
-      text: snipText.trim(),
+      text: snipText,
     })
-    if (ok) resetSnippet()
-  }
-
-  function resetCard() {
-    setCardId('')
-    setCardName('')
-    setCardPrompt('')
-    setCardUc('')
-    setBinding('current')
+    if (ok) snippetEditor.reset()
   }
 
   async function submitCard(e: FormEvent) {
@@ -143,13 +131,7 @@ export function LibraryPanel({
       uc: cardUc,
     }
     const ok = await library.cards.save(makeCharacterCard(recipe, cardName, character, binding, original))
-    if (ok) resetCard()
-  }
-
-  function resetWildcard() {
-    setWildId('')
-    setWildName('')
-    setWildEntriesText('')
+    if (ok) cardEditor.reset()
   }
 
   async function submitWildcard(e: FormEvent) {
@@ -165,7 +147,7 @@ export function LibraryPanel({
       name: rawName,
       entries,
     })
-    if (ok) resetWildcard()
+    if (ok) wildcardEditor.reset()
   }
 
   function requestDelete(item: { id: string; name: string } | null) {
@@ -175,9 +157,9 @@ export function LibraryPanel({
 
   async function confirmDelete() {
     if (!deleting || !await collection.remove(deleting.id)) return
-    if (tab === 'cards' && deleting.id === cardId) resetCard()
-    if (tab === 'snippets' && deleting.id === snipId) resetSnippet()
-    if (tab === 'wildcards' && deleting.id === wildId) resetWildcard()
+    if (tab === 'cards' && deleting.id === cardId) cardEditor.reset()
+    if (tab === 'snippets' && deleting.id === snipId) snippetEditor.reset()
+    if (tab === 'wildcards' && deleting.id === wildId) wildcardEditor.reset()
     library.notify(`已删除${labels[tab]}：${deleting.name}`)
     setDeleting(null)
   }
@@ -193,7 +175,7 @@ export function LibraryPanel({
               disabled={collection.busy}
               placeholder="词条名称（如：冷调胶片光影）"
               value={snipName}
-              onChange={(e) => setSnipName(e.target.value)}
+              onChange={(e) => snippetEditor.patch({ name: e.target.value })}
             />
             <textarea
               aria-label="词条内容"
@@ -201,7 +183,7 @@ export function LibraryPanel({
               rows={2}
               placeholder="cinematic lighting, tyndall effect, depth_of_field"
               value={snipText}
-              onChange={(e) => setSnipText(e.target.value)}
+              onChange={(e) => snippetEditor.patch({ text: e.target.value })}
             />
             <div className="form-actions">
               {snipId && (
@@ -209,12 +191,12 @@ export function LibraryPanel({
                   type="button"
                   className="ghost-btn"
                   disabled={collection.busy}
-                  onClick={resetSnippet}
+                  onClick={() => { snippetEditor.reset(); collection.clearError() }}
                 >
                   取消编辑
                 </button>
               )}
-              <button type="submit" className="outline sm" disabled={collection.busy || !snipName.trim() || !snipText.trim()}>
+              <button type="submit" className="outline sm" disabled={collection.busy || !validSnippet}>
                 <Plus /> {snipId ? '保存词条修改' : '新建词条'}
               </button>
             </div>
@@ -260,12 +242,7 @@ export function LibraryPanel({
                         className="icon-btn-sm"
                         aria-label={`编辑词条 ${s.name}`}
                         disabled={collection.busy}
-                        onClick={() => {
-                          setSnipId(s.id)
-                          setSnipName(s.name)
-                          setSnipText(s.text)
-                          focusEditor()
-                        }}
+                        onClick={() => requestEdit(snippetEditor, s)}
                       >
                         <Edit3 />
                       </button>
@@ -298,7 +275,7 @@ export function LibraryPanel({
               disabled={savingCard}
               placeholder="角色卡名称（如：银发骑士）"
               value={cardName}
-              onChange={(e) => setCardName(e.target.value)}
+              onChange={(e) => cardEditor.patch({ name: e.target.value })}
             />
             <textarea
               aria-label="角色卡正向词"
@@ -306,7 +283,7 @@ export function LibraryPanel({
               rows={2}
               placeholder="1girl, silver_hair, blue_eyes, armor"
               value={cardPrompt}
-              onChange={(e) => setCardPrompt(e.target.value)}
+              onChange={(e) => cardEditor.patch({ prompt: e.target.value })}
             />
             <textarea
               aria-label="角色卡反向词"
@@ -314,10 +291,10 @@ export function LibraryPanel({
               disabled={savingCard}
               placeholder="角色专属反向词 (可选)"
               value={cardUc}
-              onChange={(e) => setCardUc(e.target.value)}
+              onChange={(e) => cardEditor.patch({ uc: e.target.value })}
             />
             <select aria-label="角色卡参考绑定" value={binding} disabled={savingCard}
-              onChange={(e) => setBinding(e.target.value as ReferenceBinding)}>
+              onChange={(e) => cardEditor.patch({ binding: e.target.value as ReferenceBinding })}>
               {original && (
                 <option value="keep">保留原参考图和 Vibe（{original.preciseReferences.length + original.vibes.length}）</option>
               )}
@@ -331,7 +308,7 @@ export function LibraryPanel({
                   type="button"
                   className="ghost-btn"
                   disabled={savingCard}
-                  onClick={resetCard}
+                  onClick={() => { cardEditor.reset(); collection.clearError() }}
                 >
                   取消编辑
                 </button>
@@ -376,14 +353,9 @@ export function LibraryPanel({
                       className="icon-btn-sm"
                       aria-label={`编辑角色卡 ${card.name}`}
                       disabled={savingCard}
-                      onClick={() => {
-                        setBinding('keep')
-                        setCardId(card.id)
-                        setCardName(card.name)
-                        setCardPrompt(card.character.prompt)
-                        setCardUc(card.character.uc)
-                        focusEditor()
-                      }}
+                      onClick={() => requestEdit(cardEditor, {
+                        id: card.id, name: card.name, prompt: card.character.prompt, uc: card.character.uc, binding: 'keep',
+                      })}
                     >
                       <Edit3 />
                     </button>
@@ -415,7 +387,7 @@ export function LibraryPanel({
               disabled={collection.busy}
               placeholder="通配符标识（如：weather，无需输入双下划线）"
               value={wildName}
-              onChange={(e) => setWildName(e.target.value)}
+              onChange={(e) => wildcardEditor.patch({ name: e.target.value })}
             />
             <textarea
               aria-label="通配符候选项"
@@ -423,7 +395,7 @@ export function LibraryPanel({
               rows={3}
               placeholder={'每行一个候选词条：\nsunny_day, blue_sky\nrain, umbrella\nstarry_sky, moonlight'}
               value={wildEntriesText}
-              onChange={(e) => setWildEntriesText(e.target.value)}
+              onChange={(e) => wildcardEditor.patch({ entriesText: e.target.value })}
             />
             <div className="form-actions">
               {wildId && (
@@ -431,7 +403,7 @@ export function LibraryPanel({
                   type="button"
                   className="ghost-btn"
                   disabled={collection.busy}
-                  onClick={resetWildcard}
+                  onClick={() => { wildcardEditor.reset(); collection.clearError() }}
                 >
                   取消编辑
                 </button>
@@ -468,12 +440,9 @@ export function LibraryPanel({
                       className="icon-btn-sm"
                       aria-label={`编辑通配符 ${w.name}`}
                       disabled={collection.busy}
-                      onClick={() => {
-                        setWildId(w.id)
-                        setWildName(w.name)
-                        setWildEntriesText(w.entries.join('\n'))
-                        focusEditor()
-                      }}
+                      onClick={() => requestEdit(wildcardEditor, {
+                        id: w.id, name: w.name, entriesText: w.entries.join('\n'),
+                      })}
                     >
                       <Edit3 />
                     </button>
@@ -532,6 +501,16 @@ export function LibraryPanel({
         {ready && search && count === 0 && <p className="empty-hint">本分类没有匹配的素材。</p>}
         {renderTab()}
       </div>
+      {switching && (
+        <LibraryDialog title={`放弃当前${labels[tab]}草稿？`} confirm="放弃草稿并编辑" destructive
+          onCancel={() => setSwitching(null)} onConfirm={() => {
+            switching.open()
+            setSwitching(null)
+            requestAnimationFrame(focusEditor)
+          }}>
+          <p>切换到「{switching.name}」后，当前表单里未保存的修改将丢失。</p>
+        </LibraryDialog>
+      )}
       {deleting && (
         <LibraryDialog title={`删除${labels[tab]}？`} confirm="确认删除" destructive
           busy={collection.busy} error={collection.error} onCancel={() => requestDelete(null)} onConfirm={confirmDelete}>

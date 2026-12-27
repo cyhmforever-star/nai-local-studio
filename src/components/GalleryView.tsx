@@ -14,6 +14,7 @@ import { errorMessage, type StudioIpc } from '../lib/ipc'
 import { modelDisplayName } from '../lib/recipe'
 import type { Inspection } from '../lib/useArchiveMedia'
 import type { ArchiveEntry, ModelId, StudioSettings } from '../types/domain'
+import { OutfitSnapshot } from './OutfitSnapshot'
 
 interface GalleryViewProps {
   client: StudioIpc
@@ -162,6 +163,7 @@ export function GalleryView({
   const inspection = inspected && inspections[inspected.id]
   const details = inspection?.details
   const characters = details?.characters ?? inspected?.resolved.characters ?? []
+  const medium = inspected?.model === 'nai-diffusion-5-full-medium'
   useEffect(() => {
     setDeleteTarget(null)
     if (inspected) onEnsureImage(inspected)
@@ -462,8 +464,11 @@ export function GalleryView({
                         <span className="meta-pill mono-token">
                           #{i + 1}{' '}
                           {ch.position ? `(${ch.position.x.toFixed(2)}, ${ch.position.y.toFixed(2)})` : 'AI'}
+                          {!ch.enabled && ' · 已停用'}
                         </span>
-                        <code>{ch.prompt}</code>
+                        {ch.prompt && <code>{ch.prompt}</code>}
+                        {ch.uc && <p className="subtle-note">反向{medium ? '（Medium 暂停）' : ''}：{ch.uc}</p>}
+                        {ch.outfit && <OutfitSnapshot outfit={ch.outfit} index={i} medium={medium} />}
                       </li>
                     ))}
                   </ul>

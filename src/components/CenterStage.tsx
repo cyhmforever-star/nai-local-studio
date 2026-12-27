@@ -1,4 +1,5 @@
 import {
+  Check,
   CheckCircle2,
   Coins,
   Grid,
@@ -50,6 +51,7 @@ interface CenterStageProps {
   estimateError: string
   batchCount: number
   importNotice: ReverseImportNotice | null
+  libraryNotice: string
   onToggleImportSelection?: (field: keyof ReverseImportSelection) => void
   onDismissImportNotice: () => void
   onSelectRecentImage: (img: ArchiveEntry) => void
@@ -82,6 +84,7 @@ export function CenterStage({
   estimateError,
   batchCount,
   importNotice,
+  libraryNotice,
   onToggleImportSelection,
   onDismissImportNotice,
   onSelectRecentImage,
@@ -117,7 +120,7 @@ export function CenterStage({
             <CheckCircle2 />
             <div>
               <strong>{importNotice.title}</strong>
-              <span className="import-source-badge">来源: {importNotice.source}</span>
+              <span className="import-source-badge" title={importNotice.source}>来源: {importNotice.source}</span>
               {importNotice.warnings.length > 0 && (
                 <p className="import-warnings">提示: {importNotice.warnings.join(' · ')}</p>
               )}
@@ -157,6 +160,9 @@ export function CenterStage({
       {archiveError && <div className="inline-banner amber" role="alert">归档预览：{archiveError}</div>}
       {/* Focal Matte Artwork Viewport */}
       <div className="viewport-shell">
+        {libraryNotice && (
+          <div className="library-notice" role="status"><Check /><span>{libraryNotice}</span></div>
+        )}
         {isStreaming && liveFrame && liveFrameSrc ? (
           <div className="artwork-stage streaming" aria-live="polite">
             <div className="stream-progress-pill">

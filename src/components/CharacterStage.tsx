@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
-import { BookmarkPlus, Crosshair, MapPin, Plus, Shirt, Trash2, Users, X } from 'lucide-react'
+import { BookmarkPlus, Crosshair, MapPin, Plus, Shirt, Trash2, Users } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
 import { applyTextPreset, makeCharacterCard, newPreset } from '../lib/library'
 import type { Library } from '../lib/useLibrary'
@@ -13,6 +13,7 @@ import {
 } from '../lib/recipe'
 import type { CharacterPosition, CharacterPrompt, GenerationRecipe } from '../types/domain'
 import { PromptEditor } from './PromptEditor'
+import { OutfitSnapshot } from './OutfitSnapshot'
 
 const PIN_COLORS = [
   '#ffd28b',
@@ -44,9 +45,13 @@ export function CharacterStage({
   const stageRef = useRef<HTMLDivElement>(null)
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null)
-  const [savingIdx, setSavingIdx] = useState<number | null>(null)
-  const [cardDraftName, setCardDraftName] = useState('')
-  const [bindRefs, setBindRefs] = useState(true)
+  const { cardCapture, setCardCapture } = library
+  // Characters have no persisted ID. New rows only append (including loaded
+  // cards), so keep the surviving keys after a removal. A new cast remounts
+  // this stage in App. Never serialize these editor keys into a recipe.
+  const [survivingKeys, setSurvivingKeys] = useState<number[]>([])
+  const rowKeys = [...survivingKeys]
+  while (rowKeys.length < recipe.characters.length) rowKeys.push((rowKeys.at(-1) ?? -1) + 1)
   const saving = library.cards.busy
   const outfits = library.presets.items.filter((p) => p.kind === 'outfit')
   const activeRefs = recipe.preciseReferences.filter((r) => r.enabled).length
@@ -117,7 +122,17 @@ export function CharacterStage({
   }
 
   function removeCharacter(idx: number) {
-    setSavingIdx(null)
+    function afterRemoval(target: number | null) {
+      if (target === null || target === idx) return null
+      return target > idx ? target - 1 : target
+    }
+    setSurvivingKeys(rowKeys.filter((_, i) => i !== idx))
+    setCardCapture((draft) => {
+      if (!draft) return null
+      const index = afterRemoval(draft.index)
+      return index === null ? null : { ...draft, index }
+    })
+    setDraggingIdx(afterRemoval)
     setSelectedIdx(activeIdx > idx ? activeIdx - 1 : activeIdx)
     onChangeRecipe((prev) => ({
       ...prev,
@@ -165,11 +180,10 @@ export function CharacterStage({
 
   async function confirmSaveCard(idx: number) {
     const target = recipe.characters[idx]
-    if (saving || !target?.prompt.trim() || !cardDraftName.trim()) return
-    const card = makeCharacterCard(recipe, cardDraftName, target, bindRefs ? 'current' : 'none')
+    if (saving || cardCapture?.index !== idx || !target?.prompt.trim() || !cardCapture.name.trim()) return
+    const card = makeCharacterCard(recipe, cardCapture.name, target, cardCapture.bindRefs ? 'current' : 'none')
     if (await library.cards.save(card)) {
-      setSavingIdx(null)
-      setCardDraftName('')
+      setCardCapture((current) => current === cardCapture ? null : current)
     }
   }
 
@@ -269,7 +283,7 @@ export function CharacterStage({
               const isSelected = idx === activeIdx
               return (
                 <button
-                  key={idx}
+                  key={rowKeys[idx]}
                   type="button"
                   className={`character-pin ${isSelected ? 'selected' : ''}`}
                   style={{
@@ -321,7 +335,7 @@ export function CharacterStage({
 
             return (
               <div
-                key={idx}
+                key={rowKeys[idx]}
                 className={`character-editor-card ${isSelected ? 'selected' : ''} ${char.enabled ? '' : 'muted-card'}`}
                 onClick={() => setSelectedIdx(idx)}
               >
@@ -384,13 +398,13 @@ export function CharacterStage({
                       type="button"
                       className="chip-btn"
                       disabled={saving}
-                      aria-expanded={savingIdx === idx}
+                      aria-expanded={cardCapture?.index === idx}
                       onClick={(e) => {
                         e.stopPropagation()
-                        setSavingIdx(savingIdx === idx ? null : idx)
+                        setCardCapture(cardCapture?.index === idx ? null : {
+                          index: idx, name: `角色 #${idx + 1}`, bindRefs: true,
+                        })
                         library.cards.clearError()
-                        setBindRefs(true)
-                        setCardDraftName(`角色 #${idx + 1}`)
                       }}
                     >
                       <BookmarkPlus /> 存为角色卡
@@ -449,7 +463,7 @@ export function CharacterStage({
                   </div>
                 )}
 
-                {savingIdx === idx && (
+                {cardCapture?.index === idx && (
                   <form className="save-card-inline" onSubmit={(e) => {
                     e.preventDefault()
                     void confirmSaveCard(idx)
@@ -458,13 +472,13 @@ export function CharacterStage({
                       aria-label={`角色 #${idx + 1} 角色卡名称`}
                       placeholder="输入角色卡名称"
                       disabled={saving}
-                      value={cardDraftName}
-                      onChange={(e) => setCardDraftName(e.target.value)}
+                      value={cardCapture.name}
+                      onChange={(e) => setCardCapture({ ...cardCapture, name: e.target.value })}
                     />
                     {activeRefs > 0 && (
                       <label className="checkbox-row">
-                        <input type="checkbox" checked={bindRefs} disabled={saving}
-                          onChange={(e) => setBindRefs(e.target.checked)} />
+                        <input type="checkbox" checked={cardCapture.bindRefs} disabled={saving}
+                          onChange={(e) => setCardCapture({ ...cardCapture, bindRefs: e.target.checked })} />
                         同时保存已启用的参考图和 Vibe（{activeRefs}）
                       </label>
                     )}
@@ -474,7 +488,7 @@ export function CharacterStage({
                     <button
                       type="submit"
                       className="outline sm"
-                      disabled={saving || !cardDraftName.trim() || !char.prompt.trim()}
+                      disabled={saving || !cardCapture.name.trim() || !char.prompt.trim()}
                     >
                       确认保存角色卡
                     </button>
@@ -513,17 +527,8 @@ export function CharacterStage({
                 />
 
                 {char.outfit && (
-                  <div className="outfit-snapshot" id={`outfit-${idx}`} role="group" aria-label={`角色 #${idx + 1} 当前穿搭`}>
-                    <div className="section-header">
-                      <strong><Shirt /> {char.outfit.name}</strong>
-                      <button type="button" className="chip-btn" aria-label={`角色 #${idx + 1} 移除穿搭`}
-                        onClick={() => updateCharacter(idx, { outfit: null })}><X /> 移除穿搭</button>
-                    </div>
-                    <p>{char.outfit.prompt}</p>
-                    {char.outfit.negativePrompt && (
-                      <p className="subtle-note">反向{eff.effectiveMedium ? '（Medium 暂停）' : ''}：{char.outfit.negativePrompt}</p>
-                    )}
-                  </div>
+                  <OutfitSnapshot outfit={char.outfit} index={idx} medium={eff.effectiveMedium}
+                    onRemove={() => updateCharacter(idx, { outfit: null })} />
                 )}
 
                 {!eff.effectiveMedium && (

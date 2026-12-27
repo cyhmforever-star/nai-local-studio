@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import { Bookmark, ListOrdered, Palette, Save, Sparkles, X } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
 import { newPreset } from '../lib/library'
@@ -48,7 +49,12 @@ export function RightInspector({
   onOpenXyModal,
 }: RightInspectorProps) {
   const eff = computeEffectiveState(recipe)
-  const activeSnippets = library.snippets.items.filter((s) => recipe.snippetIds.includes(s.id))
+  // The worker walks the recipe in order. XY can repeat an ID, and an old
+  // archive can refer to deleted snippets that must still be detachable.
+  const snippetsById = useMemo(() => new Map(library.snippets.items.map((s) => [s.id, s])), [library.snippets.items])
+  const activeSnippets = recipe.snippetIds
+    .map((id, index) => ({ id, index, snippet: snippetsById.get(id) }))
+    .filter(({ snippet }) => snippet || library.snippets.status === 'ready')
   const queueCount = queue.activeCount === null ? (queue.status === 'failed' ? '读取失败' : '…')
     : queue.activeCount > 0 ? `${queue.activeCount}/${queue.rows.length}` : queue.rows.length
 
@@ -79,20 +85,20 @@ export function RightInspector({
         <div className="right-tab-content">
           <section className="panel-section">
             {activeSnippets.length > 0 && (
-              <div className="mounted-snippets-bar" aria-label="已挂载词条">
+              <div className="mounted-snippets-bar" role="group" aria-label="已挂载词条">
                 <span className="mounted-label"><Bookmark /> 已挂载词条:</span>
-                {activeSnippets.map((s) => (
+                {activeSnippets.map(({ id, index, snippet }) => (
                   <button
-                    key={s.id}
+                    key={`${index}:${id}`}
                     type="button"
-                    className="chip-btn active"
-                    title={`点击卸载: ${s.text}`}
+                    className={snippet ? 'chip-btn active' : 'chip-btn danger-chip'}
+                    title={snippet ? `点击卸载：${snippet.text}` : '素材库中没有此词条，请卸载后再生成'}
                     onClick={() => onChangeRecipe((prev) => ({
                       ...prev,
-                      snippetIds: prev.snippetIds.filter((id) => id !== s.id),
+                      snippetIds: prev.snippetIds.filter((_, i) => i !== index),
                     }))}
                   >
-                    {s.name} <X />
+                    {snippet?.name ?? `缺失词条 #${index + 1} · 卸载`} <X />
                   </button>
                 ))}
               </div>

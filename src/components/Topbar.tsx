@@ -111,10 +111,12 @@ export function Topbar({
         </span>
         {account?.isOpus && <span className="opus"><Crown /> Opus</span>}
         {account && !account.isOpus && <span className="tier">Tier {account.tier}</span>}
-        <span className="balance" title={breakdown}>
-          <Coins /> <b>{account ? account.anlasBalance.toLocaleString('en-US') : '—'}</b> Anlas
-        </span>
-        <Battery usage={account?.usageBattery} />
+        <div className="account-usage">
+          <span className="balance" title={breakdown}>
+            <Coins /> <b>{account ? account.anlasBalance.toLocaleString('en-US') : '—'}</b> Anlas
+          </span>
+          <Battery usage={account?.usageBattery} />
+        </div>
       </div>
       <div className="actions">
         {onReverseImportFile && (

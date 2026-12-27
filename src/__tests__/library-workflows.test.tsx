@@ -4,8 +4,8 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { createPreviewIpc, createStudioIpc } from '../lib/ipc'
-import { newPreset } from '../lib/library'
-import { createDefaultRecipe } from '../lib/recipe'
+import { applyCharacterCard, newPreset } from '../lib/library'
+import { createDefaultRecipe, MAX_REFERENCES } from '../lib/recipe'
 import type { CharacterCard, TextPreset } from '../types/domain'
 
 const card: CharacterCard = {
@@ -93,6 +93,94 @@ describe('Local creative library', () => {
     expect(erase).toHaveBeenCalledTimes(2)
     expect(screen.queryByLabelText('已挂载词条')).not.toBeInTheDocument()
     expect(await client.listSnippets()).toHaveLength(0)
+  })
+
+  it('keeps a new snippet through gallery navigation and confirms before replacing its draft', async () => {
+    const client = createPreviewIpc()
+    const saved = await client.upsertSnippet({ id: '', name: '日出', text: 'sunrise' })
+    vi.spyOn(client, 'upsertSnippet').mockRejectedValueOnce({ code: 'Database' })
+    const user = userEvent.setup()
+    render(<App client={client} />)
+    await screen.findByLabelText('编辑词条 日出')
+    change('词条名称', '日落')
+    change('词条内容', 'sunset')
+    await user.click(button('图库'))
+    await user.click(button('工作台'))
+    expect(screen.getByLabelText('词条内容')).toHaveValue('sunset')
+    await user.click(screen.getByLabelText('编辑词条 日出'))
+    expect(dialog().getByText(/日出/)).toBeVisible()
+    await user.keyboard('{Escape}')
+    expect(screen.getByLabelText('词条名称')).toHaveValue('日落')
+    await user.click(screen.getByLabelText('编辑词条 日出'))
+    await user.click(dialogButton('放弃草稿并编辑'))
+    expect(screen.getByLabelText('词条内容')).toHaveValue('sunrise')
+    change('词条名称', '晨光')
+    await user.click(button('保存词条修改'))
+    expect(screen.getByRole('alert')).toHaveTextContent('磁盘')
+    await user.click(button('取消编辑'))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(await client.listSnippets()).toEqual([saved])
+  })
+
+  it('preserves authored whitespace when renaming a snippet and rejects empty fragments', async () => {
+    const client = createPreviewIpc()
+    const saved = await client.upsertSnippet({ id: '', name: '原名', text: '  1.2::ink::,\n{mist}, \n' })
+    const user = userEvent.setup()
+    render(<App client={client} />)
+    await user.click(await screen.findByLabelText('编辑词条 原名'))
+    change('词条名称', '  水墨  ')
+    await user.click(button('保存词条修改'))
+    expect(await client.listSnippets()).toEqual([{ ...saved, name: '水墨' }])
+    change('词条名称', '空白')
+    change('词条内容', ', ,\n')
+    expect(button('新建词条')).toBeDisabled()
+  })
+
+  it('keeps changes to card bindings on reselect and asks before editing another card', async () => {
+    const client = createPreviewIpc()
+    await client.upsertCharacterCard(structuredClone(card))
+    await client.upsertCharacterCard({ ...card, id: 'other', name: '晴天' })
+    const user = userEvent.setup()
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('tab', { name: '角色卡' }))
+    await user.click(screen.getByLabelText('编辑角色卡 雨夜'))
+    await user.selectOptions(screen.getByLabelText('角色卡参考绑定'), 'none')
+    await user.click(screen.getByLabelText('编辑角色卡 雨夜'))
+    expect(screen.getByLabelText('角色卡参考绑定')).toHaveValue('none')
+    await user.click(screen.getByLabelText('编辑角色卡 晴天'))
+    await user.click(dialogButton('取消'))
+    expect(screen.getByLabelText('角色卡名称')).toHaveValue('雨夜')
+    expect(screen.getByLabelText('角色卡参考绑定')).toHaveValue('none')
+    await user.selectOptions(screen.getByLabelText('角色卡参考绑定'), 'keep')
+    await user.click(screen.getByLabelText('编辑角色卡 晴天'))
+    expect(screen.getByLabelText('角色卡名称')).toHaveValue('晴天')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('retains the selected tab and edited wildcard across views, then updates only that record', async () => {
+    const client = createPreviewIpc()
+    const first = await client.upsertWildcard({ id: '', name: 'season', entries: ['winter'] })
+    const second = await client.upsertWildcard({ id: '', name: 'time', entries: ['dawn'] })
+    const user = userEvent.setup()
+    render(<App client={client} />)
+    await user.click(await screen.findByRole('tab', { name: '词条库' }))
+    await user.keyboard('{End}')
+    expect(screen.getByRole('tab', { name: '通配符' })).toHaveFocus()
+    await user.click(screen.getByLabelText('编辑通配符 season'))
+    change('通配符候选项', 'summer\nspring')
+    await user.click(screen.getByLabelText('编辑通配符 time'))
+    await user.click(dialogButton('取消'))
+    change('搜索素材', 'WINTER')
+    await user.click(button('图库'))
+    await user.click(button('工作台'))
+    expect(screen.getByLabelText('搜索素材')).toHaveValue('WINTER')
+    expect(screen.getByLabelText('通配符候选项')).toHaveValue('summer\nspring')
+    await user.click(button('更新通配符'))
+    const wildcards = await client.listWildcards()
+    expect(wildcards).toHaveLength(2)
+    expect(wildcards).toEqual(expect.arrayContaining([
+      { ...first, entries: ['summer', 'spring'] }, second,
+    ]))
   })
 
   it('saves the selected artist text or the entire raw prompt, then appends only to Base', async () => {
@@ -348,6 +436,25 @@ describe('Wardrobe', () => {
 })
 
 describe('Character Cards', () => {
+  it('retains existing Vibe settings, compares sources without IDs and rejects overflowing cards atomically', () => {
+    const recipe = createDefaultRecipe()
+    const current = { ...card.vibes[0], strength: 0.2 }
+    const legacy = { ...current, id: '' }
+    const other = { ...legacy, imageBase64: 'AQ==' }
+    recipe.vibes = [current, legacy]
+    const result = applyCharacterCard(recipe, { ...card, vibes: [...card.vibes, { ...legacy }, other] })
+    if (typeof result === 'string') throw new Error(result)
+    expect(result.vibes).toEqual([current, legacy, other])
+    expect(result.vibes[2]).not.toBe(other)
+    expect(recipe.vibes).toEqual([current, legacy])
+
+    recipe.vibes = Array.from({ length: MAX_REFERENCES }, (_, i) => ({ ...current, id: String(i) }))
+    expect(applyCharacterCard(recipe, card)).toContain('未更改配方')
+    expect(recipe.vibes).toHaveLength(MAX_REFERENCES)
+    expect(recipe.characters).toEqual([])
+    expect(recipe.preciseReferences).toEqual([])
+  })
+
   it('closes a pending save when an imported recipe replaces the character at the same index', async () => {
     const client = createPreviewIpc()
     const restored = createDefaultRecipe()

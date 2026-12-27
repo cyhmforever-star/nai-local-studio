@@ -1,4 +1,4 @@
-import { type ChangeEvent } from 'react'
+import { useLayoutEffect, useRef, type ChangeEvent } from 'react'
 import { VIBE_FILES } from '../lib/importRecipe'
 import type { Library } from '../lib/useLibrary'
 import {
@@ -34,7 +34,6 @@ import type {
 import {
   clampDimension64,
   computeEffectiveState,
-  fileToBase64,
   fileToDataUrl,
   isV5FullFamily,
   isV5Model,
@@ -51,6 +50,7 @@ import { LibraryPanel } from './LibraryPanel'
 
 interface LeftInspectorProps {
   recipe: GenerationRecipe
+  restoreRevision: { current: number }
   settings: StudioSettings
   busy: boolean
   library: Library
@@ -66,6 +66,7 @@ interface LeftInspectorProps {
 
 export function LeftInspector({
   recipe,
+  restoreRevision,
   settings,
   busy,
   library,
@@ -82,6 +83,12 @@ export function LeftInspector({
   const v5FullSelected = isV5FullFamily(recipe.model)
   const authoredEffort: EffortMode =
     recipe.model === 'nai-diffusion-5-full-medium' ? 'medium' : recipe.effort
+  const baseRead = useRef(0)
+  const referenceReads = useRef<{ revision: number; tail: Promise<void> } | null>(null)
+
+  // Setting a workbench image, even if later cleared, supersedes the file picker.
+  useLayoutEffect(() => () => { baseRead.current++ }, [recipe.img2img])
+  useLayoutEffect(() => () => { referenceReads.current = null }, [])
 
   function selectModelFamily(target: ModelId) {
     onChangeRecipe((prev) => {
@@ -131,39 +138,59 @@ export function LeftInspector({
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    const dataUrl = await fileToDataUrl(file)
-    onChangeRecipe((prev) => ({
-      ...prev,
-      img2img: {
-        imageBase64: dataUrl,
-        strength: prev.img2img?.strength ?? 0.65,
-        noise: prev.img2img?.noise ?? 0.0,
-      },
-    }))
+    const revision = restoreRevision.current
+    const request = ++baseRead.current
+    const dataUrl = await fileToDataUrl(file).catch(() => null)
+    if (request !== baseRead.current || revision !== restoreRevision.current) return
+    if (!dataUrl) {
+      library.notify('无法读取重绘底图，请重新选择图片。')
+      return
+    }
+    onChangeRecipe((prev) => {
+      if (prev.img2img !== recipe.img2img) return prev
+      return {
+        ...prev,
+        img2img: {
+          imageBase64: dataUrl,
+          strength: prev.img2img?.strength ?? 0.65,
+          noise: prev.img2img?.noise ?? 0.0,
+        },
+      }
+    })
   }
 
-  async function handleReferenceUpload(e: ChangeEvent<HTMLInputElement>) {
+  function handleReferenceUpload(e: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? [])
     e.target.value = ''
     if (files.length === 0) return
-    const encoded = await Promise.all(files.map(async (f) => ({
-      dataUrl: await fileToDataUrl(f),
-      rawBase64: await fileToBase64(f),
-    })))
-    onChangeRecipe((prev) => {
-      const remaining = Math.max(0, MAX_REFERENCES - prev.preciseReferences.length)
-      const additions: PreciseReference[] = encoded.slice(0, remaining).map((item) => ({
-        imageBase64: item.dataUrl || item.rawBase64,
-        kind: 'character&style',
-        strength: 0.75,
-        fidelity: 1.0,
-        preferSameOutfit: false,
-        enabled: true,
-      }))
-      return {
-        ...prev,
-        preciseReferences: [...prev.preciseReferences, ...additions],
+    // Read concurrently but append whole batches in selection order. A new
+    // recipe must never wait for (or receive) a previous recipe's files.
+    const revision = restoreRevision.current
+    if (referenceReads.current?.revision !== revision) {
+      referenceReads.current = { revision, tail: Promise.resolve() }
+    }
+    const queue = referenceReads.current
+    const reading = Promise.all(files.slice(0, MAX_REFERENCES).map(fileToDataUrl)).catch(() => null)
+    queue.tail = queue.tail.then(async () => {
+      const urls = await reading
+      if (queue !== referenceReads.current || revision !== restoreRevision.current) return
+      if (!urls) {
+        library.notify('有参考图无法读取，本批未添加，请重新选择图片。')
+        return
       }
+      onChangeRecipe((prev) => {
+        const remaining = MAX_REFERENCES - prev.preciseReferences.length
+        if (remaining <= 0) return prev
+        const additions: PreciseReference[] = urls.slice(0, remaining).map((imageBase64) => ({
+          imageBase64,
+          kind: 'character&style',
+          strength: 0.75,
+          fidelity: 1.0,
+          preferSameOutfit: false,
+          enabled: true,
+        }))
+        return { ...prev, preciseReferences: [...prev.preciseReferences, ...additions] }
+      })
     })
   }
 
@@ -267,7 +294,7 @@ export function LeftInspector({
                 className={authoredEffort === 'medium' ? 'active' : ''}
                 onClick={() => selectEffort('medium')}
               >
-                Medium (14步极速)
+                Medium <span>(14步极速)</span>
               </button>
               <button
                 type="button"
@@ -275,7 +302,7 @@ export function LeftInspector({
                 className={authoredEffort === 'high' ? 'active' : ''}
                 onClick={() => selectEffort('high')}
               >
-                High (标准高精)
+                High <span>(标准高精)</span>
               </button>
             </div>
 

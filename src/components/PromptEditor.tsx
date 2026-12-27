@@ -83,9 +83,10 @@ export function PromptEditor({
 
   function insertTokenAtCursor(token: string) {
     const el = textareaRef.current
+    if (!el || el.disabled) return
     const current = latestValueRef.current
-    const start = el?.selectionStart ?? current.length
-    const end = el?.selectionEnd ?? start
+    const start = el.selectionStart
+    const end = el.selectionEnd
     const before = current.slice(0, start)
     const after = current.slice(end)
     const needsLeadSep = before.trim().length > 0 && !/,\s*$/.test(before)
@@ -97,7 +98,7 @@ export function PromptEditor({
     const nextCaret = cleanBefore.length + prefix.length + token.length + suffix.length
     pendingSelectionRef.current = { start: nextCaret, end: nextCaret }
     onChange(nextText)
-    el?.focus()
+    el.focus()
   }
 
   const insertImplRef = useRef(insertTokenAtCursor)
@@ -108,17 +109,20 @@ export function PromptEditor({
   }, [])
 
   function handleFocus() {
+    if (disabled) return
     unregisterInserterRef.current?.()
     unregisterInserterRef.current = onRegisterInserter?.(stableInserter)
   }
 
-  // Clean up registered inserter on unmount so stale closures never clobber restored prompts
-  useEffect(() => {
+  // A disabled UC field and a removed editor must both release the insertion
+  // target and discard in-flight weight adjustments before the next edit.
+  useLayoutEffect(() => {
     return () => {
+      weightSeqRef.current++
       unregisterInserterRef.current?.()
       unregisterInserterRef.current = undefined
     }
-  }, [])
+  }, [disabled])
 
   useEffect(() => {
     if (!tokenSpan || disabled) {
@@ -171,7 +175,7 @@ export function PromptEditor({
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     const el = textareaRef.current
-    if (!el || document.querySelector('dialog[open]')) return
+    if (!el || el.disabled || document.querySelector('dialog[open]')) return
 
     if ((e.metaKey || e.ctrlKey) && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       e.preventDefault()
@@ -196,7 +200,8 @@ export function PromptEditor({
       void client
         .adjustTagWeight(value, selStart, selEnd, delta)
         .then((remote) => {
-          if (seq === weightSeqRef.current && latestValueRef.current === localAdjusted.prompt
+          if (seq === weightSeqRef.current && textareaRef.current?.id === id
+            && latestValueRef.current === localAdjusted.prompt
             && remote.prompt !== localAdjusted.prompt) {
             pendingSelectionRef.current = {
               start: remote.selectionStart,
