@@ -8,6 +8,7 @@ import type {
   GenerationRecipe,
   ModelId,
   QualityTags,
+  Snippet,
   TagWeightAdjustment,
   UcPreset,
   XyParameter,
@@ -610,7 +611,15 @@ export function estimateCostLocal(
   )
 }
 
-export function expandXyRecipesLocal(spec: XySweepSpec): GenerationRecipe[] {
+/** Trim only join edges. Commas inside weights, lettering or choices belong to the author. */
+export function appendPrompt(current: string, addition: string): string {
+  const fragment = addition.replace(/^[,\s]+|[,\s]+$/g, '')
+  if (!fragment) return current
+  const head = current.replace(/[,\s]+$/g, '')
+  return head ? `${head}, ${fragment}` : fragment
+}
+
+export function expandXyRecipesLocal(spec: XySweepSpec, snippets: readonly Snippet[]): GenerationRecipe[] {
   const rows = spec.y ? spec.y.values.length : 1
   const cols = spec.x.values.length
   const total = rows * cols
@@ -634,10 +643,24 @@ export function expandXyRecipesLocal(spec: XySweepSpec): GenerationRecipe[] {
   const applyAxis = (r: GenerationRecipe, param: XyParameter, raw: string) => {
     const val = raw.trim()
     switch (param) {
-      case 'snippet':
-        if (val.startsWith('id:')) r.snippetIds = [...r.snippetIds, val.slice(3).trim()]
-        else r.prompt = r.prompt.trim() ? `${r.prompt.trim()}, ${val}` : val
+      case 'snippet': {
+        // Match native XY axes. Bare saved IDs and id: mount a snippet,
+        // while text: forces literal text even if it matches a saved ID.
+        const explicit = val.startsWith('id:')
+        const literal = val.startsWith('text:')
+        const id = explicit ? val.slice(3).trim() : val
+        const saved = !literal && snippets.some((s) => s.id === id)
+        if (explicit || saved) {
+          if (!id) throw { code: 'Validation', data: '请填写 XY 词条 ID' }
+          if (!saved) throw { code: 'NotFound', data: 'XY 词条已不存在，请重新选择。' }
+          r.snippetIds.push(id)
+        } else {
+          const text = literal ? val.slice(5) : val
+          if (!/[^,\s]/.test(text)) throw { code: 'Validation', data: '请填写 XY 词条内容' }
+          r.prompt = appendPrompt(r.prompt, text)
+        }
         break
+      }
       case 'sampler':
         r.sampler = val.startsWith('k_') ? val : `k_${val.toLowerCase().replace(/\s+/g, '_')}`
         break

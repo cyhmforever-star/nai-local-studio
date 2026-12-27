@@ -1,5 +1,5 @@
 import type { CharacterCard, CharacterPrompt, GenerationRecipe, Outfit, TextPreset } from '../types/domain'
-import { computeEffectiveState, MAX_REFERENCES } from './recipe'
+import { appendPrompt, computeEffectiveState, MAX_REFERENCES } from './recipe'
 
 export type ReferenceBinding = 'keep' | 'current' | 'none'
 
@@ -18,14 +18,6 @@ export function validPreset(preset: TextPreset): boolean {
     case 'outfit': return positive
     default: return false
   }
-}
-
-/** Trim only join edges. Commas inside weights, lettering or choices belong to the author. */
-export function appendPrompt(current: string, addition: string): string {
-  const fragment = addition.replace(/^[,\s]+|[,\s]+$/g, '')
-  if (!fragment) return current
-  const head = current.replace(/[,\s]+$/g, '')
-  return head ? `${head}, ${fragment}` : fragment
 }
 
 export function outfitSnapshot({ name, prompt, negativePrompt }: Outfit): Outfit {
@@ -80,9 +72,11 @@ export function applyCharacterCard(recipe: GenerationRecipe, card: CharacterCard
   }
   const vibes = [...recipe.vibes]
   for (const vibe of card.vibes) {
-    if (!vibes.some((v) => (vibe.id && v.id === vibe.id) || JSON.stringify(v) === JSON.stringify(vibe))) {
-      vibes.push(structuredClone(vibe))
-    }
+    // Serializing two full source images for every mismatch stalls the editor.
+    const exists = vibes.some((v) => v.id || vibe.id
+      ? v.id === vibe.id
+      : JSON.stringify(v) === JSON.stringify(vibe))
+    if (!exists) vibes.push(structuredClone(vibe))
   }
   if (preciseReferences.length > MAX_REFERENCES || vibes.length > MAX_REFERENCES) {
     return `载入后精准参考或 Vibe 将超过 ${MAX_REFERENCES} 个，未更改配方。`

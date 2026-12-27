@@ -16,6 +16,7 @@ import type {
   ModelId,
   QueueItem,
   QueueRow,
+  ResolvedPrompt,
   ReverseImportResult,
   Snippet,
   StudioError,
@@ -30,9 +31,10 @@ import type {
   Wildcard,
   XySweepSpec,
 } from '../types/domain'
-import { appendPrompt, validPreset } from './library'
+import { validPreset } from './library'
 import {
   adjustTagWeightPure,
+  appendPrompt,
   computeEffectiveState,
   createDefaultRecipe,
   estimateBatchCostLocal,
@@ -389,9 +391,16 @@ function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
     : typeof commentObj.prompt === 'string'
       ? commentObj.prompt
       : ''
-  recipe.prompt = basePrompt
-    .replace(/,\s*very aesthetic,\s*(?:masterpiece|amazing quality),\s*no text(?:,\s*-0\.8::feet::,\s*rating:general)?/gi, '')
-    .trim()
+  // XY metadata explicitly disables automatic presets. Matching text is authored.
+  if (commentObj.tag_hint_qt === 0) {
+    recipe.qualityTags = 'none'
+    recipe.prompt = basePrompt
+  } else {
+    recipe.prompt = basePrompt
+      .replace(/,\s*very aesthetic,\s*(?:masterpiece|amazing quality),\s*no text(?:,\s*-0\.8::feet::,\s*rating:general)?/gi, '')
+      .trim()
+  }
+  if (commentObj.tag_hint_uc_preset === 0) recipe.ucPreset = 'none'
   recipe.negativePrompt = typeof v4Neg?.caption?.base_caption === 'string'
     ? v4Neg.caption.base_caption
     : typeof commentObj.uc === 'string'
@@ -417,7 +426,7 @@ function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
     ? (commentObj.characterPrompts as {
         prompt?: string
         uc?: string
-        center?: { x: number; y: number }
+        center?: { x: number; y: number } | null
         enabled?: boolean
       }[])
     : []
@@ -427,7 +436,7 @@ function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
       uc: String(c.uc ?? ''),
       position: c.center && typeof c.center.x === 'number' && typeof c.center.y === 'number'
         ? { x: c.center.x, y: c.center.y }
-        : { x: 0.5, y: 0.5 },
+        : null,
       enabled: c.enabled !== false,
     }))
   } else if (Array.isArray(v4Prompt?.caption?.char_captions)) {
@@ -435,7 +444,7 @@ function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
     recipe.characters = v4Prompt.caption.char_captions.map((c, idx): CharacterPrompt => ({
       prompt: String(c.char_caption ?? ''),
       uc: String(negChars[idx]?.char_caption ?? ''),
-      position: c.centers?.[0] ?? { x: 0.5, y: 0.5 },
+      position: c.centers?.[0] ?? null,
       enabled: true,
     }))
   }
@@ -555,7 +564,29 @@ function parseVibeBytes(bytes: Uint8Array, fileName: string): VibeItem[] {
   })
 }
 
-function extractPromptTags(recipe: GenerationRecipe): string[] {
+// Match the native library's per-field recursion and UTF-8 byte limits.
+// Expand tokens by name so nested entries do not depend on creation order.
+function expandPreviewWildcards(text: string, entries: Map<string, string[]>): string {
+  if (!text.includes('__')) return text
+  const encoder = new TextEncoder()
+  let remaining = 1024 * 1024
+  function expand(value: string, stack: string[]): string {
+    remaining -= encoder.encode(value).length
+    if (remaining < 0) {
+      throw { code: 'Validation', data: '通配符展开内容过大' } satisfies StudioError
+    }
+    if (stack.length === 4) return value
+    return value.replace(/__([^,|\r\n]+?)__/g, (token, rawName: string) => {
+      const name = rawName.trim()
+      const options = entries.get(name)
+      if (!options?.length || stack.includes(name)) return token
+      return expand(options[Math.floor(Math.random() * options.length)], [...stack, name])
+    })
+  }
+  return expand(text, [])
+}
+
+function extractPromptTags(recipe: Pick<ResolvedPrompt, 'prompt' | 'characters'>): string[] {
   const segments = [
     recipe.prompt,
     ...recipe.characters.filter((c) => c.enabled).map((c) => c.prompt),
@@ -590,6 +621,11 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
   let hasToken = false
   let account: AccountState | null = subscription ?? null
   let queue: QueueItem[] = []
+  // A cell's recipe is stable across queue transitions. Keep the sheet's
+  // shared base off the emitted rows and release it with the last cell.
+  const sheets = new WeakMap<GenerationRecipe, {
+    base: GenerationRecipe; columns: number; rows: number; remaining: number
+  }>()
   let queuePaused = false
   let workerRunning = false
   let snippets: Snippet[] = []
@@ -623,15 +659,30 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     }
   }
 
-  function expandText(text: string): string {
-    for (const w of wildcards) {
-      if (w.entries.length > 0) {
-        const pattern = new RegExp(`__${w.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}__`, 'g')
-        text = text.replace(pattern, () => w.entries[0])
-      }
+  function resolvePreview(recipe: GenerationRecipe, seed: number, medium: boolean): ResolvedPrompt {
+    const entries = new Map(wildcards.map((w) => [w.name, w.entries]))
+    function resolveText(text: string, addition = '') {
+      const merged = appendPrompt(expandPreviewWildcards(text, entries), expandPreviewWildcards(addition, entries))
+      return merged.replace(/\|\|([\s\S]*?)\|\|/g, (_, group: string) => {
+        const options = group.split('|')
+        return options[Math.floor(Math.random() * options.length)]
+      })
     }
-    text = text.replace(/\|\|([^|]+)(?:\|[^|]+)*\|\|/g, '$1')
-    return text
+    const base = recipe.snippetIds.reduce((text, id) => {
+      const snippet = snippets.find((s) => s.id === id)
+      if (!snippet) throw { code: 'Validation', data: '请在工作台卸载缺失的词条后重新入队' } satisfies StudioError
+      return appendPrompt(text, snippet.text)
+    }, recipe.prompt)
+    return {
+      prompt: resolveText(base),
+      negativePrompt: medium ? '' : resolveText(recipe.negativePrompt),
+      seed,
+      characters: recipe.characters.filter((c) => c.enabled).map(({ outfit, ...c }) => ({
+        ...c,
+        prompt: resolveText(c.prompt, outfit?.prompt).replace('1girl', 'girl').replace('1boy', 'boy'),
+        uc: medium ? '' : resolveText(c.uc, outfit?.negativePrompt),
+      })).filter((c) => c.prompt !== ''),
+    }
   }
 
   function enqueuePreview(recipes: GenerationRecipe[], token: string | null, sweepId: string | null) {
@@ -674,17 +725,15 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       const seed = runningItem.recipe.seed ?? (100000 + Math.floor(Math.random() * 899999))
       const { recipe } = runningItem
       const { effectiveSteps: totalSteps, effectiveModel, effectiveMedium } = computeEffectiveState(recipe)
-      const resolvedPrompt = expandText(recipe.snippetIds.reduce((text, id) =>
-        appendPrompt(text, snippets.find((s) => s.id === id)?.text ?? ''), recipe.prompt))
-      const resolved = {
-        prompt: resolvedPrompt,
-        negativePrompt: effectiveMedium ? '' : expandText(recipe.negativePrompt),
-        seed,
-        characters: recipe.characters.filter((c) => c.enabled).map(({ outfit, ...c }) => ({
-          ...c,
-          prompt: expandText(appendPrompt(c.prompt, outfit?.prompt ?? '')),
-          uc: effectiveMedium ? '' : expandText(appendPrompt(c.uc, outfit?.negativePrompt ?? '')),
-        })),
+      let resolved: ResolvedPrompt
+      try {
+        resolved = resolvePreview(recipe, seed, effectiveMedium)
+      } catch (error) {
+        queue[idx] = { ...runningItem, status: 'Failed', resolved: null, error: errorMessage(error) }
+        emit('QueueUpdated', [...queue])
+        workerRunning = false
+        runPreviewWorker()
+        return
       }
       queue = queue.map((item, i) => (
         i === idx ? { ...item, status: 'Running', resolved } : item
@@ -719,7 +768,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
           seed,
           width: runningItem.recipe.width,
           height: runningItem.recipe.height,
-          tags: extractPromptTags({ ...runningItem.recipe, ...resolved }),
+          tags: extractPromptTags(resolved),
           starred: false,
           recipe: structuredClone(runningItem.recipe),
           resolved,
@@ -735,23 +784,39 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
             : item
         ))
 
-        if (runningItem.sweepId) {
-          const sweepItems = queue.filter((q) => q.sweepId === runningItem.sweepId)
-          if (sweepItems.length > 0 && sweepItems.every((q) => q.status === 'Completed')) {
+        const sheet = sheets.get(recipe)
+        if (runningItem.sweepId && sheet) {
+          // A removed queue row may or may not have produced its cell. Only
+          // successful archives count towards the original sheet dimensions.
+          sheets.delete(recipe)
+          sheet.remaining -= 1
+          if (sheet.remaining === 0) {
             const gridId = previewId('xygrid')
-            const gridPrompt = resolvedPrompt ? `xy-grid, ${resolvedPrompt}` : 'xy-grid'
+            const { base } = sheet
+            // The grid describes the authored base, never a particular cell's draws.
+            const gridResolved: ResolvedPrompt = {
+              prompt: base.prompt.trim() ? `xy-grid, ${base.prompt.trim()}` : 'xy-grid',
+              negativePrompt: base.negativePrompt,
+              seed,
+              characters: base.characters.map(({ outfit, ...c }) => ({
+                ...c,
+                prompt: appendPrompt(c.prompt, outfit?.prompt ?? ''),
+                uc: appendPrompt(c.uc, outfit?.negativePrompt ?? ''),
+              })),
+            }
+            const mounted = base.snippetIds.map((id) => snippets.find((s) => s.id === id)?.text)
             const gridRecord: ArchivedImage = {
               id: gridId,
               path: `${settings.archiveDir || '/Preview/Archive'}/${gridId}_xy_grid.png`,
-              model: effectiveModel,
+              model: base.model,
               modelHash: null,
               seed,
-              width: runningItem.recipe.width * 2,
-              height: runningItem.recipe.height * 2,
-              tags: ['xy-grid', ...record.tags],
+              width: base.width * sheet.columns,
+              height: base.height * sheet.rows,
+              tags: extractPromptTags({ ...gridResolved, prompt: [gridResolved.prompt, ...mounted].join(', ') }),
               starred: false,
-              recipe: structuredClone(runningItem.recipe),
-              resolved: { ...resolved, prompt: gridPrompt },
+              recipe: base,
+              resolved: gridResolved,
               createdAt: Math.floor(Date.now() / 1000),
             }
             archived = [gridRecord, ...archived]
@@ -806,7 +871,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return estimateBatchCostLocal(Array.from({ length: count }, () => recipe), effectiveAccount())
     },
     async estimateXyCost(spec) {
-      const cells = expandXyRecipesLocal(spec)
+      const cells = expandXyRecipesLocal(spec, snippets)
       return estimateBatchCostLocal(cells, effectiveAccount())
     },
     async enqueueGeneration(recipe, count, allowPaidSpendToken = null) {
@@ -817,7 +882,20 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return enqueuePreview(recipes, allowPaidSpendToken, null)
     },
     async enqueueXySweep(spec, allowPaidSpendToken = null) {
-      return enqueuePreview(expandXyRecipesLocal(spec), allowPaidSpendToken, previewId('xy'))
+      const cells = expandXyRecipesLocal(spec, snippets)
+      const effective = computeEffectiveState(spec.recipe)
+      // Resolve promotion before dropping private inputs from the sheet.
+      const base: GenerationRecipe = structuredClone({
+        ...spec.recipe,
+        model: effective.effectiveModel,
+        effort: effective.promotedToHigh ? 'high' : spec.recipe.effort,
+        steps: effective.promotedToHigh ? effective.effectiveSteps : spec.recipe.steps,
+        seed: cells[0].seed, nSamples: 1,
+        img2img: null, preciseReferences: [], vibes: [],
+      })
+      const sheet = { base, columns: spec.x.values.length, rows: spec.y?.values.length ?? 1, remaining: cells.length }
+      for (const cell of cells) sheets.set(cell, sheet)
+      return enqueuePreview(cells, allowPaidSpendToken, previewId('xy'))
     },
     async listQueue() {
       return [...queue]
@@ -942,7 +1020,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     async getArchivedRecipe(id) {
       const img = archived.find((item) => item.id === id)
       if (!img) throw { code: 'NotFound', data: 'Archived image' } satisfies StudioError
-      return img.recipe
+      return structuredClone(img.recipe)
     },
     async getArchiveDetails(id) {
       const recipe = await this.getArchivedRecipe(id)
@@ -972,7 +1050,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return archived.length
     },
     async listSnippets() {
-      return [...snippets]
+      return structuredClone(snippets)
     },
     async upsertSnippet(snippet) {
       const cleanName = snippet.name.trim()
@@ -980,13 +1058,14 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       if (!cleanName || !cleanText) {
         throw { code: 'Validation', data: 'Snippet name and text are required' } satisfies StudioError
       }
-      const id = snippet.id.trim() || previewId('snip')
-      if (snippets.some((s) => s.id !== id && s.name.toLowerCase() === cleanName.toLowerCase())) {
+      const id = snippet.id.trim() ? snippet.id : previewId('snip')
+      // Only text_presets uses NOCASE. Legacy library names are case-sensitive.
+      if (snippets.some((s) => s.id !== id && s.name === snippet.name)) {
         throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
       }
-      const saved = { ...snippet, id, name: cleanName, text: snippet.text.trim() }
+      const saved = { ...snippet, id }
       snippets = [...snippets.filter((s) => s.id !== saved.id), saved]
-      return saved
+      return { ...saved }
     },
     async deleteSnippet(id) {
       if (!snippets.some((s) => s.id === id)) {
@@ -1031,8 +1110,8 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       if (!cleanName) {
         throw { code: 'Validation', data: 'Library ID and name are required' } satisfies StudioError
       }
-      const id = card.id.trim() || previewId('card')
-      if (characterCards.some((c) => c.id !== id && c.name.toLowerCase() === cleanName.toLowerCase())) {
+      const id = card.id.trim() ? card.id : previewId('card')
+      if (characterCards.some((c) => c.id !== id && c.name === cleanName)) {
         throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
       }
       const saved = { ...card, id, name: cleanName }
@@ -1046,10 +1125,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       characterCards = characterCards.filter((c) => c.id !== id)
     },
     async listWildcards() {
-      return [...wildcards]
+      return structuredClone(wildcards)
     },
     async upsertWildcard(wildcard) {
-      const normalizedName = wildcard.name.trim().replace(/^__+/, '').replace(/__+$/, '').trim()
+      const normalizedName = wildcard.name.trim().replace(/^(?:__)+|(?:__)+$/g, '').trim()
       if (!normalizedName || normalizedName.includes('__') || /[,\r\n|]/.test(normalizedName)) {
         throw { code: 'Validation', data: 'Invalid wildcard name' } satisfies StudioError
       }
@@ -1057,8 +1136,8 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       if (cleanedEntries.length === 0) {
         throw { code: 'Validation', data: 'Wildcard needs at least one entry' } satisfies StudioError
       }
-      const id = wildcard.id.trim() || previewId('wild')
-      if (wildcards.some((w) => w.id !== id && w.name.toLowerCase() === normalizedName.toLowerCase())) {
+      const id = wildcard.id.trim() ? wildcard.id : previewId('wild')
+      if (wildcards.some((w) => w.id !== id && w.name === normalizedName)) {
         throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
       }
       const saved = {
@@ -1068,7 +1147,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         entries: cleanedEntries,
       }
       wildcards = [...wildcards.filter((w) => w.id !== saved.id), saved]
-      return saved
+      return structuredClone(saved)
     },
     async deleteWildcard(id) {
       if (!wildcards.some((w) => w.id === id)) {

@@ -131,11 +131,13 @@ export function XySweepModal({
   }, [spec, client, costRecipe, lockedSeed])
 
   function appendQuickToken(target: 'x' | 'y', token: string) {
-    if (target === 'x') {
-      setXInput((prev) => (prev.trim() ? `${prev.trim()}, ${token}` : token))
-    } else {
-      setYInput((prev) => (prev.trim() ? `${prev.trim()}, ${token}` : token))
-    }
+    const setInput = target === 'x' ? setXInput : setYInput
+    setInput((prev) => {
+      // Keep each snippet ID on its own line even if the user adds more
+      // lines later. Commas inside an existing multiline prompt are literal.
+      if (token.startsWith('id:')) return [...parseXyValues('snippet', prev), token].join('\n')
+      return prev.trim() ? `${prev.trim()}, ${token}` : token
+    })
   }
 
   function renderQuickHelpers(param: XyParameter, target: 'x' | 'y') {
