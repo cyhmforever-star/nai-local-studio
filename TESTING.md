@@ -1,5 +1,34 @@
 # Empirical Verification & Packaging Audit (`TESTING.md`)
 
+## 0.4.0 — creative library and workbench
+
+### Local results — 2026-12-27, macOS arm64
+
+**304 offline tests passed.** This counts 132 default Rust tests, 1 opt-in Rust test, 114 Vitest tests in 8 files and 57 release tests. The default Rust run skips the opt-in case. Browser scenarios, repeated runs and package checks are additional.
+
+| Area | What passed |
+| --- | --- |
+| SQLite migration | A temporary v3 store retained settings, legacy cards, snippets, wildcards, spend reservations and a staged PNG. Recovery archived the original bytes with no gateway calls. An incompatible table caused the upgrade transaction to roll back. The exact schema test now includes `text_presets`. |
+| Generation and XY | Mounted snippets followed recipe order. Disabled characters and suspended Medium negatives skipped expansion. Reference promotion restored High behavior. Reimporting the composite PNG retained clothing text once per character without the wardrobe name. The high-entropy sheet test passed separately in 70.78 seconds. |
+| Workbench | Selection and full-text saves, duplicate handling, draft recovery, keyboard focus, editing references, moving between views, explicit outfit targets and gallery restore passed. Delayed archive, file and weight responses could not overwrite newer choices. Both XY axes kept quick-added snippet IDs separate from multi-line text. |
+| Chromium 149 and Edge 159 | Each browser passed 28 library states across 920×620 and 1440×920. Mock desktop IPC also covered a 108-item queue, long filenames, a large balance and five widths from 920 to 1440 px. No horizontal overflow was detected in the checked controls. External requests were blocked. |
+| macOS WebKit | A nonpersistent WKWebView loaded the production frontend from loopback in preview mode at both sizes. Selection, confirmed prompt replacement, dressing a character, saving a card, deleting the source outfit, simulated generation, gallery inspection and restoration passed. |
+| Update UI | Both browsers blocked installation on an unknown or busy queue, handled a missed completion event via manual refresh, allowed a delayed queue retry, and displayed scrollable notes and progress with or without a total. Update commands were mocked. |
+| Build and packaging | TypeScript, Vite, Rust formatting, locked offline Clippy with warnings denied, release consistency and shell syntax passed. Tauri CLI 2.13.1 built the local 0.4.0 arm64 app and DMG with updater artifacts disabled. Read-only DMG verification, bundle identity, version, system-only linkage and strict resource seal verification passed. |
+
+These checks used synthetic inputs, temporary storage and a fake gateway. They spent **0 Anlas** and did not open a user database, access a NovelAI account, launch an installed copy or run a Windows installer. The local DMG uses ad hoc signing. Public updater signatures and platform code signing are separate checks.
+
+### Reproducing the checks
+
+Use the [offline commands below](#reproduce-from-the-repository-root). Run them in the checkout to be tested with cached dependencies. The local toolchain used Rust 1.101.0, Node.js 24.13.0 and Python 3.14.2.
+
+1. In browser preview, save a selection containing weights and line breaks. Copy a snippet to an artist string and check that the source remains. Save both raw prompt fields in Medium, switch to High, cancel a replacement, then confirm it. Check that Seed and mounted snippets stay unchanged.
+2. Give the second of two characters an outfit. Save a card without references, change and delete the source, then restore the card. Check the snapshot and remove it. The original character text and independent negative prompt must remain.
+3. In a temporary or simulated archive, verify the character and clothing fields separately in the gallery. Restore a recipe while another read is pending. Toggle only Seed after a selective import and verify subsequent text edits survive.
+4. Before upgrading existing data, follow the [backup instructions](README.md#upgrade). For a release, verify both native CI jobs on the exact main commit before creating its annotated tag. Follow the [update acceptance checklist](#update-acceptance-checklist) for the public assets.
+
+---
+
 ## 0.3.0 — signed desktop updates
 
 ### Local results — 2026-12-26, macOS arm64
@@ -51,7 +80,8 @@ On Apple Silicon, verify a local build **without** creating official updater art
 
 ```bash
 CI=true CARGO_NET_OFFLINE=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
-bash scripts/verify-macos-dmg.sh 'src-tauri/target/release/bundle/dmg/NAI Local Studio_0.3.0_aarch64.dmg'
+version=$(node -p "require('./package.json').version")
+bash scripts/verify-macos-dmg.sh "src-tauri/target/release/bundle/dmg/NAI Local Studio_${version}_aarch64.dmg"
 ```
 
 ### Update acceptance checklist

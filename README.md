@@ -10,7 +10,7 @@
 
 ## 安装与升级
 
-**升级到 0.4.0 前，请先退出应用并按下文备份整个数据目录和自选图库。** 首次启动会把数据库升级到 SQLite v4。0.3.0 用户可在备份后重新打开应用检查更新。0.2.0 及更早版本没有更新入口，可直接手动安装[最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest)。
+**升级到 0.4.0 前，请先退出应用并按下文备份整个数据目录和自选图库。** 首次启动会把本地数据库结构升级至第 4 版。0.3.0 用户可在备份后重新打开应用检查更新。0.2.0 及更早版本没有更新入口，可直接手动安装[最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest)。
 
 | 平台 | 首次安装或手动升级 |
 | --- | --- |
@@ -31,7 +31,7 @@
    - macOS：`~/Library/Application Support/com.cyhm.nai-desktop-studio/`
    - Windows：`%APPDATA%\com.cyhm.nai-desktop-studio\`
 2. **核对 SHA-256，再安装。** Apple Silicon 选 `nai-local-studio-macos-arm64.dmg`；Windows x64 在 `nai-local-studio-windows-x64-setup.exe` 与 `nai-local-studio-windows-x64.msi` 中选一种，升级时优先沿用原安装方式。在下载目录运行 `shasum -a 256 nai-local-studio-macos-arm64.dmg` 或 PowerShell `Get-FileHash .\nai-local-studio-windows-x64-setup.exe -Algorithm SHA256`（MSI 请换文件名），与清单对应行比较。校验和不等于发行者签名：macOS 未使用 Developer ID 或公证，Windows 未配置 Authenticode。若来源、校验和或系统策略有疑问，请停止安装，不要关闭系统防护。
-3. **首次启动自动迁移，不重写 PNG。** 0.4.0 将旧库迁移到 SQLite v4，保留既有预设、设置、队列与图库索引。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。若要退回 0.3.0，先退出程序，另存升级后新增的图片与素材，再恢复旧程序和升级前的整份 v3 备份；不要用旧程序打开 v4 数据库。
+3. **首次启动自动迁移，不重写 PNG。** 0.4.0 将本地数据库结构升级至第 4 版（SQLite `user_version = 4`），保留既有预设、设置、队列与图库索引。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。若要退回 0.3.0，先退出程序，另存升级后新增的图片与素材，再恢复旧程序和升级前的整份 v3 备份；不要用旧程序打开 v4 数据库。
 4. **核对图库和暂停任务。** 图库拒绝读取或删除已检测到替换、为符号链接或超过 128 MiB 的文件。用 Finder 或资源管理器核对后，必要时选「仅移出索引」并重新扫描。未发任务可能处于暂停状态；`MaybeProcessed` 表示服务端可能已经扣费，先检查余额与收图情况。标有「仅重试本地归档」或「仅重试本地拼图」的操作不会重新请求生成。
 
 ---
@@ -58,7 +58,7 @@ flowchart LR
 
   subgraph Storage["三层本地持久化存储"]
     Vault["OS Credential Vault (macOS Keychain / Windows Credential Manager)"]
-    SQLite["Bundled SQLite v4 素材库、索引、恢复记录与 Vibe 缓存"]
+    SQLite["SQLite（结构版本 4）素材库、索引、恢复记录与 Vibe 缓存"]
     PNGDir["开放无损 PNG 归档目录 (Finder / Explorer / Eagle 直读)"]
   end
 
