@@ -13,7 +13,7 @@ export function OutfitSnapshot({ outfit, index, medium, onRemove }: OutfitSnapsh
     <div className="outfit-snapshot" id={onRemove ? `outfit-${index}` : undefined}
       role="group" aria-label={`角色 #${index + 1} ${onRemove ? '当前穿搭' : '归档穿搭'}`}>
       <div className="section-header">
-        <strong><Shirt /> {outfit.name}</strong>
+        <strong><Shirt /> <span>{outfit.name}</span></strong>
         {onRemove && (
           <button type="button" className="chip-btn" aria-label={`角色 #${index + 1} 移除穿搭`}
             onClick={onRemove}><X /> 移除穿搭</button>

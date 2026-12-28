@@ -1,14 +1,13 @@
 //! Conservative preflight: only single-image requests qualify for Opus.
 //! A batch pays once per distinct missing Vibe encoding, not once per image.
 use crate::{
-    domain::{
-        AccountState, AccountType, CostEstimate, CostLineItem, GenerationRecipe, ModelId, VibeItem,
-    },
+    domain::{AccountState, CostEstimate, CostLineItem, GenerationRecipe, ModelId, VibeItem},
     protocol::presets::{matching_encoding, vibe_params_sha256, GenerationPlan},
+    vibe::{base64_payload, params_sha256},
     StudioError, StudioResult,
 };
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 pub const AREA: f64 = 2.951823174884865e-6;
 pub const STEP_AREA: f64 = 5.753298233447344e-7;
@@ -36,17 +35,19 @@ fn per_sample(plan: &GenerationPlan<'_>, strength: f64) -> StudioResult<u64> {
     Ok(cost)
 }
 
-fn free_sample(plan: &GenerationPlan<'_>, account: Option<&AccountState>) -> bool {
+pub(crate) fn has_opus_quota(account: Option<&AccountState>, model: ModelId) -> bool {
     account.is_some_and(|a| {
         !a.stale
             && a.is_opus
-            && (matches!(a.account_type, Some(AccountType::Named(_)))
-                || a.expires_at
-                    .is_none_or(|end| end > chrono::Utc::now().timestamp()))
-            && plan.width * plan.height <= OPUS_FREE_MAX_PIXELS
-            && plan.steps <= OPUS_FREE_MAX_STEPS
-            && (!plan.model.is_v5() || a.usage_battery.available == Some(true))
+            && a.qualifies_for_opus()
+            && (!model.is_v5() || a.usage_battery.available == Some(true))
     })
+}
+
+fn free_sample(plan: &GenerationPlan<'_>, account: Option<&AccountState>) -> bool {
+    plan.width * plan.height <= OPUS_FREE_MAX_PIXELS
+        && plan.steps <= OPUS_FREE_MAX_STEPS
+        && has_opus_quota(account, plan.model)
 }
 
 fn add(estimate: &mut CostEstimate, label: &str, quantity: u32, unit_anlas: u64) {
@@ -105,6 +106,14 @@ pub(crate) struct BatchPrice {
     pub opus_discount: u64,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum EncodingSource<'a> {
+    Image(Cow<'a, str>),
+    // A standalone estimate may have only a placeholder. A supplied ID must
+    // never collide with the actual bytes of a different paid encoding.
+    Placeholder(&'a str),
+}
+
 pub(crate) fn price_batch(
     recipes: &[&GenerationRecipe],
     account: Option<&AccountState>,
@@ -120,7 +129,11 @@ pub(crate) fn price_batch(
         let plan = GenerationPlan::new(recipe)?;
         let strength = recipe.img2img.as_ref().map_or(1.0, |img| img.strength);
         let unit = per_sample(&plan, strength)?;
-        let discount = u32::from(recipe.n_samples == 1 && free_sample(&plan, account));
+        // NovelAI's Opus terms exclude generation with a base image.
+        // Keep reference-only surcharges separate from Img2Img.
+        let discount = u32::from(
+            recipe.img2img.is_none() && recipe.n_samples == 1 && free_sample(&plan, account),
+        );
         let paid = recipe.n_samples.saturating_sub(discount);
         opus_discount += u64::from(discount) * unit;
         add(&mut estimate, "Opus free generation", discount, 0);
@@ -145,21 +158,22 @@ pub(crate) fn price_batch(
 
         let mut uncached = 0;
         for vibe in plan.vibes {
-            let params = vibe_params_sha256(vibe);
-            // Use actual image content when available. User-provided names or
-            // identifiers alone cannot collapse distinct paid encodings.
-            let source = vibe
-                .image_base64
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!vibe.id.is_empty()).then_some(vibe.id.as_str()));
-            if matching_encoding(vibe, plan.model, &params).is_some()
-                || cached(vibe, plan.model, &params)?
+            let portable = vibe_params_sha256(vibe);
+            if matching_encoding(vibe, plan.model, &portable).is_some()
+                || cached(vibe, plan.model, &portable)?
             {
                 continue;
             }
-            if let Some(src) = source {
-                if !seen.insert((src, plan.model, params)) {
+            // After cache validation, strict STANDARD Base64 uniquely identifies
+            // the decoded bytes. Borrow the payload instead of decoding it twice.
+            let source = match vibe.image_base64.as_deref().filter(|s| !s.is_empty()) {
+                Some(raw) => Some(EncodingSource::Image(base64_payload(raw))),
+                None if !vibe.id.is_empty() => Some(EncodingSource::Placeholder(&vibe.id)),
+                None => None,
+            };
+            if let Some(source) = source {
+                let canonical = params_sha256(vibe.information_extracted, vibe.mask.as_deref());
+                if !seen.insert((source, plan.model, canonical)) {
                     continue;
                 }
             }

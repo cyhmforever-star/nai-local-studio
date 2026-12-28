@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { TextPreset } from '../types/domain'
+import type { StudioError, TextPreset } from '../types/domain'
 import { errorMessage, type StudioIpc } from './ipc'
 import { presetLabels, type ReferenceBinding } from './library'
 
@@ -11,18 +11,37 @@ export type LibraryTab = typeof libraryTabs[number]
 function useInlineEditor<T extends Record<string, string>>(empty: T) {
   const [initial, setInitial] = useState(empty)
   const [draft, setDraft] = useState(empty)
+  const [expanded, setExpanded] = useState<boolean | null>(null)
   const dirty = Object.keys(draft).some((key) => draft[key] !== initial[key])
   function reset(next = empty) {
     setInitial(next)
     setDraft(next)
+    setExpanded(next.id ? true : null)
   }
   function patch(changes: Partial<T>) {
     setDraft((current) => ({ ...current, ...changes }))
+    setExpanded(true)
   }
-  return { draft, dirty, reset, patch }
+  return { draft, dirty, reset, patch, expanded, setExpanded }
 }
 
 export type InlineEditor<T extends Record<string, string>> = ReturnType<typeof useInlineEditor<T>>
+
+function libraryError(reason: unknown) {
+  const error = reason as StudioError | null
+  if (error?.code === 'Validation') {
+    switch (error.data) {
+      case 'Library name is already in use':
+      case '此分类下已有同名素材，请换个名称':
+        return '此分类下已有同名素材，请换个名称。'
+      case 'Invalid wildcard name':
+        return '通配符名称不能含有英文逗号、竖线或内部双下划线。'
+      case 'Wildcard needs at least one entry':
+        return '请至少填写一个通配符候选项。'
+    }
+  }
+  return errorMessage(reason)
+}
 
 /** Each collection hydrates and retries independently of account/network state. */
 function useCollection<T extends { id: string; name: string }>(
@@ -70,7 +89,7 @@ function useCollection<T extends { id: string; name: string }>(
       await operation()
       return true
     } catch (reason) {
-      setError(errorMessage(reason))
+      setError(libraryError(reason))
       return false
     } finally {
       writing.current = false

@@ -1,5 +1,32 @@
 # Empirical Verification & Packaging Audit (`TESTING.md`)
 
+## 0.5.0 — workbench, base images and generation costs
+
+### Local results — 2026-12-28 UTC, macOS arm64
+
+**498 offline tests passed.** The count includes 274 Vitest tests in 19 files, 143 default Rust tests, the separately selected high-entropy XY test and 80 release tests. The default Rust run skips that one opt-in test. Browser scenarios, builds and repeat runs are counted separately.
+
+| Area | What passed |
+| --- | --- |
+| Source image | Opening the original, fit and actual size, changing sliders while replacing an image, undo after other edits, decode errors, and selecting a gallery original independently of recipe import. A delayed 32 px to 768 px swap blocked both normal and XY submission until repricing. A later import toggle kept the replacement. |
+| Costs | Boundary area and rounding, 28 vs 29 steps, single vs multiple samples, repeated runs, forced High, source strength, expired subscriptions, unavailable or fractional battery, additional references and uncached Vibe identity. With 832×1216 at 28 steps, Opus and a 0.5 redraw strength, per-image estimates were 10 for V4.5, 15 for V5 High and 8 for V5 Medium. |
+| Confirmation and queue | Late estimates never supplied authority to spend. Repeated activation, cancelling a paid operation, refreshing after a 429, losing quota, pausing between items, local recovery and ambiguous charges were exercised with a fake gateway. |
+| Input and navigation | Chinese composition, tag matching, keyboard shortcuts, character position and clothing, six library types, queue actions, archive navigation, settings and update locks. |
+| Chromium 149 and Edge 159 | Both browsers passed 28 library states at 920×620 and 1440×920. Each also exercised 34 source-image and billing states across both sizes. No horizontal overflow was reported. An additional Chromium pass checked workbench and gallery at 18 widths from 920 to 1680 px with 150 paused items and a seven-digit mock balance. |
+| macOS WebKit | A nonpersistent WKWebView loaded the production frontend in preview mode from loopback. All 18 states passed at each size, including view, resize, remove, undo, matrix, guardrail, generated result, gallery reuse, queue and settings. |
+| Reproducibility | TypeScript, Vite, Rust formatting, locked offline Clippy with warnings denied, version checks, release scripts and the high-entropy XY archive, preview and reindex test passed. A clean pnpm 10 frozen install also built and passed all 274 frontend tests with four workers. |
+
+The local runs used Node.js 24.13.0, pnpm 11.25.0 and 10.34.10, Rust 1.101.0 and Python 3.14.2. They used synthetic images, mock accounts, temporary databases and a fake gateway. They spent **0 Anlas**, without accessing a personal gallery, launching an installed copy or testing actual NovelAI billing. WebKit preview covers rendering and interaction. Native installation and operating-system prompts are outside this run.
+
+### Recheck the 0.5.0 workflows
+
+Use the [offline commands below](#reproduce-from-the-repository-root). See the [workbench screenshots](README.md#050-工作台) and [acceptance plan](docs/PLAN-0.5.0.md).
+
+1. Open the reference panel and select a test image. Preview it at actual size, return to fit, adjust strength, replace it and cancel a second replacement. Remove the image, edit the prompt, then undo. Check that the later text remains. Select a different result, then explicitly set it as the source.
+2. With a simulated valid Opus account, compare 1024×1024 and 1024×1088, steps 28 and 29, and repeated one-image requests vs one multi-image request. Try a denied battery, a base image, a Precise Reference and five cached Vibes on V4.5. Inspect the breakdown before and after adjusting to the base range.
+3. Delay a quote or file read and change the selection. Cancel any confirmation, then reopen it. Verify that neither a stale response nor a held key can create an additional request. Check the normal queue and the XY flow independently.
+4. In both window sizes, use the keyboard to move from the source to settings, dialogs and the queue. Inspect long content and independently scrolling sidebars. Use synthetic data for all archive and account scenarios.
+
 ## 0.4.0 — creative library and workbench
 
 ### Local results — 2026-12-27 UTC, macOS arm64

@@ -1,0 +1,147 @@
+/* Keep the close button and save errors visible while the settings scroll. */
+dialog.vault-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(600px, calc(100% - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 0;
+  overflow: hidden;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  --vault-inset: 22px;
+  --vault-gap: 20px;
+}
+
+.vault-header,
+.vault-heading,
+.vault-heading label,
+.vault-heading h3,
+.vault-actions,
+.vault-hint,
+.vault-saved,
+.vault-preferences summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.vault-header {
+  flex: none;
+  padding: 14px var(--vault-inset);
+  border-bottom: 1px solid var(--border);
+}
+.vault-header h2 { margin-right: auto; font-size: 18px; font-weight: 650; }
+.vault-header .icon-button { margin-right: -6px; }
+.vault-header span,
+.vault-hint,
+.vault-saved,
+.vault-warning,
+.vault-version { color: var(--muted); font-size: 13px; line-height: 1.55; }
+.vault-hint { gap: 6px; align-items: flex-start; }
+.vault-hint svg { margin-top: 3px; width: 14px; height: 14px; }
+.vault-warning { color: var(--gold); }
+.vault-saved { color: var(--mint); gap: 5px; }
+
+.vault-dialog .vault-error {
+  flex: none;
+  max-height: 15vh;
+  margin: 12px var(--vault-inset) 8px;
+  overflow-y: auto;
+}
+.vault-content {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-inline: var(--vault-inset);
+  scroll-padding-block: 12px;
+}
+.vault-section,
+.vault-dialog .update-progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+}
+.vault-section { padding-block: var(--vault-gap); }
+.vault-content > * + * { border-top: 1px solid var(--border); }
+.vault-heading { justify-content: space-between; flex-wrap: wrap; }
+.vault-heading label,
+.vault-heading h3,
+.vault-preferences summary { font-size: 15px; font-weight: 600; }
+.vault-heading :is(label, h3) svg,
+.vault-preferences summary svg { color: var(--accent); width: 17px; height: 17px; }
+.vault-heading .text-button { font-size: 13px; }
+.vault-input-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+  gap: 10px;
+}
+.vault-input-row input { height: 100%; min-height: 38px; }
+.vault-input-row input[readonly]:not(:focus) { text-overflow: ellipsis; }
+.vault-actions { flex-wrap: wrap; margin-top: 3px; font-size: 13px; }
+.vault-actions span:first-child { margin-right: auto; }
+.vault-actions .vault-danger { color: var(--danger); min-height: 34px; padding: 0 10px; }
+.vault-actions .vault-clear-toggle { min-width: 100px; }
+.vault-actions button:first-child ~ .vault-clear-toggle { margin-left: auto; }
+.vault-actions .vault-danger:enabled:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+
+.vault-preferences summary {
+  padding-block: 15px;
+  cursor: pointer;
+  list-style: none;
+}
+.vault-preferences summary::-webkit-details-marker { display: none; }
+.vault-preferences summary:hover { color: var(--accent); }
+.vault-preferences .vault-expander { color: var(--muted); margin-left: auto; }
+.vault-preferences[open] .vault-expander { transform: rotate(180deg); }
+.vault-preference-fields {
+  display: grid;
+  grid-template-columns: 1fr minmax(160px, 50%);
+  gap: 10px;
+  align-items: center;
+  padding-block: 12px var(--vault-gap);
+}
+.vault-preference-fields input[type='checkbox'] { justify-self: end; width: 18px; height: 18px; }
+
+.vault-version { display: block; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.vault-dialog .update-result { color: var(--muted); }
+.vault-dialog .update-result strong { color: var(--accent); }
+.vault-dialog .update-result:empty { position: absolute; }
+.vault-dialog .update-notes {
+  max-height: min(22vh, 164px);
+  padding: 10px 13px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  user-select: text;
+  line-height: 1.65;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input);
+}
+.vault-dialog :is(summary, .update-notes, .update-panel):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+.vault-dialog .update-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.vault-dialog .update-actions .vault-warning { display: grid; justify-items: start; gap: 5px; }
+.vault-dialog .update-progress { font-variant-numeric: tabular-nums; }
+.vault-dialog .update-progress progress { width: 100%; height: 10px; accent-color: var(--mint); }
+
+@media (max-height: 720px) {
+  dialog.vault-dialog[open] { --vault-inset: 20px; --vault-gap: 14px; }
+  .vault-header { padding-block: 10px; }
+  .vault-section { gap: 7px; }
+  .vault-preferences summary { padding-block: 12px; }
+}
+@media (max-width: 480px) {
+  dialog.vault-dialog[open] { --vault-inset: 16px; }
+  .vault-dialog .update-actions { flex-direction: column; }
+  .vault-preference-fields { grid-template-columns: minmax(0, 1fr); }
+  .vault-preference-fields input[type='checkbox'] { justify-self: start; }
+}

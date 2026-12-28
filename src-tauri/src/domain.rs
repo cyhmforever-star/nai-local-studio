@@ -251,6 +251,27 @@ pub enum AccountType {
     Named(String),
 }
 
+impl AccountType {
+    pub(crate) fn grants_opus(&self) -> bool {
+        matches!(self, Self::Named(role) if ["business", "service", "support", "admin"]
+            .iter().any(|allowed| role.eq_ignore_ascii_case(allowed)))
+    }
+}
+
+impl AccountState {
+    /// Renewal status is independent of the paid-through date. Recheck that
+    /// date at use time because a subscription may expire while queued.
+    pub(crate) fn qualifies_for_opus(&self) -> bool {
+        self.account_type
+            .as_ref()
+            .is_some_and(AccountType::grants_opus)
+            || (self.tier >= 3
+                && self
+                    .expires_at
+                    .is_some_and(|end| end > chrono::Utc::now().timestamp()))
+    }
+}
+
 // Only expose typed subscription benefits, never the provider's payment details.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

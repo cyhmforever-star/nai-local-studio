@@ -73,7 +73,7 @@ describe('Token Vault and account state', () => {
     expect(modal.getByText(/pst-••••/)).toBeVisible()
     expect(screen.getByText('Opus')).toBeVisible()
     expect(screen.getByTitle('订阅 920 + 购买 145')).toHaveTextContent('1,065 Anlas')
-    expect(screen.getByLabelText('V5 Usage Battery · 72%')).toBeVisible()
+    expect(screen.getByLabelText('V5 免费电量 · 72%')).toBeVisible()
     await user.type(password, 'pst-replacement')
     await user.click(modal.getByRole('button', { name: '更新令牌' }))
     expect(calls).toHaveBeenCalledWith('save_api_token', { token: 'pst-replacement' })
@@ -89,7 +89,7 @@ describe('Token Vault and account state', () => {
     })
     expect(screen.queryByText('Opus')).not.toBeInTheDocument()
     expect(screen.getByText('Tier 2')).toBeVisible()
-    expect(screen.getByLabelText('V5 Usage Battery · 0%')).toBeVisible()
+    expect(screen.getByLabelText('V5 免费电量 · 0%')).toBeVisible()
     await user.click(modal.getByRole('button', { name: '清除令牌' }))
     await user.click(modal.getByRole('button', { name: '确认清除' }))
     expect(screen.getByText('未连接')).toBeVisible()
@@ -165,7 +165,7 @@ describe('Studio settings', () => {
     const modal = await openSettings(user)
     await user.type(modal.getByLabelText('PNG 归档目录'), '/Pictures/作品')
     await user.click(modal.getByRole('button', { name: '保存目录' }))
-    await user.click(modal.getByRole('button', { name: '完成' }))
+    await user.click(modal.getByRole('button', { name: '关闭设置' }))
     const guard = screen.getByRole('switch', { name: 'Anlas Guardrail' })
     expect(guard).toBeChecked()
     await user.click(guard)
@@ -173,7 +173,9 @@ describe('Studio settings', () => {
     first.unmount()
     render(<App client={client} />)
     expect(await screen.findByRole('switch')).not.toBeChecked()
-    expect(screen.getByText('/Pictures/作品')).toBeVisible()
+    const reopened = await openSettings(user)
+    expect(reopened.getByLabelText('PNG 归档目录')).toHaveValue('/Pictures/作品')
+    await user.click(reopened.getByRole('button', { name: '关闭设置' }))
     expect((await client.getBootstrapState()).settings.anlasGuardrailEnabled).toBe(false)
     await user.click(screen.getByRole('button', { name: '图库' }))
     expect(screen.getByRole('heading', { name: '本地图库' })).toBeVisible()
@@ -196,7 +198,8 @@ describe('Studio settings', () => {
     vi.spyOn(client, 'chooseArchiveDirectory').mockResolvedValueOnce(null).mockResolvedValueOnce('/Pictures/PNG')
     const update = vi.spyOn(client, 'updateSettings')
     render(<App client={client} />)
-    const choose = await screen.findByRole('button', { name: '选择目录' })
+    const modal = await openSettings(user)
+    const choose = modal.getByRole('button', { name: '选择目录' })
     await user.click(choose)
     expect(update).not.toHaveBeenCalled()
     await user.click(choose)
@@ -205,6 +208,69 @@ describe('Studio settings', () => {
       streamPreviews: true, requestIntervalMs: 1500,
     }
     await waitFor(() => expect(update).toHaveBeenCalledWith(settings))
-    expect(screen.getByTitle('PNG 归档目录 · /Pictures/PNG')).toBeVisible()
+    expect(modal.getByLabelText('PNG 归档目录')).toHaveValue('/Pictures/PNG')
+  })
+})
+
+describe('Balance events racing desktop reads', () => {
+  const latest: AccountState = {
+    ...opus, fixedTrainingStepsLeft: 12, purchasedTrainingSteps: 0, anlasBalance: 12,
+    usageBattery: { ...opus.usageBattery, percent: 0, available: false },
+  }
+
+  it('retains the current balance or an explicit sign-out when bootstrap returns late', async () => {
+    for (const cleared of [false, true]) {
+      const live = createPreviewIpc(latest)
+      await live.saveApiToken('pst-fixture')
+      const initial = { ...await live.getBootstrapState(), account: opus }
+      let resolve!: (value: typeof initial) => void
+      const pending = new Promise<typeof initial>((done) => { resolve = done })
+      const client = { ...live, preview: false, getBootstrapState: () => pending }
+      const { unmount } = render(<App client={client} />)
+      await act(async () => {
+        if (cleared) await live.clearApiToken()
+        else await live.refreshAccountState()
+        resolve(initial)
+      })
+      const meter = await screen.findByRole('button', { name: '查看账户用量' })
+      expect(meter).toHaveTextContent(cleared ? '— Anlas' : '12 Anlas')
+      expect(meter).not.toHaveTextContent('1,065')
+      unmount()
+    }
+  })
+
+  it.each(['resolve', 'reject'])('does not let a late manual %s replace a newer worker event', async (outcome) => {
+    const live = createPreviewIpc(latest)
+    await live.saveApiToken('pst-fixture')
+    const initial = { ...await live.getBootstrapState(), account: opus }
+    let finish!: () => void
+    const reply = new Promise<AccountState>((resolve, reject) => {
+      finish = () => outcome === 'resolve' ? resolve(opus) : reject({ code: 'Network' })
+    })
+    const client = { ...live, preview: false, getBootstrapState: async () => initial, refreshAccountState: () => reply }
+    render(<App client={client} />)
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: '刷新账户' }))
+    await act(async () => { await live.refreshAccountState() })
+    await act(async () => finish())
+    expect(screen.getByRole('button', { name: '查看账户用量' })).toHaveTextContent('12 Anlas')
+    expect(screen.getByLabelText('V5 免费电量 · 0%')).toBeVisible()
+    expect(screen.queryByText('上次余额')).toBeNull()
+  })
+
+  it('reads the queue without waiting for an account refresh and preserves a newer live value', async () => {
+    const live = createPreviewIpc(latest)
+    await live.saveApiToken('pst-fixture')
+    let resolve!: (a: AccountState) => void
+    const reply = new Promise<AccountState>((done) => { resolve = done })
+    const client = { ...live, preview: false, refreshAccountState: () => reply }
+    const queue = vi.spyOn(client, 'listQueue')
+    render(<App client={client} />)
+    await waitFor(() => expect(queue).toHaveBeenCalledTimes(1))
+    await act(async () => {
+      await live.refreshAccountState()
+      resolve(opus)
+    })
+    expect(screen.getByRole('button', { name: '查看账户用量' })).toHaveTextContent('12 Anlas')
   })
 })

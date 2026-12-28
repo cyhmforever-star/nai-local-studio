@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore, type RefObject } from 'react'
 import type { ArchiveDetails, ArchiveEntry } from '../types/domain'
 import { errorMessage, type StudioIpc } from './ipc'
 import { computeEffectiveState } from './recipe'
@@ -53,6 +53,10 @@ function mediaPool<T>(capacity: number, parallel: number, read: (row: ArchiveEnt
     retain(ids: Set<string>) {
       for (const id of wanted.keys()) if (!ids.has(id)) drop(id)
     },
+    invalidate(id: string) {
+      // A manual retry may evict a completed failure, never a read in flight.
+      if (Object.hasOwn(snapshot, id)) drop(id)
+    },
     load(row: ArchiveEntry) {
       const { id } = row
       const existing = wanted.get(id)
@@ -90,7 +94,8 @@ async function inspect(client: StudioIpc, row: ArchiveEntry): Promise<Inspection
     url: image.status === 'fulfilled' ? image.value : undefined,
     details: details.status === 'fulfilled' ? details.value : undefined,
     error: image.status === 'rejected' ? errorMessage(image.reason)
-      : details.status === 'rejected' ? errorMessage(details.reason) : undefined,
+      : !image.value ? '未读取到原图，请重试。'
+        : details.status === 'rejected' ? errorMessage(details.reason) : undefined,
   }
 }
 
@@ -109,10 +114,56 @@ export function useArchiveMedia(client: StudioIpc, directory: string | undefined
     thumbs.retain(ids)
     originals.retain(ids)
   }, [thumbs, originals, recent, page])
+  const ensureImage = useCallback((row: ArchiveEntry, retry = false) => {
+    if (retry) originals.invalidate(row.id)
+    originals.load(row)
+  }, [originals])
   return {
     thumbnails: useSyncExternalStore(thumbs.subscribe, thumbs.get),
     inspections: useSyncExternalStore(originals.subscribe, originals.get),
     ensureThumbnail: thumbs.load,
-    ensureImage: originals.load,
+    ensureImage,
   }
+}
+
+export function useVisibleThumbnails(gridRef: RefObject<HTMLDivElement | null>,
+  images: ArchiveEntry[], onEnsureThumbnail: (row: ArchiveEntry) => void) {
+  // Never drain the whole page on a timer. Only visible tiles need a derivative.
+  useEffect(() => {
+    const grid = gridRef.current
+    if (!grid || !images.length) return
+    const rows = new Map(images.map((row) => [row.id, row]))
+    const nodes = grid.querySelectorAll<HTMLElement>('[data-image-id]')
+    const load = (node: Element) => {
+      const row = rows.get(node.getAttribute('data-image-id') ?? '')
+      if (row) onEnsureThumbnail(row)
+    }
+    if (typeof IntersectionObserver === 'function') {
+      let active = true
+      const observer = new IntersectionObserver((entries) => {
+        if (!active) return
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          load(entry.target)
+          observer.unobserve(entry.target)
+        }
+      }, { root: grid, rootMargin: '160px' })
+      nodes.forEach((node) => observer.observe(node))
+      return () => { active = false; observer.disconnect() }
+    }
+    const visible = () => {
+      const bounds = grid.getBoundingClientRect()
+      nodes.forEach((node, index) => {
+        const rect = node.getBoundingClientRect()
+        if (bounds.height ? rect.bottom >= bounds.top && rect.top <= bounds.bottom : index < 12) load(node)
+      })
+    }
+    visible()
+    grid.addEventListener('scroll', visible, { passive: true })
+    window.addEventListener('resize', visible)
+    return () => {
+      grid.removeEventListener('scroll', visible)
+      window.removeEventListener('resize', visible)
+    }
+  }, [gridRef, images, onEnsureThumbnail])
 }

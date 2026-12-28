@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react'
-import { FileUp, Monitor } from 'lucide-react'
+import { FileUp, Monitor, X } from 'lucide-react'
 import {
   CenterStage,
   type ReverseImportNotice,
@@ -7,9 +7,10 @@ import {
 import { ALL_FIELDS, applyImport, isVibeFile, readImport, type ReverseImportSelection } from './lib/importRecipe'
 import { applyCharacterCard, applyTextPreset, presetLabels } from './lib/library'
 import { useLibrary } from './lib/useLibrary'
+import { useBaseImage } from './lib/useBaseImage'
 import { useArchiveMedia } from './lib/useArchiveMedia'
 import { useAppUpdate } from './lib/useAppUpdate'
-import { PRICE_DEBOUNCE_MS, useCostRecipe } from './lib/useCostRecipe'
+import { useCurrentAccount, useGenerationQuote } from './lib/useGenerationQuote'
 import { GalleryView } from './components/GalleryView'
 import { GuardrailModal } from './components/GuardrailModal'
 import { LeftInspector } from './components/LeftInspector'
@@ -67,14 +68,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [recipe, setRecipe] = useState<GenerationRecipe>(() => createDefaultRecipe())
   const [editorRevision, setEditorRevision] = useState(0)
   const [batchCount, setBatchCount] = useState(1)
-  const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null)
-  const [estimateError, setEstimateError] = useState('')
   const [queue, setQueue] = useState<QueueRow[]>([])
   const [queueRead, setQueueRead] = useState<QueueView['status']>('loading')
   const [liveFrame, setLiveFrame] = useState<DenoisingFrame | null>(null)
   const library = useLibrary(client, (id) => {
     setRecipe((prev) => ({ ...prev, snippetIds: prev.snippetIds.filter((s) => s !== id) }))
   })
+  const baseImage = useBaseImage(recipe.img2img, setRecipe, library.notify)
   // Keep Workbench recent outputs isolated from Gallery filtered queries
   const [archivedImages, setArchivedImages] = useState<ArchiveEntry[]>([])
   const [galleryImages, setGalleryImages] = useState<ArchiveEntry[]>([])
@@ -86,10 +86,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [dragOverlay, setDragOverlay] = useState(false)
 
   const queueRevision = useRef(0)
+  const accountRevision = useRef(0)
   const recentRevision = useRef(0)
   const submitting = useRef(false)
   const dragDepthRef = useRef(0)
   const importing = useRef(false)
+  const [readingReferences, setReadingReferences] = useState(false)
+  const [readingRecipe, setReadingRecipe] = useState<number | null>(null)
   const promptInserterRef = useRef<((token: string) => void) | null>(null)
   const restoreRevision = useRef(0)
   // Only full recipe imports compete with local base/reference uploads.
@@ -99,6 +102,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const importBackupRef = useRef<{
     before: GenerationRecipe
     imported: GenerationRecipe
+    baseEdit: number
+    appliedBase: GenerationRecipe['img2img']
   } | null>(null)
 
   function patch(changes: Partial<BootstrapState>) {
@@ -157,10 +162,16 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   useEffect(() => {
     let active = true
     const initialRevision = queueRevision.current
+    // A queued job may update (or clear) the account before bootstrap finishes.
+    // Undefined means no event yet; an explicit null must still win.
+    let liveAccount: BootstrapState['account'] | undefined
 
     const unlisteners: Promise<(() => void) | undefined>[] = [
       client.listen('AccountUpdated', (account) => {
-        if (active) patch({ account })
+        if (!active) return
+        liveAccount = account
+        accountRevision.current++
+        patch({ account })
       }).catch(() => {
         if (active) setError('无法监听账户变化，请手动刷新订阅。')
         return undefined
@@ -191,30 +202,30 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       try {
         const initial = await client.getBootstrapState()
         if (!active) return
-        setState(initial)
+        setState(liveAccount === undefined ? initial : { ...initial, account: liveAccount })
         setRecipe((prev) =>
           prev.prompt || prev.characters.length > 0
             ? prev
             : createDefaultRecipe(initial.settings.defaultModel),
         )
-        if (initial.token.hasToken && !initial.account && !client.preview) {
+        if (queueRevision.current === initialRevision) void readQueue()
+        if (initial.token.hasToken && !initial.account && !client.preview && liveAccount === undefined) {
           setOperation('refresh')
+          const revision = accountRevision.current
           const account = await client.refreshAccountState()
-          if (active) patch({ account })
+          if (active && revision === accountRevision.current) patch({ account })
         }
       } catch (reason) {
         if (active) setError(errorMessage(reason))
       } finally {
         if (active) setOperation(null)
       }
-
-      if (!active) return
-      if (queueRevision.current === initialRevision) void readQueue()
     }
 
     void load()
     return () => {
       active = false
+      accountRevision.current++
       queueRevision.current += 1
       for (const p of unlisteners) {
         void p.then((stop) => stop?.())
@@ -222,24 +233,9 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
   }, [client, attempt, readQueue])
 
-  // Native prices include per-batch cache hits. Never guess a free price on IPC failure.
-  const costRecipe = useCostRecipe(recipe)
-  const ready = state !== null
-  useEffect(() => {
-    if (!ready) return
-    let cancelled = false
-    setCostEstimate(null)
-    setEstimateError('')
-    const timer = window.setTimeout(() => {
-      void client.estimateCost(costRecipe, batchCount)
-        .then((est) => { if (!cancelled) setCostEstimate({ ...est, allowPaidSpendToken: null }) })
-        .catch((err) => { if (!cancelled) setEstimateError(errorMessage(err)) })
-    }, PRICE_DEBOUNCE_MS)
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
-  }, [client, costRecipe, batchCount, ready, state?.account, archiveRevision])
+  const account = useCurrentAccount(state?.account ?? null)
+  const pendingInput = baseImage.reading ? '底图' : readingReferences ? '精准参考' : readingRecipe != null ? '配方' : ''
+  const quote = useGenerationQuote(client, state !== null && !pendingInput, recipe, batchCount, account, archiveRevision)
 
   async function run(kind: Operation, task: () => Promise<void>) {
     if (operation) return
@@ -256,11 +252,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   async function refresh() {
     setOperation('refresh')
+    const revision = accountRevision.current
     try {
-      patch({ account: await client.refreshAccountState() })
+      const account = await client.refreshAccountState()
+      if (revision === accountRevision.current) patch({ account })
     } catch (reason) {
       const err = reason as StudioError | undefined
-      if (err?.code !== 'AccountChanged') {
+      if (revision === accountRevision.current && err?.code !== 'AccountChanged') {
         const transient = err?.code === 'Network' || err?.code === 'RateLimited'
           || (err?.code === 'HttpStatus' && (err.data === 408 || err.data === 429 || err.data >= 500))
         setState((current) => current && {
@@ -291,6 +289,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     const saved = await client.updateSettings(settings)
     if (saved.archiveDir !== archiveDir) {
       restoreRevision.current++
+      setReadingRecipe(null)
       setArchivedImages([])
       setGalleryImages([])
       setActiveImageId(null)
@@ -372,10 +371,11 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
 
   function handleEnqueueGeneration() {
+    if (pendingInput || !quote.estimate || submitting.current) return
     const snapRecipe = structuredClone(recipe)
     const count = batchCount
     void executeGuardedAction(
-      `生成队列 (${count} 次运行)`,
+      `生成队列（${count} 次 × 每次 ${snapRecipe.nSamples} 张，共 ${count * snapRecipe.nSamples} 张）`,
       async (token) => {
         mergeEnqueued(await client.enqueueGeneration(snapRecipe, count, token))
       },
@@ -396,20 +396,24 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   }
 
   function handleResumeQueue() {
-    void executeGuardedAction('恢复暂停的生成队列', async (token) => {
+    return executeGuardedAction('恢复暂停的生成队列', async (token) => {
       await updateQueue(() => client.resumeQueue(token))
     })
   }
 
   function handleRetryQueueItem(id: string) {
-    void executeGuardedAction('重试生成队列任务', async (token) => {
+    return executeGuardedAction('重试生成队列任务', async (token) => {
       await updateQueue(() => client.retryQueueItem(id, token))
     })
   }
 
   // A new cast can reuse the same indices. Discard the previous cast's open
   // card form, drag selection and text cursors instead of silently retargeting.
-  function replaceRecipe(next: GenerationRecipe) {
+  function replaceRecipe(next: GenerationRecipe, partial = false) {
+    if (!partial) {
+      baseImage.cancelRead()
+      baseImage.dismiss()
+    }
     if (recipe.characters !== next.characters) {
       setEditorRevision((value) => value + 1)
       library.setCardCapture(null)
@@ -431,7 +435,11 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     if (importing.current) return
     importing.current = true
     const revision = ++restoreRevision.current
-    if (!vibeOnly && !isVibeFile(file.name)) imageReadRevision.current++
+    setReadingRecipe(revision)
+    if (!vibeOnly && !isVibeFile(file.name)) {
+      imageReadRevision.current++
+      baseImage.cancelRead()
+    }
     setError('')
     try {
       const base64 = await fileToBase64(file)
@@ -458,7 +466,9 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         if (!canRestore(revision)) return
         imageReadRevision.current++
         const selection = ALL_FIELDS
-        importBackupRef.current = { before: recipe, imported: result.recipe }
+        importBackupRef.current = {
+          before: recipe, imported: result.recipe, baseEdit: baseImage.edits.current, appliedBase: null,
+        }
         replaceRecipe(applyImport(recipe, result.recipe, selection))
         setView('workbench')
         setImportNotice({
@@ -467,7 +477,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           warnings: [
             ...result.warnings,
             ...(recipe.preciseReferences.length || recipe.snippetIds.length ? ['保留当前精准参考和片段，请在生成前核对。'] : []),
-            ...(recipe.img2img ? ['导入参数时已移除原重绘底图。'] : []),
+            ...(recipe.img2img ? ['逆向导入不含底图，请核对当前重绘设置。'] : []),
           ],
           selection,
         })
@@ -476,6 +486,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       if (revision === restoreRevision.current) setError(errorMessage(err))
     } finally {
       importing.current = false
+      setReadingRecipe((current) => current === revision ? null : current)
     }
   }
 
@@ -487,7 +498,15 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       [field]: !importNotice.selection[field],
     }
     setImportNotice({ ...importNotice, selection: nextSel })
-    replaceRecipe(applyImport(snap.before, snap.imported, { [field]: nextSel[field] }, recipe))
+    const next = applyImport(snap.before, snap.imported, { [field]: nextSel[field] }, recipe)
+    // Toggle the pre-import source only until the user has picked, removed or
+    // adjusted it. In particular, an explicit removal must survive a null → null transition.
+    if (baseImage.edits.current !== snap.baseEdit || recipe.img2img !== snap.appliedBase || baseImage.reading) {
+      next.img2img = recipe.img2img
+    } else {
+      snap.appliedBase = next.img2img
+    }
+    replaceRecipe(next, true)
   }
 
   function handleWindowDragEnter(e: DragEvent<HTMLDivElement>) {
@@ -530,6 +549,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
     importing.current = true
     const revision = ++restoreRevision.current
+    setReadingRecipe(revision)
     setError('')
     try {
       const base64 = await fileToBase64(file)
@@ -553,6 +573,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       if (revision === restoreRevision.current) setError(errorMessage(err))
     } finally {
       importing.current = false
+      setReadingRecipe((current) => current === revision ? null : current)
     }
   }
 
@@ -600,9 +621,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }))
   }
 
-  function revealEditor(id: string) {
+  function revealEditor(id: string, focus = false) {
     setRightTab('prompts')
-    requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView?.({ block: 'nearest' }))
+    requestAnimationFrame(() => {
+      const target = document.getElementById(id)
+      target?.scrollIntoView?.({ block: 'nearest' })
+      if (focus) target?.focus({ preventScroll: true })
+    })
   }
 
   function handleApplyPreset(preset: TextPreset, target?: number) {
@@ -646,6 +671,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       await client.deleteArchivedImage(id, deleteFile)
       invalidateArchive()
       restoreRevision.current++
+      setReadingRecipe(null)
       setArchivedImages((prev) => prev.filter((item) => item.id !== id))
       setGalleryImages((prev) => prev.filter((item) => item.id !== id))
       if (activeImageId === id) setActiveImageId(null)
@@ -666,7 +692,9 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
 
   async function handleRestoreImageRecipe(img: ArchiveEntry) {
     const revision = ++restoreRevision.current
+    setReadingRecipe(revision)
     imageReadRevision.current++
+    baseImage.cancelRead()
     try {
       const restored = img.recipe ?? await client.getArchivedRecipe(img.id)
       if (!canRestore(revision)) return
@@ -675,6 +703,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     } catch (err) {
       if (revision === restoreRevision.current && latestRecipe.current === recipe) setError(errorMessage(err))
       return
+    } finally {
+      setReadingRecipe((current) => current === revision ? null : current)
     }
     setArchivedImages((prev) =>
       prev.some((item) => item.id === img.id) ? prev : [img, ...prev].slice(0, 12),
@@ -702,14 +732,15 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     )
   }
 
-  const { account, token, settings } = state
+  const { token, settings } = state
   const busy = operation !== null || actionBusy || appUpdate.locked
   const showSettings = () => setModal(true)
   const showXy = () => {
+    if (pendingInput) return
     setError('')
     setXyModalOpen(true)
   }
-  const refreshAccount = () => void run('refresh', refresh)
+  const refreshAccount = () => run('refresh', refresh)
 
   const queueView: QueueView = {
     rows: queue, status: queueRead, read: readQueue,
@@ -722,19 +753,29 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   return (
     <div
       className="studio"
+      onKeyDownCapture={(event) => {
+        // Holding Enter must not submit successive jobs or accept a new quote.
+        if (event.repeat && event.key === 'Enter' && event.target instanceof HTMLButtonElement) {
+          event.preventDefault()
+        }
+      }}
       onDragEnter={handleWindowDragEnter}
       onDragOver={handleWindowDragOver}
       onDragLeave={handleWindowDragLeave}
       onDrop={handleWindowDrop}
     >
       <Topbar
-        state={state}
+        state={{ ...state, account }}
         busy={busy}
         refreshing={operation === 'refresh'}
         view={view}
         activeQueueCount={queueView.activeCount}
-        onView={setView}
+        onView={(next) => {
+          if (next !== 'workbench') baseImage.cancelRead()
+          setView(next)
+        }}
         onSettings={showSettings}
+        onRefreshAccount={refreshAccount}
         onOpenQueue={() => {
           setView('workbench')
           setRightTab('queue')
@@ -748,6 +789,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       {error && !modal && !xyModalOpen && (
         <div className="global-alert-strip">
           <p className="message" role="alert">{error}</p>
+          <button type="button" className="icon-btn-sm" aria-label="关闭错误提示" onClick={() => setError('')}><X /></button>
         </div>
       )}
 
@@ -756,14 +798,13 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           <LeftInspector
             recipe={recipe}
             restoreRevision={imageReadRevision}
-            settings={settings}
-            busy={busy}
             library={library}
             onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
+            onReferencesReading={setReadingReferences}
+            onUploadBase={baseImage.upload}
             onPrepareVibeFromImage={handlePrepareVibeFromImage}
             onImportVibeFile={(file) => handleIncomingImportFile(file, true)}
             onExportVibes={handleExportVibes}
-            onChooseDirectory={() => directory()}
             onInsertPromptToken={handleInsertPromptToken}
             onApplyPreset={handleApplyPreset}
             onApplyCharacterCard={handleApplyCharacterCard}
@@ -778,13 +819,16 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             runningCount={runningCount}
             liveFrame={liveFrame}
             activeImage={activeImage}
-            activeImageUrl={inspection?.url ?? null}
-            archived={inspection?.details}
-            archiveError={inspection?.error}
+            inspection={inspection ?? undefined}
+            onRetryImage={(img) => ensureImage(img, true)}
             recentImages={archivedImages}
             imageUrls={thumbnails}
-            costEstimate={costEstimate}
-            estimateError={estimateError}
+            costEstimate={quote.estimate}
+            estimateError={quote.error}
+            pendingInput={pendingInput}
+            onRetryEstimate={quote.retry}
+            onAdjustBase={(changes) => setRecipe((prev) => ({ ...prev, ...changes }))}
+            guarded={settings.anlasGuardrailEnabled}
             batchCount={batchCount}
             importNotice={importNotice}
             libraryNotice={library.notice}
@@ -793,22 +837,17 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onSelectRecentImage={(img) => setActiveImageId(img.id)}
             onToggleStar={(img) => void handleToggleStar(img)}
             onLockSeed={(seed) => setRecipe((prev) => ({ ...prev, seed }))}
-            onSetAsImg2Img={(dataUrl) =>
-              setRecipe((prev) => ({
-                ...prev,
-                img2img: {
-                  imageBase64: dataUrl,
-                  strength: prev.img2img?.strength ?? 0.65,
-                  noise: prev.img2img?.noise ?? 0.0,
-                },
-              }))
-            }
+            baseImage={baseImage}
             onLoadRecipeFromImage={handleRestoreImageRecipe}
             onChangeBatchCount={setBatchCount}
             onEnqueueGeneration={handleEnqueueGeneration}
             onOpenXyModal={showXy}
-            onOpenSettings={showSettings}
-            onRefreshAccount={refreshAccount}
+            onExample={() => {
+              setRecipe((prev) => prev.prompt ? prev : {
+                ...prev, prompt: 'landscape, moonlit lake, pine forest, starry sky, soft lighting, watercolor',
+              })
+              revealEditor('base-positive-prompt', true)
+            }}
           />
 
           <RightInspector
@@ -822,21 +861,20 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onChangeRecipe={(updater) => setRecipe((prev) => updater(prev))}
             onRegisterInserter={handleRegisterInserter}
             onPauseQueue={() => {
-              void updateQueue(() => client.pauseQueue()).catch((err) => setError(errorMessage(err)))
+              return updateQueue(() => client.pauseQueue()).catch((err) => setError(errorMessage(err)))
             }}
             onResumeQueue={handleResumeQueue}
             onCancelQueueItem={(id) => {
-              void updateQueue(() => client.cancelQueueItem(id)).catch((err) => setError(errorMessage(err)))
+              return updateQueue(() => client.cancelQueueItem(id)).catch((err) => setError(errorMessage(err)))
             }}
             onRetryQueueItem={handleRetryQueueItem}
             onRemoveQueueItem={(id) => {
-              void updateQueue(() => client.removeQueueItem(id)).catch((err) => setError(errorMessage(err)))
+              return updateQueue(() => client.removeQueueItem(id)).catch((err) => setError(errorMessage(err)))
             }}
             onClearFinishedQueue={() => {
-              void updateQueue(() => client.clearFinishedQueue()).catch((err) => setError(errorMessage(err)))
+              return updateQueue(() => client.clearFinishedQueue()).catch((err) => setError(errorMessage(err)))
             }}
             onRefreshAccount={refreshAccount}
-            onOpenXyModal={showXy}
           />
         </main>
       ) : (
@@ -857,6 +895,11 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onToggleStar={handleToggleStar}
             onDeleteImage={handleDeleteArchivedImage}
             onRestoreToWorkbench={handleRestoreImageRecipe}
+            baseImageUrl={baseImage.url}
+            onUseBase={(dataUrl) => {
+              baseImage.select(dataUrl)
+              setView('workbench')
+            }}
             onChooseDirectory={() => directory()}
           />
         </main>
@@ -897,12 +940,16 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
           onClear={clearToken}
           onRefresh={refreshAccount}
           onDirectory={directory}
+          onPreferences={(changes) => void run('settings', () => update({ ...settings, ...changes }))}
         />
       )}
 
       {xyModalOpen && (
         <XySweepModal
           recipe={recipe}
+          account={account}
+          quoteRevision={archiveRevision}
+          guarded={settings.anlasGuardrailEnabled}
           snippets={library.snippets.items}
           client={client}
           busy={busy}

@@ -101,6 +101,7 @@ fn open(path: &Path, archive: &Path) -> (StudioCore, Arc<FakeNovelAiGateway>) {
     let gateway = Arc::new(FakeNovelAiGateway::default());
     gateway.set_subscription(Ok(json!({
         "tier": 3, "active": true,
+        "expiresAt": 4_102_444_800_i64,
         "trainingStepsLeft": {"fixedTrainingStepsLeft": 10000, "purchasedTrainingSteps": 2500},
         "usage": {"percent": 100.0, "isNegative": false}
     })));

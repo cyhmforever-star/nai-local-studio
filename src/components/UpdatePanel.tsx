@@ -25,7 +25,7 @@ function Progress({ progress }: { progress: UpdateProgress }) {
       {stage === 'downloading' && (
         <>
           <progress aria-label="下载进度" value={percent} max={100} />
-          <p className="hint">
+          <p className="vault-hint">
             已下载 {downloaded.toLocaleString('zh-CN')} 字节 · {percent === undefined ? '总大小未知' : `${percent}%`}
           </p>
         </>
@@ -41,13 +41,15 @@ export function UpdatePanel({ update, queue, preview, busy, tokenDraft, hasToken
   const active = queue.status === 'ready' && queue.rows.some(({ status }) => status === 'Running' || status === 'Pending')
   const paused = queue.rows.some(({ status }) => status === 'Paused')
   const uncertain = queue.rows.some(({ status }) => status === 'MaybeProcessed')
-  const blocked = busy || tokenDraft || queue.status !== 'ready' || active
+  const blocked = preview || busy || tokenDraft || queue.status !== 'ready' || active
 
   useEffect(() => {
-    // Keep the result in view after the triggering button disappears or is disabled.
-    if (locked || (state.phase !== 'idle' && !checking && document.activeElement === document.body)) {
-      panel.current?.focus()
-    }
+    // Reveal the new controls in short windows without stealing focus from
+    // someone who started editing another setting during a check.
+    const section = panel.current
+    if (!section || checking || state.phase === 'idle') return
+    if (locked || document.activeElement === document.body) section.focus()
+    if (section.contains(document.activeElement)) section.scrollIntoView?.({ block: 'nearest' })
   }, [state.phase, checking, locked])
 
   function install() {
@@ -57,12 +59,12 @@ export function UpdatePanel({ update, queue, preview, busy, tokenDraft, hasToken
   }
 
   return (
-    <section className="update-panel" aria-labelledby="update-title" ref={panel} tabIndex={-1}
+    <section className="vault-section update-panel" aria-labelledby="update-title" ref={panel} tabIndex={-1}
       aria-describedby={locked ? 'update-stage' : undefined}>
-      <div className="field-heading">
+      <div className="vault-heading">
         <div>
           <h3 id="update-title"><ArrowDownToLine /> 应用更新</h3>
-          <span className="muted-caption">NAI Local Studio v{version}</span>
+          <span className="vault-version">NAI Local Studio v{version}</span>
         </div>
         {!locked && (
           <button type="button" className="outline sm" disabled={preview || checking || busy}
@@ -71,10 +73,10 @@ export function UpdatePanel({ update, queue, preview, busy, tokenDraft, hasToken
           </button>
         )}
       </div>
-      {preview && <p className="hint">仅桌面版可检查和安装更新。</p>}
+      {preview && <p className="vault-hint">仅桌面版可检查和安装更新。</p>}
       <div className="update-result" role="status">
-        {checking && <span>{state.phase === 'discarding' ? '正在等待上次检查结束…' : '正在检查新版本…'}</span>}
-        {state.phase === 'current' && <span className="saved"><Check />已是最新版本</span>}
+        {state.phase === 'discarding' && <span>正在等待上次检查结束…</span>}
+        {state.phase === 'current' && <span className="vault-saved"><Check />已是最新版本</span>}
         {state.phase === 'available' && <strong>发现新版本 v{state.release.version}</strong>}
       </div>
       {state.phase === 'error' && <p className="message" role="alert">{state.message}</p>}
@@ -84,7 +86,7 @@ export function UpdatePanel({ update, queue, preview, busy, tokenDraft, hasToken
             {state.release.notes.trim() || '此版本暂无更新说明。'}
           </div>
           <div className="update-actions">
-            <div id="update-warning" aria-live="polite">
+            <div id="update-warning" className="vault-warning" aria-live="polite">
               <p>安装后将自动重启，未保存的工作会丢失。请先保存。</p>
               <QueueReadNotice queue={queue} forUpdate />
               {active && (

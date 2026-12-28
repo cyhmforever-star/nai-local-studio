@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { webcrypto } from 'node:crypto'
+import { createHash, webcrypto } from 'node:crypto'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -228,7 +228,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
 
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText(/Anlas 支出保护确认/)).toBeVisible()
-    expect(within(dialog).getByText(/Generation \(nai-diffusion-5-full\)/)).toBeVisible()
+    expect(within(dialog).getByText('基础生成 · V5 Full')).toBeVisible()
     expect(enqueueSpy).toHaveBeenCalledTimes(1)
     expect(enqueueSpy.mock.calls[0][2]).toBeNull()
 
@@ -450,7 +450,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.upload(reverseInput, pngFile)
 
     expect(await screen.findByText('已从图片元数据完整还原生成配方')).toBeVisible()
-    expect(screen.getByText(/来源: PNG Comment/)).toBeVisible()
+    expect(screen.getByText(/来源 · PNG Comment/)).toBeVisible()
 
     await user.click(screen.getByRole('tab', { name: /提示词与多角色/ }))
     expect((screen.getByLabelText('正向提示词 (Base Prompt)') as HTMLTextAreaElement).value).toBe(
@@ -657,8 +657,9 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.upload(img2imgInput, makeDummyPngFile('base.png'))
     expect(await screen.findByText('已载入重绘底图')).toBeVisible()
     fireEvent.change(screen.getByLabelText('重绘幅度 Strength'), { target: { value: '0.45' } })
-    expect(screen.getByText('0.45')).toBeVisible()
-    await user.click(screen.getByLabelText('清除 Img2Img 底图'))
+    expect(screen.getByLabelText('重绘幅度 Strength')).toHaveValue('0.45')
+    expect(screen.getByLabelText('当前重绘底图')).toHaveTextContent('0.45')
+    await user.click(screen.getByRole('button', { name: '移除底图' }))
     expect(screen.queryByText('已载入重绘底图')).not.toBeInTheDocument()
 
     // Switch to V4.5 Full, create two Vibes from images, toggle normalization & export bundle
@@ -765,7 +766,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     const vibe = await client.prepareVibeFromImage(PREVIEW_PNG_BASE64, 'Ink', 1, 0.7)
     recipe.vibes = Array.from({ length: 5 }, (_, i) => ({
       ...vibe, id: `cached-${i}`,
-      encodings: [{ model: recipe.model, paramsSha256: 'a'.repeat(64), encoding: `vector-${i}` }],
+      encodings: [{ model: recipe.model, paramsSha256: createHash('sha256').update('information_extracted:1').digest('hex'), encoding: `vector-${i}` }],
     }))
     expect((await client.estimateCost(recipe)).totalAnlas).toBe(44)
     recipe.nSamples = 1
@@ -863,7 +864,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     estimate.mockRejectedValue({ code: 'Network' })
     await user.selectOptions(count, '4')
     expect(await screen.findByText('预估失败')).toBeVisible()
-    expect(screen.queryByText('0 Anlas · Opus 免费')).not.toBeInTheDocument()
+    expect(screen.queryByText('预计免费', { exact: false })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '生成 / 加入队列' })).toBeDisabled()
   })
 
@@ -1023,7 +1024,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.type(snipName, '胶片光')
     await user.type(snipBody, 'duplicate_body')
     await user.click(screen.getByRole('button', { name: /新建词条/ }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Library name is already in use')
+    expect(await screen.findByRole('alert')).toHaveTextContent('同名素材')
     expect(snipName.value).toBe('胶片光')
 
     // 2. Character Card with bound PreciseReference deduplicates (kind, imageBase64) across repeated applies
@@ -1036,7 +1037,9 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.click(applyBtn)
     await user.click(applyBtn)
     // Two characters instantiated, but Precise Reference remains 1/16 (not duplicated to 2/16 or 3/16)
-    expect(screen.getByText('1/16 · +5 Anlas/张')).toBeVisible()
+    const refs = within(screen.getByRole('region', { name: '精准参考' }))
+    expect(refs.getByText('1 / 16 张')).toBeVisible()
+    expect(refs.getByText('已启用 1 个，每次 +5 Anlas')).toBeVisible()
     expect(screen.getByText('2 / 32 角色')).toBeVisible()
 
     // 3. Disable guardrail for direct enqueue test and verify Running status is not clobbered back to Pending
@@ -1158,8 +1161,8 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     )
     await user.upload(screen.getByLabelText('导入 Vibe 文件'), fullOnlyVibe)
     const vibeCard = (await screen.findByText('ModelScopedVibe')).closest('.conditioning-card')!
-    expect(vibeCard).toHaveTextContent('SHA-256 已缓存 · 0 Anlas')
+    expect(vibeCard).toHaveTextContent('已有本模型向量')
     await user.click(screen.getByRole('button', { name: /V4\.5 Curated/ }))
-    expect(vibeCard).toHaveTextContent('首次编码 +2 Anlas')
+    expect(vibeCard).toHaveTextContent('缺少本模型向量')
   })
 })

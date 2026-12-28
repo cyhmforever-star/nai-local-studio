@@ -1,0 +1,97 @@
+/* Keep the current estimate and its action together when the inspectors scroll. */
+.generation-action-bar {
+  flex: none;
+  min-width: 0;
+  padding: 11px 18px 16px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.quote-line, .quote-amount, .action-bar-controls, .batch-selector,
+.price-spec, .price-rules li, .price-rules li > span,
+.cost-line-row, .cost-total-row, .cost-total-row strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.quote-line, .price-spec, .price-rules li, .cost-line-row, .cost-total-row { justify-content: space-between; }
+.quote-line { min-height: 32px; }
+.quote-amount { font-weight: 600; }
+.quote-amount .lucide { width: 19px; height: 19px; stroke-width: 2; }
+.quote-amount b { font-size: 21px; margin-inline: 2px; line-height: 1; letter-spacing: -.02em; }
+.quote-amount.paid, .cost-total-row .paid { color: var(--gold); }
+.quote-amount.free, .cost-total-row .free { color: var(--mint); }
+.quote-amount.pending { color: var(--muted); }
+.price-info { font-size: 13px; color: var(--accent); height: 32px; gap: 3px; padding-left: 7px; }
+.price-info:hover { color: var(--text); background: var(--selected); }
+.price-info .lucide { width: 15px; height: 15px; }
+.quote-reason { margin: 2px 0 12px; font-size: 13px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.quote-reason strong { color: var(--gold); }
+.quote-reason .lucide { width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px; }
+.action-bar-controls { gap: 12px; }
+.batch-selector, .total-images { white-space: nowrap; color: var(--muted); font-size: 13px; }
+.batch-selector select { width: 82px; height: 42px; font-variant-numeric: tabular-nums; }
+.action-bar-controls button { height: 42px; }
+.action-bar-controls .xy-trigger { margin-left: auto; }
+.xy-trigger span { margin-left: -3px; }
+.action-bar-controls .generate-trigger { flex: 1 1 auto; max-width: 44%; }
+.generate-trigger .lucide { width: 18px; height: 18px; }
+
+.pricing-dialog { width: min(570px, calc(100% - 32px)); }
+.price-spec { flex-wrap: wrap; }
+.price-spec span { color: var(--muted); font-size: 13px; }
+.price-rules, .cost-breakdown-table {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding-inline: 14px;
+  background: var(--input);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.price-rules { margin-block: 10px 8px; }
+.price-rules li, .cost-line-row, .cost-total-row { padding: 10px 0; gap: 12px; }
+.price-rules li + li, .cost-breakdown-table > div + div { border-top: 1px solid var(--border); }
+.price-rules b { font-weight: 500; text-align: right; color: var(--muted); }
+.price-rules .met .lucide { color: var(--mint); }
+.price-rules .unmet b, .price-rules .unmet .lucide { color: var(--gold); }
+.price-rules .skipped, .cost-line-row { color: var(--muted); }
+.price-disclaimer { padding-top: 12px; border-top: 1px solid var(--border); }
+.price-adjust { background: var(--input); flex-wrap: wrap; }
+.price-adjust .outline { color: var(--accent); }
+.cost-line-math { text-align: right; }
+.cost-line-math b { color: var(--text); }
+.cost-total-row { font-weight: 600; font-size: 14px; padding-block: 12px; }
+.cost-total-row strong { font-size: 16px; }
+
+@container canvas (max-width: 530px) {
+  .generation-action-bar { padding: 9px 13px 12px; }
+  .action-bar-controls { gap: 8px; }
+  .action-bar-controls button { padding-inline: 11px; }
+  .batch-selector select { width: 74px; }
+  .xy-trigger span { display: none; }
+  .action-bar-controls .generate-trigger { max-width: none; }
+}
+@container canvas (max-width: 442px) {
+  .batch-selector span { display: none; }
+  .action-bar-controls button { padding-inline: 9px; }
+  .batch-selector select { width: 67px; padding-inline: 6px; }
+}
+@container canvas (max-width: 397px) {
+  .generation-action-bar { padding-inline: 10px; }
+  .action-bar-controls { gap: 6px; }
+  .action-bar-controls .generate-trigger { font-size: 13px; }
+  .action-bar-controls .xy-trigger { padding-inline: 8px; gap: 4px; }
+  .generate-trigger .lucide { display: none; }
+  .total-images { font-size: 12px; }
+}
+@container canvas (max-width: 355px) {
+  .action-bar-controls .xy-trigger .lucide { display: none; }
+  .action-bar-controls .xy-trigger { padding-inline: 10px; }
+}
+@media (max-width: 525px) {
+  .price-rules li, .cost-line-row { flex-wrap: wrap; gap: 4px 10px; }
+  .price-rules b, .cost-line-math { margin-left: auto; }
+  .dialog-interior .price-adjust { justify-content: flex-end; }
+}

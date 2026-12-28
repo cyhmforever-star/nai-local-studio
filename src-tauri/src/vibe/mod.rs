@@ -35,7 +35,7 @@ fn check_settings(model: ModelId, info: f64, strength: f64) -> StudioResult<()> 
     Ok(())
 }
 
-fn base64_payload(value: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn base64_payload(value: &str) -> std::borrow::Cow<'_, str> {
     let value = value
         .strip_prefix("data:")
         .and_then(|s| s.split_once(";base64,"))

@@ -9,11 +9,13 @@ import type {
   ModelId,
   QualityTags,
   Snippet,
+  StudioError,
   TagWeightAdjustment,
   UcPreset,
   XyParameter,
   XySweepSpec,
 } from '../types/domain'
+import { createVibeCounter, previewSpendToken } from './previewPricing'
 
 export const MAX_PIXELS = 3_145_728
 export const OPUS_FREE_MAX_PIXELS = 1_048_576
@@ -21,6 +23,19 @@ export const OPUS_FREE_MAX_STEPS = 28
 export const MAX_SEED = 9_999_999_999
 export const MAX_REFERENCES = 16
 export const MAX_XY_CELLS = 40
+
+// Match imaging::nearest_grid and max_samples. The editor's 4096px limit
+// is separate from the native quote, which limits the snapped area.
+export function nearestGrid64(value: number): number {
+  return Math.max(64, Math.round(value / 64) * 64)
+}
+
+export function maxSamplesForPixels(pixels: number): number {
+  if (!Number.isInteger(pixels) || pixels < 1 || pixels > MAX_PIXELS) return 0
+  if (pixels <= 360_448) return 8
+  if (pixels <= 409_600) return 6
+  return 4
+}
 
 export interface ResolutionPreset {
   label: string
@@ -218,14 +233,16 @@ export function computeEffectiveState(recipe: GenerationRecipe): EffectiveRecipe
     : promotedToHigh && recipe.steps === 14
       ? 28
       : recipe.steps
-  const effectiveSampler = effectiveMedium ? 'k_euler_ancestral' : recipe.sampler
+  const effectiveSampler = effectiveMedium || recipe.sampler === 'ddim' || recipe.sampler === 'ddim_v3'
+    ? 'k_euler_ancestral' : recipe.sampler
   const vibesSuspendedByV5 = effectiveV5
   const vibesSuspendedByRef = !effectiveV5 && activeReferenceCount > 0
   const vibesSuspended = vibesSuspendedByV5 || vibesSuspendedByRef
   const maxCharacters = effectiveV5 ? 32 : 6
-  const pixels = recipe.width * recipe.height
-  const withinOpusPixelLimit = pixels <= OPUS_FREE_MAX_PIXELS
-  const withinOpusStepLimit = effectiveSteps <= OPUS_FREE_MAX_STEPS
+  const pixels = [recipe.width, recipe.height].every((n) => Number.isInteger(n) && n > 0)
+    ? nearestGrid64(recipe.width) * nearestGrid64(recipe.height) : 0
+  const withinOpusPixelLimit = pixels > 0 && pixels <= OPUS_FREE_MAX_PIXELS
+  const withinOpusStepLimit = Number.isInteger(effectiveSteps) && effectiveSteps >= 1 && effectiveSteps <= OPUS_FREE_MAX_STEPS
   const tokenBudget = effectiveModel === 'nai-diffusion-5-curated'
     ? 703
     : effectiveV5
@@ -255,9 +272,8 @@ export function computeEffectiveState(recipe: GenerationRecipe): EffectiveRecipe
 
 export function clampDimension64(value: number, otherSide = 832): number {
   if (!Number.isFinite(value)) return 832
-  const snapped = Math.max(64, Math.round(value / 64) * 64)
-  const maxAllowedSide = Math.max(64, Math.floor(MAX_PIXELS / Math.max(64, otherSide) / 64) * 64)
-  return Math.min(4096, snapped, maxAllowedSide)
+  const maxAllowedSide = Math.max(64, Math.floor(MAX_PIXELS / nearestGrid64(otherSide) / 64) * 64)
+  return Math.min(4096, nearestGrid64(value), maxAllowedSide)
 }
 
 // 1:1 mirror of snap() in src-tauri/src/protocol/prompt.rs
@@ -498,11 +514,8 @@ export function parseXyValues(parameter: XyParameter, rawInput: string): string[
         }
         for (let i = 0; i < count; i += 1) {
           const val = start + i * step
-          expanded.push(
-            parameter === 'steps'
-              ? String(Math.round(val))
-              : String(Number(val.toPrecision(12))),
-          )
+          // Leave fractional steps visible so the quote rejects the invalid axis.
+          expanded.push(String(Number(val.toPrecision(12))))
         }
       } else {
         expanded.push(part)
@@ -516,6 +529,68 @@ export function parseXyValues(parameter: XyParameter, rawInput: string): string[
 // Standalone preview only. Desktop quotes and confirmations come from StudioCore.
 const AREA_COEFF = 2.951823174884865e-6
 const STEP_AREA_COEFF = 5.753298233447344e-7
+const MAX_PER_SAMPLE = 140
+
+function invalidQuote(data: string): never {
+  throw { code: 'Validation', data } satisfies StudioError
+}
+
+// Match protocol::presets::GenerationPlan::new. Only effective settings and
+// active conditioning sources participate, including after an XY axis change.
+function validatePlan(recipe: GenerationRecipe, eff: EffectiveRecipeState) {
+  const { pixels, effectiveSampler, effectiveSteps, effectiveV5 } = eff
+  const { nSamples, scale, cfgRescale, noiseSchedule, seed, img2img } = recipe
+  if ((!isV5FullFamily(recipe.model) && !MODEL_OPTIONS.some((option) => option.id === recipe.model))
+    || (recipe.effort !== 'high' && recipe.effort !== 'medium')) invalidQuote('不支持的模型或算力档位')
+  const limit = maxSamplesForPixels(pixels)
+  if (!pixels) invalidQuote('图片宽高必须是正整数')
+  if (!limit) invalidQuote('对齐后的面积不能超过 3,145,728 像素')
+  if (!Number.isInteger(nSamples) || nSamples < 1 || nSamples > limit) {
+    invalidQuote(`当前分辨率每次请求可生成 1 至 ${limit} 张图片`)
+  }
+  if (!SAMPLER_OPTIONS.some((option) => option.value === effectiveSampler)) {
+    invalidQuote('不支持的采样器')
+  }
+  if (!effectiveV5 && noiseSchedule !== '' && !NOISE_SCHEDULES.some((option) => option.value === noiseSchedule)) {
+    invalidQuote('不支持的噪声调度')
+  }
+  const vibes = eff.vibesSuspended ? [] : recipe.vibes.filter((v) => v.enabled)
+  if (eff.activeReferenceCount > MAX_REFERENCES || vibes.length > MAX_REFERENCES) {
+    invalidQuote('最多可启用 16 张精准参考图或 16 个 Vibe')
+  }
+  if (recipe.preciseReferences.some((ref) => ref.enabled && (!Number.isFinite(ref.strength) || !Number.isFinite(ref.fidelity)))
+    || vibes.some((v) => !Number.isFinite(v.strength) || !inRange(v.informationExtracted, 0.01, 1))) {
+    invalidQuote('精准参考或 Vibe 参数无效')
+  }
+  if (!Number.isInteger(recipe.steps) || !inRange(recipe.steps, 0, 0xffff_ffff)
+    || !inRange(effectiveSteps, 1, 50)
+    || (seed !== null && (!Number.isInteger(seed) || !inRange(seed, 0, MAX_SEED)))) {
+    invalidQuote('有效步数必须为 1 至 50，种子必须为不超过 10 位的非负整数')
+  }
+  if (!Number.isFinite(scale) || scale < 0 || !inRange(cfgRescale, 0, 1)) {
+    invalidQuote('CFG 或 CFG Rescale 参数无效')
+  }
+  if (img2img && (!inRange(img2img.strength, 0.01, 0.99) || !inRange(img2img.noise, 0, 0.99))) {
+    invalidQuote('Img2Img 强度或噪声参数无效')
+  }
+  if (recipe.characters.filter((c) => c.enabled).length > eff.maxCharacters) {
+    invalidQuote(`当前模型最多可启用 ${eff.maxCharacters} 个角色`)
+  }
+  return vibes
+}
+
+function inRange(value: number, min: number, max: number): boolean {
+  return Number.isFinite(value) && value >= min && value <= max
+}
+
+export function hasOpus(account: AccountState | null): boolean {
+  if (account?.isOpus !== true || account.stale) return false
+  const privileged = typeof account.accountType === 'string'
+    && ['business', 'service', 'support', 'admin'].includes(account.accountType.toLowerCase())
+  return privileged || (Number.isInteger(account.tier) && account.tier >= 3
+    && account.expiresAt !== null && Number.isSafeInteger(account.expiresAt)
+    && account.expiresAt > Math.floor(Date.now() / 1000))
+}
 
 export function priceBatchLocal(
   recipes: GenerationRecipe[],
@@ -524,7 +599,7 @@ export function priceBatchLocal(
   const lineItems: CostLineItem[] = []
   const perItem: number[] = []
   let totalAnlas = 0
-  const seenUncached = new Set<string>()
+  const countEncoding = createVibeCounter()
 
   function addItem(label: string, quantity: number, unitAnlas: number) {
     if (quantity <= 0) return
@@ -542,44 +617,30 @@ export function priceBatchLocal(
   for (const recipe of recipes) {
     const before = totalAnlas
     const eff = computeEffectiveState(recipe)
-    const pixels = recipe.width * recipe.height
+    const activeVibes = validatePlan(recipe, eff)
+    const { pixels } = eff
     const strength = recipe.img2img ? recipe.img2img.strength : 1.0
     const base = eff.effectiveMedium
       ? (AREA_COEFF * pixels + STEP_AREA_COEFF * pixels * 23.0) / 1.75
       : Math.ceil(AREA_COEFF * pixels + STEP_AREA_COEFF * pixels * eff.effectiveSteps)
     const multiplier = eff.effectiveV5 ? 1.5 : 1.0
     const unit = Math.max(2, Math.ceil(base * multiplier * strength))
-    const opusFree = Boolean(
-      account?.isOpus
-      && !account.stale
+    if (unit > MAX_PER_SAMPLE) invalidQuote(`单张费用 ${unit} Anlas 超过 ${MAX_PER_SAMPLE} Anlas 上限`)
+    const opusFree = hasOpus(account)
+      && !recipe.img2img
       && recipe.nSamples === 1
-      && (typeof account.accountType === 'string' || account.expiresAt === null || account.expiresAt > Date.now() / 1000)
-      && pixels <= OPUS_FREE_MAX_PIXELS
-      && eff.effectiveSteps <= OPUS_FREE_MAX_STEPS
-      && (!eff.effectiveV5 || account.usageBattery.available === true),
-    )
+      && eff.withinOpusPixelLimit
+      && eff.withinOpusStepLimit
+      && (!eff.effectiveV5 || account?.usageBattery?.available === true)
     const discount = opusFree ? 1 : 0
     const paidSamples = Math.max(0, recipe.nSamples - discount)
     addItem('Opus free generation', discount, 0)
     addItem(`Generation (${eff.effectiveModel})`, paidSamples, unit)
     addItem('Precise Reference per image', eff.activeReferenceCount * recipe.nSamples, 5)
 
-    const activeVibes = eff.vibesSuspended ? [] : recipe.vibes.filter((v) => v.enabled)
     addItem('Vibe slots beyond four', Math.max(0, activeVibes.length - 4) * recipe.nSamples, 2)
 
-    let uncached = 0
-    for (const vibe of activeVibes) {
-      const hasEncoding = vibe.encodings.some(
-        (e) => e.model === eff.effectiveModel && e.encoding.trim().length > 0,
-      )
-      if (hasEncoding) continue
-      const key = JSON.stringify([
-        vibe.imageBase64 || vibe.id, eff.effectiveModel, vibe.informationExtracted, vibe.mask,
-      ])
-      if (seenUncached.has(key)) continue
-      seenUncached.add(key)
-      uncached += 1
-    }
+    const uncached = activeVibes.reduce((count, vibe) => count + countEncoding(vibe, eff.effectiveModel), 0)
     addItem('New Vibe encodings', uncached, 2)
     perItem.push(totalAnlas - before)
   }
@@ -587,9 +648,7 @@ export function priceBatchLocal(
   const estimate = {
     totalAnlas,
     lineItems,
-    allowPaidSpendToken: totalAnlas > 0
-      ? `preview-confirm-${totalAnlas}-${recipes.length}-${lineItems.map((l) => `${l.quantity}x${l.unitAnlas}`).join('_')}`
-      : null,
+    allowPaidSpendToken: totalAnlas > 0 ? previewSpendToken(recipes, lineItems) : null,
   }
   return { estimate, perItem }
 }
@@ -619,6 +678,12 @@ export function appendPrompt(current: string, addition: string): string {
   return head ? `${head}, ${fragment}` : fragment
 }
 
+const XY_SAMPLERS = new Map<string, string>([
+  ...SAMPLER_OPTIONS.map(({ value, label }): [string, string] => [label.toLowerCase(), value]),
+  ...SAMPLER_OPTIONS.map(({ value }): [string, string] => [value.slice(2), value]),
+  ['euler_a', 'k_euler_ancestral'], ['euler-a', 'k_euler_ancestral'],
+])
+
 export function expandXyRecipesLocal(spec: XySweepSpec, snippets: readonly Snippet[]): GenerationRecipe[] {
   const rows = spec.y ? spec.y.values.length : 1
   const cols = spec.x.values.length
@@ -629,17 +694,15 @@ export function expandXyRecipesLocal(spec: XySweepSpec, snippets: readonly Snipp
   if (spec.y && spec.y.parameter === spec.x.parameter) {
     throw { code: 'Validation', data: 'XY axes must vary different parameters' }
   }
-  const requireFinite = (raw: string, min?: number, max?: number): number => {
+  const requireFinite = (raw: string): number => {
     const parsed = Number(raw)
-    if (!raw || !Number.isFinite(parsed)) {
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(raw) || !Number.isFinite(parsed)) {
       throw { code: 'Validation', data: 'Expected a finite XY value' }
-    }
-    if ((min !== undefined && parsed < min) || (max !== undefined && parsed > max)) {
-      throw { code: 'Validation', data: 'XY numeric value is out of supported range' }
     }
     return parsed
   }
 
+  const base = computeEffectiveState(spec.recipe)
   const applyAxis = (r: GenerationRecipe, param: XyParameter, raw: string) => {
     const val = raw.trim()
     switch (param) {
@@ -661,16 +724,22 @@ export function expandXyRecipesLocal(spec: XySweepSpec, snippets: readonly Snipp
         }
         break
       }
-      case 'sampler':
-        r.sampler = val.startsWith('k_') ? val : `k_${val.toLowerCase().replace(/\s+/g, '_')}`
+      case 'sampler': {
+        const sampler = XY_SAMPLERS.get(val.toLowerCase().replace(/^k_/, ''))
+        if (!sampler) invalidQuote('不支持的 XY 采样器')
+        r.sampler = sampler
         break
+      }
       case 'scale':
-        r.scale = requireFinite(val, 0)
+        r.scale = requireFinite(val)
+        if (r.scale < 0) invalidQuote('XY 引导系数不能为负数')
         break
       case 'steps':
-        r.steps = Math.round(requireFinite(val, 1, 50))
+        if (!/^\+?\d+$/.test(val) || !inRange(Number(val), 1, 50)) invalidQuote('XY 步数必须是 1 至 50 的整数')
+        r.steps = Number(val)
         break
       case 'effort': {
+        if (!isV5FullFamily(spec.recipe.model)) invalidQuote('XY 算力档位仅适用于 V5 Full')
         const lower = val.toLowerCase()
         if (lower !== 'medium' && lower !== 'high') {
           throw { code: 'Validation', data: 'XY effort must be high or medium' }
@@ -680,6 +749,7 @@ export function expandXyRecipesLocal(spec: XySweepSpec, snippets: readonly Snipp
         break
       }
       case 'referenceStrength': {
+        if (!base.activeReferenceCount) invalidQuote('XY 精准参考强度需要启用参考图')
         const strength = requireFinite(val)
         r.preciseReferences = r.preciseReferences.map((ref) => (
           ref.enabled ? { ...ref, strength } : ref
@@ -687,6 +757,7 @@ export function expandXyRecipesLocal(spec: XySweepSpec, snippets: readonly Snipp
         break
       }
       case 'vibeStrength': {
+        if (base.vibesSuspended || !base.activeVibeCount) invalidQuote('XY Vibe 强度需要在 V4.5 下启用 Vibe')
         const strength = requireFinite(val)
         r.vibes = r.vibes.map((vibe) => (
           vibe.enabled ? { ...vibe, strength } : vibe
@@ -696,7 +767,7 @@ export function expandXyRecipesLocal(spec: XySweepSpec, snippets: readonly Snipp
     }
   }
 
-  const lockedSeed = spec.recipe.seed ?? 42424242
+  const lockedSeed = spec.recipe.seed ?? Math.floor(Math.random() * 0xffff_ffff)
   const out: GenerationRecipe[] = []
   for (let row = 0; row < rows; row += 1) {
     for (let col = 0; col < cols; col += 1) {
@@ -716,6 +787,7 @@ export function fileToDataUrl(file: File): Promise<string> {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result ?? ''))
     reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'))
+    reader.onabort = () => reject(new Error('File read cancelled'))
     reader.readAsDataURL(file)
   })
 }

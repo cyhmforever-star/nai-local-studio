@@ -1,6 +1,8 @@
-import { useEffect, useRef } from 'react'
-import { AlertTriangle, Coins, ShieldAlert, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { AlertTriangle, ShieldAlert, X } from 'lucide-react'
+import { formatCount } from '../lib/billing'
 import type { AccountState, CostEstimate } from '../types/domain'
+import { CostBreakdown } from './CostBreakdown'
 
 interface GuardrailModalProps {
   estimate: CostEstimate
@@ -19,102 +21,98 @@ export function GuardrailModal({
   onConfirm,
   onCancel,
 }: GuardrailModalProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null)
+  const dialog = useRef<HTMLDialogElement>(null)
+  const cancel = useRef<HTMLButtonElement>(null)
+  const body = useRef<HTMLDivElement>(null)
+  const token = estimate.allowPaidSpendToken
+  const [firstQuote] = useState(token)
 
   useEffect(() => {
-    const el = dialogRef.current
-    if (!el) return
-    if (!el.open) el.showModal()
-    return () => {
-      if (el.open) el.close()
-    }
+    const el = dialog.current!
+    el.showModal()
+    return () => el.close()
   }, [])
 
-  const insufficient = account !== null && !account.stale && account.anlasBalance < estimate.totalAnlas
+  // A second guardrail response can replace the first quote in this dialog.
+  // Move keyboard focus away from the paid action until it has been reviewed.
+  useEffect(() => {
+    cancel.current?.focus({ preventScroll: true })
+    if (body.current) body.current.scrollTop = 0
+  }, [token])
+
+  const balance = account && !account.stale ? account.anlasBalance : null
+  const remaining = balance === null ? null : balance - estimate.totalAnlas
+  const canConfirm = !busy && Boolean(token?.trim())
 
   return (
     <dialog
-      ref={dialogRef}
-      className="guardrail-dialog"
+      ref={dialog}
+      className="spend-dialog guardrail-dialog"
       aria-labelledby="guardrail-modal-title"
+      aria-describedby="guardrail-purpose"
       onCancel={(e) => {
-        if (busy) e.preventDefault()
-        else onCancel()
+        e.preventDefault()
+        if (!busy) onCancel()
       }}
       onClick={(e) => {
-        if (!busy && e.target === dialogRef.current) onCancel()
+        if (!busy && e.target === dialog.current) onCancel()
       }}
     >
-      <div className="modal-body">
-        <header>
-          <h2 id="guardrail-modal-title" className="guardrail-heading">
-            <ShieldAlert /> Anlas 支出保护确认
-          </h2>
-          <button
-            type="button"
-            className="icon-button"
-            onClick={onCancel}
-            disabled={busy}
-            aria-label="关闭支出确认"
-          >
-            <X />
-          </button>
-        </header>
+      <header className="spend-header">
+        <h2 id="guardrail-modal-title"><ShieldAlert /> Anlas 支出保护确认</h2>
+        <button type="button" className="icon-button" onClick={onCancel} disabled={busy} aria-label="关闭支出确认">
+          <X />
+        </button>
+      </header>
 
-        <p className="guardrail-lead">
-          操作 <b>{actionTitle}</b> 预计消耗付费 Anlas。单次多图按全价预估，实际扣费以服务端为准。
+      <div ref={body} className="spend-scroll" tabIndex={0} role="region" aria-label="核对账户与报价">
+        <p id="guardrail-purpose">
+          <strong>{actionTitle}</strong> 预计使用付费点数。实际扣费以服务端为准。
         </p>
-
-        <div className="cost-breakdown-table" role="region" aria-label="Anlas 消费明细">
-          {estimate.lineItems.map((item, idx) => (
-            <div key={`${item.label}-${idx}`} className="cost-line-row">
-              <span className="cost-line-label">{item.label}</span>
-              <span className="cost-line-math mono-readout">
-                {item.quantity} × {item.unitAnlas} = <b>{item.totalAnlas}</b> Anlas
-              </span>
-            </div>
-          ))}
-          <div className="cost-total-row">
-            <span>本次预计总消耗</span>
-            <strong className="total-anlas-value">
-              <Coins /> {estimate.totalAnlas.toLocaleString('en-US')} Anlas
-            </strong>
-          </div>
-        </div>
-
-        <div className="balance-check-bar">
+        {!token?.trim() ? (
+          <p className="inline-banner danger" role="alert">
+            <AlertTriangle /> 未收到有效的费用确认信息，请取消后重新提交。
+          </p>
+        ) : firstQuote !== token && (
+          <p className="inline-banner amber" role="alert">
+            <AlertTriangle /> 费用预估已更新，请重新核对明细。
+          </p>
+        )}
+        <div className="guardrail-balance">
           <span>
-            {account?.stale ? '上次查询余额（已失效）：' : '当前账户余额：'}{' '}
-            <b>{account ? `${account.anlasBalance.toLocaleString('en-US')} Anlas` : '未验证在线余额'}</b>
+            {account?.stale ? '上次查询余额（已失效）' : '当前账户余额'}
+            <b>{account ? formatCount(account.anlasBalance) + ' Anlas' : '未验证在线余额'}</b>
           </span>
-          {account && !account.stale && !insufficient && (
-            <span className="after-balance mono-readout">
-              执行后预计剩余 {(account.anlasBalance - estimate.totalAnlas).toLocaleString('en-US')} Anlas
+          {remaining !== null && (
+            <span className={remaining < 0 ? 'danger-text' : ''}>
+              {remaining < 0 ? '预计还差' : '执行后预计剩余'}
+              <b>{formatCount(Math.abs(remaining))} Anlas</b>
             </span>
           )}
         </div>
-
-        {insufficient && (
-          <div className="inline-banner danger" role="alert">
-            <AlertTriangle />
-            <span>当前 Anlas 余额低于本次预计总消耗，提交后可能被服务端拒绝。</span>
-          </div>
+        {remaining !== null && remaining < 0 && (
+          <p className="inline-banner danger" role="alert">
+            <AlertTriangle /> 当前 Anlas 余额低于本次预计总消耗，提交后可能被服务端拒绝。
+          </p>
         )}
-
-        <footer className="guardrail-footer">
-          <button type="button" className="outline" disabled={busy} onClick={onCancel}>
-            取消
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={busy}
-            onClick={() => onConfirm(estimate.allowPaidSpendToken)}
-          >
-            确认消耗 {estimate.totalAnlas} Anlas 并执行
-          </button>
-        </footer>
+        <CostBreakdown estimate={estimate} />
       </div>
+
+      <footer className="spend-footer">
+        <button ref={cancel} type="button" className="outline" disabled={busy} onClick={onCancel}>取消</button>
+        <button
+          type="button"
+          className="primary confirm-spend"
+          disabled={!canConfirm}
+          onClick={(event) => {
+            // The first click can return a new quote before the second lands.
+            if (event.detail > 1 || !canConfirm) return
+            onConfirm(token)
+          }}
+        >
+          确认消耗 {formatCount(estimate.totalAnlas)} Anlas 并执行
+        </button>
+      </footer>
     </dialog>
   )
 }

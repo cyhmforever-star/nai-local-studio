@@ -93,6 +93,8 @@ Quality tags are added to the prompt first, then the Enhance hint and the furry 
 
 ## Pricing
 
+**Studio 0.5.0.** The [local estimate contract](../SPEC.md#4-anlas-pricing--guardrail-invariants) takes precedence over the historical observations below. [NovelAI's Opus terms](https://docs.novelai.net/en/subscription/) exclude generations using a base image, so Studio budgets Img2Img as paid. The single-sample allowance checks aligned area (≤ 1,048,576 pixels), effective steps (≤ 28), verified entitlement and, for V5, affirmative [battery availability](https://docs.novelai.net/en/faq/). The Medium divisor applies to the entire unrounded 23-step expression. Add [Precise Reference](https://docs.novelai.net/en/image/precisereference/) and [Vibe](https://docs.novelai.net/en/image/vibetransfer/) fees separately.
+
 **Studio guardrail (0.2.0):** The observations below are not a billing contract. To avoid a low quote where multi-image behavior is ambiguous, Studio follows `SPEC.md`: only a single-sample request qualifies for Opus; excess Vibes are budgeted per image. A batch of two independent one-image requests is not one two-image request. For V4.5 Opus, 832×1216, 28 steps and five cached Vibes, budget **44** for one pair (2 × (20 + 2)), versus **4** for two eligible single-image requests (2 × (0 + 2)). Exact charges are determined by the service.
 
 | Item | Rule |

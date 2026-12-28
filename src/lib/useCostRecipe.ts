@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import type { GenerationRecipe } from '../types/domain'
+import { usableEncoding } from './previewPricing'
 import { createDefaultRecipe, isV5Model } from './recipe'
 
 export const PRICE_DEBOUNCE_MS = 150
@@ -26,7 +27,7 @@ export function useCostRecipe(recipe: GenerationRecipe): GenerationRecipe {
       preciseReferences: refs,
       vibes: active.map((v) => ({
         ...v, name: '', thumbnail: null,
-        encodings: v.encodings.filter((e) => e.model === model && e.encoding && !e.encoding.includes('\0'))
+        encodings: v.encodings.filter((e) => usableEncoding(e, model))
           .map((e) => ({ ...e, encoding: '1' })),
       })),
     }

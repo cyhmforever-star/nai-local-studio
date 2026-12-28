@@ -1,0 +1,228 @@
+/* Keep the close action and final price in view while long details scroll. */
+dialog.spend-dialog {
+  width: min(580px, calc(100% - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 0;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  font-variant-numeric: tabular-nums;
+}
+dialog.spend-dialog[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.spend-dialog > * { min-width: 0; }
+.spend-header, .spend-footer, .spend-header h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.spend-header {
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--border);
+  justify-content: space-between;
+}
+.spend-header h2 { font-size: 18px; line-height: 1.4; }
+.spend-header h2 svg { width: 21px; height: 21px; color: var(--accent); }
+.spend-header h2 span {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.spend-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  padding: 18px 22px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.spend-scroll > * { flex: none; min-width: 0; }
+.spend-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.spend-scroll .inline-banner { margin: 0; width: 100%; }
+.spend-footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding: 16px 22px;
+  border-top: 1px solid var(--border);
+}
+
+.guardrail-dialog .spend-header h2 svg,
+.guardrail-dialog #guardrail-purpose strong { color: var(--gold); }
+.guardrail-balance {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.guardrail-balance b {
+  display: block;
+  font-size: 16px;
+  color: var(--text);
+}
+.guardrail-balance .danger-text b { color: var(--danger); }
+.guardrail-dialog .confirm-spend.primary {
+  background: var(--gold);
+  color: #251a08;
+}
+.guardrail-dialog .confirm-spend.primary:enabled:hover { background: color-mix(in srgb, var(--gold), white 16%); }
+
+dialog.spend-dialog.xy-dialog { width: min(820px, calc(100% - 32px)); }
+.xy-dialog .xy-fields {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.xy-dialog .xy-seed-lock-row {
+  display: flex;
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: none;
+  padding: 0;
+}
+.xy-seed-lock-row label { font-weight: 600; }
+.xy-dialog .xy-seed-lock-row #xy-locked-seed { width: 130px; }
+.xy-seed-lock-row input[aria-invalid='true'] { border-color: var(--danger); }
+.xy-seed-lock-row > span {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.xy-axis-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.xy-dialog .xy-axis-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  min-width: 0;
+}
+.xy-axis-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 23px;
+}
+.xy-axis-title label { font-size: 14px; font-weight: 650; }
+.xy-axis-title > span { color: var(--accent); font-weight: 600; font-size: 13px; }
+.xy-axis-box p,
+.xy-billing p {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.xy-dialog .xy-axis-box textarea {
+  min-height: 60px;
+  max-height: 34vh;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.xy-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 142px;
+  margin: -4px;
+  padding: 4px;
+  overflow-y: auto;
+}
+.xy-suggestions:empty { display: none; }
+.xy-suggestions .chip-btn {
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 7px;
+  gap: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  font-size: 12px;
+}
+.xy-suggestions .chip-btn svg { width: 13px; height: 13px; }
+.xy-suggestions .chip-btn[aria-pressed='true'] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--raised));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+.xy-billing { display: grid; gap: 6px; }
+.xy-price-rules { display: flex; flex-wrap: wrap; gap: 2px 8px; }
+.xy-price-rules > span:first-child { padding-right: 12px; border-right: 1px solid var(--border-strong); }
+.xy-quote-placeholder {
+  display: flex;
+  align-items: center;
+  min-height: 59px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.xy-breakdown summary,
+.xy-price-groups,
+.xy-show-breakdown,
+.xy-summary-bar strong {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.xy-price-groups { flex-wrap: wrap; }
+.xy-breakdown summary {
+  list-style: none;
+  cursor: pointer;
+  justify-content: space-between;
+  min-height: 32px;
+}
+.xy-breakdown summary::-webkit-details-marker { display: none; }
+.xy-breakdown summary:focus-visible { outline: 2px solid var(--accent); border-radius: 4px; }
+.xy-show-breakdown { color: var(--accent); white-space: nowrap; gap: 4px; font-size: 13px; }
+.xy-breakdown summary:hover .xy-show-breakdown { text-decoration: underline; }
+.xy-breakdown[open] .xy-show-breakdown svg { transform: rotate(180deg); }
+.xy-breakdown[open] summary { margin-bottom: 8px; }
+.xy-dialog .xy-discount { color: var(--mint); }
+.xy-dialog .xy-charged { color: var(--gold); }
+.xy-dialog .xy-actions { flex-wrap: wrap; }
+.xy-dialog .xy-actions .inline-banner {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-height: 15vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+.xy-actions .inline-banner .chip-btn { flex-shrink: 0; margin-left: auto; }
+.xy-summary-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-right: auto;
+  color: var(--muted);
+}
+.xy-summary-bar strong { font-size: 16px; }
+.xy-summary-bar strong svg { width: 18px; height: 18px; }
+@media (max-height: 720px) {
+  .spend-header, .spend-footer { padding: 10px 18px; }
+  .spend-scroll { padding: 12px 18px; gap: 10px; }
+  .xy-dialog .xy-axis-box { padding: 10px 12px; gap: 7px; }
+  .xy-dialog .xy-axis-box textarea { padding-block: 6px; }
+  .xy-dialog .xy-fields { gap: 10px; }
+  .xy-suggestions { max-height: 104px; }
+}
+@media (max-width: 710px) {
+  .xy-axis-pair { grid-template-columns: minmax(0, 1fr); }
+  .xy-summary-bar { flex-basis: 100%; }
+}

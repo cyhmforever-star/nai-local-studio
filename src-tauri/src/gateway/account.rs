@@ -2,7 +2,7 @@ use crate::{
     domain::{AccountState, AccountType, SubscriptionPerks, UsageBatteryState},
     error::{StudioError, StudioResult},
 };
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -28,11 +28,17 @@ struct TrainingSteps {
 fn expiry_seconds(value: &Value) -> StudioResult<i64> {
     let raw = value.as_i64().or_else(|| value.as_str()?.parse().ok());
     if let Some(time) = raw {
-        return Ok(if time >= 1_000_000_000_000 {
+        // A millisecond timestamp before September 2001 has only 12 digits.
+        // Use the upper bound of four-digit RFC 3339 years, not digit count.
+        const LAST_SECOND: i64 = 253_402_300_799;
+        let seconds = if time > LAST_SECOND {
             time / 1000
         } else {
             time
-        });
+        };
+        return (seconds <= LAST_SECOND)
+            .then_some(seconds)
+            .ok_or(StudioError::InvalidSubscription);
     }
     value
         .as_str()
@@ -64,14 +70,29 @@ fn usage_battery(body: &Value) -> UsageBatteryState {
             let ratio = remaining? / total * 100.0;
             ratio.is_finite().then_some(ratio)
         });
-    // isNegative is authoritative even when a fractional charge rounds down to 0%.
-    let available = usage["isNegative"]
-        .as_bool()
-        .map(|negative| !negative)
-        .or_else(|| usage["available"].as_bool())
-        .or_else(|| usage["depleted"].as_bool().map(|depleted| !depleted))
-        .or_else(|| usage.as_bool())
-        .or_else(|| remaining.or(percent).map(|n| n > 0.0));
+    // A rounded 0% can still be available. A positive gauge or another
+    // positive flag must never override an explicit denial or empty balance.
+    let flags = [
+        usage["isNegative"].as_bool().map(|v| !v),
+        usage["available"].as_bool(),
+        usage["depleted"].as_bool().map(|v| !v),
+        usage.as_bool(),
+    ];
+    let available = if flags.contains(&Some(false))
+        || remaining.is_some_and(|n| n <= 0.0)
+        || percent.is_some_and(|n| n < 0.0)
+    {
+        Some(false)
+    } else if ["isNegative", "available", "depleted"]
+        .iter()
+        .any(|key| !usage[key].is_null() && !usage[key].is_boolean())
+    {
+        None
+    } else if flags.contains(&Some(true)) {
+        Some(true)
+    } else {
+        remaining.or(percent).map(|n| n > 0.0)
+    };
     UsageBatteryState {
         available,
         percent,
@@ -91,29 +112,24 @@ pub fn parse_subscription(body: &Value) -> StudioResult<AccountState> {
     let purchased = wire.training_steps_left.purchased_training_steps;
     // Preserve numeric provider codes without guessing entitlements. Only known
     // role names can grant privileges or pass through this otherwise free-form field.
-    let account_type = match wire.account_type {
-        Some(AccountType::Named(name)) => match name.to_ascii_lowercase().as_str() {
-            "business" | "service" | "support" | "admin" => Some(AccountType::Named(name)),
-            _ => None,
-        },
-        code => code,
-    };
-    let privileged = matches!(account_type, Some(AccountType::Named(_)));
-    // Cancellation disables renewal but leaves paid-through benefits intact.
-    let unexpired = expires_at.map_or(wire.active, |end| end > Utc::now().timestamp());
-    Ok(AccountState {
+    let account_type = wire
+        .account_type
+        .filter(|kind| matches!(kind, AccountType::Code(_)) || kind.grants_opus());
+    let mut account = AccountState {
         stale: false,
         tier: wire.tier,
         active: wire.active,
         expires_at,
         account_type,
         perks: wire.perks.unwrap_or_default(),
-        is_opus: privileged || (wire.tier >= 3 && unexpired),
+        is_opus: false,
         fixed_training_steps_left: fixed,
         purchased_training_steps: purchased,
         anlas_balance: fixed
             .checked_add(purchased)
             .ok_or(StudioError::InvalidSubscription)?,
         usage_battery: usage_battery(body),
-    })
+    };
+    account.is_opus = account.qualifies_for_opus();
+    Ok(account)
 }

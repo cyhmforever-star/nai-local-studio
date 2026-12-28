@@ -6,12 +6,13 @@ use super::{
 };
 use crate::{
     archive::{archive_png_as, read_indexed_png},
-    domain::{GenerationRecipe, ModelId, QueueItem, QueueStatus, ResolvedPrompt},
+    domain::{ModelId, QueueItem, QueueStatus, ResolvedPrompt, VibeItem},
     gateway::PreviewCallback,
     library::apply_snippets_and_wildcards,
+    pricing::has_opus_quota,
     protocol::{prompt::flatten_outfit, request::prepare_generation_request},
     studio::StudioCore,
-    vibe::encode_or_get_cached_vibe,
+    vibe::{encode_or_get_cached_vibe, is_vibe_cached},
     xy::{encode_archival_grid, render_xy_grid},
     StudioError, StudioResult,
 };
@@ -69,7 +70,7 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn claim(&mut self) -> StudioResult<Option<(QueueItem, Uuid)>> {
+    fn claim(&mut self, refresh_due: bool) -> StudioResult<Option<(QueueItem, Uuid)>> {
         let queue = self.core.queue();
         let mut state = queue.state.lock();
         let next = if state.paused {
@@ -83,6 +84,11 @@ impl Worker {
             store::update_queue_item(self.core.db(), &item)?;
             state.cancel_requested = None;
             return Ok(Some((item, self.core.credential_scope())));
+        }
+        // Stay active until the final account read settles. New submissions
+        // during that read will be picked up by our next claim.
+        if refresh_due {
+            return Ok(None);
         }
         // Release atomically with the empty check. A successor can start as soon
         // as the lock is dropped; our Drop must not clear that worker's slot.
@@ -100,7 +106,19 @@ impl Worker {
     }
 
     async fn drain(&mut self) -> StudioResult<()> {
-        while let Some((mut item, scope)) = self.claim()? {
+        // A Pending snapshot does not guarantee another preflight: the next
+        // item can be paused, cancelled or fail local validation.
+        let mut deferred_refresh = None;
+        loop {
+            let Some((mut item, scope)) = self.claim(deferred_refresh.is_some())? else {
+                let Some(scope) = deferred_refresh.take() else {
+                    return Ok(());
+                };
+                if scope == self.core.credential_scope() {
+                    self.core.refresh_account_state_best_effort().await;
+                }
+                continue;
+            };
             let core = &self.core;
             core.event_sink().emit_queue(core.list_queue()?);
             let job = archive_recovery::lookup(core.db(), &item.id)?;
@@ -109,7 +127,7 @@ impl Worker {
             let result = if local_grid_retry {
                 finish_xy_cell(core, None, &item).map(|()| false)
             } else {
-                execute(core, &mut item, scope, job).await
+                execute(core, &mut item, scope, job, &mut deferred_refresh).await
             };
             let pause = match result {
                 Ok(pause_remaining) => {
@@ -153,6 +171,7 @@ impl Worker {
                 && item.estimated_anlas > 0
                 && scope == core.credential_scope()
             {
+                deferred_refresh = None;
                 core.refresh_account_state_best_effort().await;
             }
             let interval_ms = core.settings().request_interval_ms;
@@ -160,7 +179,6 @@ impl Worker {
                 tokio::time::sleep(Duration::from_millis(u64::from(interval_ms))).await;
             }
         }
-        Ok(())
     }
 }
 
@@ -212,9 +230,10 @@ struct Request<'a> {
     core: &'a StudioCore,
     scope: Uuid,
     id: &'a str,
-    recipe: &'a GenerationRecipe,
+    model: ModelId,
     discounted: bool,
     paid: bool,
+    deferred_refresh: &'a mut Option<Uuid>,
 }
 
 impl Request<'_> {
@@ -232,26 +251,44 @@ impl Request<'_> {
         Ok(())
     }
 
-    // An encoding or 429 backoff can outlive the subscription. Reuse the
-    // pricing rule rather than maintaining another copy of eligibility here.
-    fn check_discount(&self) -> Result<(), Failure> {
-        if self.discounted && self.core.quote(&[self.recipe])?.opus_discount == 0 {
-            return Err(Failure::pause("免费额度已变化，请重新确认费用后继续。"));
-        }
-        Ok(())
+    async fn refresh_quota(&mut self) -> Result<(), Failure> {
+        // This read also settles any previous spend. On failure the account
+        // is invalidated and the queue pauses, without another automatic read.
+        *self.deferred_refresh = None;
+        self.core
+            .refresh_account_state()
+            .await
+            .map(|_| ())
+            .map_err(|err| {
+                Failure::pause(format!(
+                    "无法核实免费额度，已暂停发送。请刷新账户后继续：{err}"
+                ))
+            })
     }
 
     async fn send<T, F: Future<Output = StudioResult<T>>>(
-        &self,
-        vibe: bool,
+        &mut self,
+        source: Option<&VibeItem>,
         mut send: impl FnMut() -> F,
     ) -> Result<T, Failure> {
+        // A cache hit never buys a vector, even if generation itself is paid.
+        let affects_account = match source {
+            Some(vibe) => self.paid && !is_vibe_cached(self.core.db(), vibe, self.model)?,
+            None => self.paid || self.model.is_v5(),
+        };
+        let vibe = source.is_some();
         let mut attempt = 0;
         loop {
             self.check()?;
-            match send().await {
-                Ok(result) => return Ok(result),
+            // The last preflight can be superseded by a manual refresh, an
+            // expiry or a 429 backoff. Check again for every outbound attempt.
+            if self.discounted && !has_opus_quota(self.core.account_state().as_ref(), self.model) {
+                return Err(Failure::pause("免费额度已变化，请重新确认费用后继续。"));
+            }
+            let outcome = match send().await {
+                Ok(result) => Ok(result),
                 Err(StudioError::Unauthorized) => {
+                    *self.deferred_refresh = None;
                     self.core.reject_credential(self.scope);
                     return Err(StudioError::Unauthorized.into());
                 }
@@ -261,44 +298,37 @@ impl Request<'_> {
                     attempt += 1;
                     self.check()?;
                     if self.discounted {
-                        refresh_quota(self.core).await?;
-                        self.check()?;
-                        self.check_discount()?;
+                        self.refresh_quota().await?;
                     }
+                    continue;
                 }
-                Err(StudioError::MaybeProcessed(message)) => {
-                    return Err(Failure::uncertain(message, vibe))
-                }
+                Err(StudioError::MaybeProcessed(message)) => Err(Failure::uncertain(message, vibe)),
                 Err(err @ (StudioError::Network | StudioError::HttpStatus(408 | 500..=599)))
                     if vibe || self.paid =>
                 {
                     let stage = if vibe { "Vibe 编码" } else { "图像生成" };
-                    return Err(Failure::uncertain(
+                    Err(Failure::uncertain(
                         format!("{stage}结果不明，请核对余额后再重试：{err}"),
                         vibe,
-                    ));
+                    ))
                 }
                 Err(err) => return Err(err.into()),
+            };
+            // A successful or ambiguous POST can consume credit even if
+            // cancellation or a later failure prevents an archive event.
+            if affects_account {
+                *self.deferred_refresh = Some(self.scope);
             }
+            return outcome;
         }
     }
-}
-
-async fn refresh_quota(core: &StudioCore) -> Result<(), Failure> {
-    core.refresh_account_state()
-        .await
-        .map(|_| ())
-        .map_err(|err| {
-            Failure::pause(format!(
-                "无法核实免费额度，已暂停发送。请刷新账户后继续：{err}"
-            ))
-        })
 }
 
 async fn generate_and_stage(
     core: &StudioCore,
     item: &mut QueueItem,
     scope: Uuid,
+    deferred_refresh: &mut Option<Uuid>,
 ) -> Result<(PathBuf, ModelId, usize, bool), Failure> {
     let token = core.require_token()?;
     let archive_dir = core
@@ -311,16 +341,17 @@ async fn generate_and_stage(
         core,
         scope,
         id: &item.id,
-        recipe: &item.recipe,
+        model: expanded.model,
         paid: item.estimated_anlas > 0,
         discounted: false,
+        deferred_refresh,
     };
     request.check()?;
     // A cached discount or a presumed cache hit is not permission to spend more.
     // Check the subscription only when a full-price request could exceed consent.
     let mut price = core.quote(&[&item.recipe])?;
     if price.estimate.total_anlas + price.opus_discount > item.estimated_anlas {
-        refresh_quota(core).await?;
+        request.refresh_quota().await?;
         request.check()?;
         price = core.quote(&[&item.recipe])?;
     }
@@ -341,7 +372,7 @@ async fn generate_and_stage(
     let mut encodings = Vec::with_capacity(prepared.vibes.len());
     for &vibe in &prepared.vibes {
         let encoded = request
-            .send(true, || {
+            .send(Some(vibe), || {
                 encode_or_get_cached_vibe(
                     core.db(),
                     core.gateway().as_ref(),
@@ -355,9 +386,7 @@ async fn generate_and_stage(
     }
     if request.discounted && !encodings.is_empty() {
         request.check()?;
-        refresh_quota(core).await?;
-        request.check()?;
-        request.check_discount()?;
+        request.refresh_quota().await?;
     }
     let compiled = prepared.finish(encodings)?;
     item.resolved = Some(compiled.resolved.clone());
@@ -369,7 +398,7 @@ async fn generate_and_stage(
     let stream = core.settings().stream_previews;
     archive_recovery::begin(core.db(), &item.id, compiled.effective_model)?;
     let response = request
-        .send(false, || {
+        .send(None, || {
             core.gateway().generate_image_with_status(
                 &token,
                 compiled.request.clone(),
@@ -411,12 +440,14 @@ async fn execute(
     item: &mut QueueItem,
     scope: Uuid,
     job: Option<ArchiveJob>,
+    deferred_refresh: &mut Option<Uuid>,
 ) -> Result<bool, Failure> {
     let (dir, model, count, interrupted) = match job {
         Some(ArchiveJob::Received { model, count }) => (None, model, count, false),
         Some(ArchiveJob::Attempted) => return Err(Failure::uncertain(UNAVAILABLE, true)),
         None => {
-            let (dir, model, count, interrupted) = generate_and_stage(core, item, scope).await?;
+            let (dir, model, count, interrupted) =
+                generate_and_stage(core, item, scope, deferred_refresh).await?;
             (Some(dir), model, count, interrupted)
         }
     };

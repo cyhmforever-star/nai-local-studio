@@ -1,0 +1,183 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import App from '../App'
+import { createPreviewIpc } from '../lib/ipc'
+import { createDefaultRecipe } from '../lib/recipe'
+
+async function settings() {
+  const client = createPreviewIpc()
+  const quote = vi.spyOn(client, 'estimateCost')
+  render(<App client={client} />)
+  const panel = within(await screen.findByLabelText('生成参数与参考控制'))
+  return { panel, quote, client }
+}
+
+const change = (el: HTMLElement, value: string) => fireEvent.change(el, { target: { value } })
+
+describe('Generation settings', () => {
+  it('allows replacing a dimension from an empty field and quotes the snapped size only', async () => {
+    const user = userEvent.setup()
+    const { panel, quote } = await settings()
+    const width = panel.getByLabelText('宽度 Width')
+    await user.clear(width)
+    expect(width).toHaveValue(null)
+    await user.type(width, '1056')
+    expect(width).toHaveValue(1056)
+    expect(panel.getByText('实际 1088')).toBeVisible()
+    await waitFor(() => expect(quote).toHaveBeenLastCalledWith(
+      expect.objectContaining({ width: 1088, height: 1216 }), 1,
+    ))
+    expect(quote.mock.calls.every(([recipe]) => recipe.width > 0 && recipe.width % 64 === 0)).toBe(true)
+    await user.keyboard('{Enter}')
+    expect(width).toHaveValue(1088)
+    expect(panel.queryByText('实际 1088')).not.toBeInTheDocument()
+    await user.clear(width)
+    await user.type(width, '704')
+    await user.keyboard('{Escape}')
+    expect(width).toHaveValue(1088)
+    await user.clear(width)
+    await user.tab()
+    expect(width).toHaveValue(1088)
+  })
+
+  it('labels paid sizes and uses the effective Opus thresholds without promising free generation', async () => {
+    const { panel } = await settings()
+    const presets = within(panel.getByRole('group', { name: '官方分辨率预设' }))
+    expect(presets.getAllByText('付费')).toHaveLength(2)
+    expect(panel.queryByText(/Opus 免费窗口/)).not.toBeInTheDocument()
+    fireEvent.click(presets.getByRole('button', { name: /1024×1024/ }))
+    expect(panel.getByText('1,048,576 px')).toBeVisible()
+    expect(panel.queryByText('超出面积，需付费')).not.toBeInTheDocument()
+    fireEvent.click(presets.getByRole('button', { name: /1024×1536/ }))
+    expect(panel.getByText('超出面积，需付费')).toBeVisible()
+    fireEvent.click(panel.getByLabelText('交换宽高'))
+    expect(presets.getByRole('button', { name: /1536×1024/ })).toHaveAttribute('aria-pressed', 'true')
+    const slider = panel.getByLabelText('步数 Steps')
+    change(slider, '28')
+    expect(panel.queryByText('超过 28 步，需付费')).not.toBeInTheDocument()
+    change(slider, '29')
+    expect(panel.getByText('超过 28 步，需付费')).toBeVisible()
+    fireEvent.click(panel.getByRole('button', { name: /Medium/ }))
+    expect(slider).toHaveValue('14')
+    expect(panel.queryByText('超过 28 步，需付费')).not.toBeInTheDocument()
+  })
+
+  it('does not allow Escape in an old width draft to change a newly imported recipe', async () => {
+    const { panel, client } = await settings()
+    const user = userEvent.setup()
+    const width = panel.getByLabelText('宽度 Width')
+    await user.clear(width)
+    await user.type(width, '1056')
+    expect(width).toHaveValue(1056)
+    vi.spyOn(client, 'reverseImportImage').mockResolvedValue({
+      recipe: { ...createDefaultRecipe(), width: 1088, height: 1024 },
+      source: 'fixture', warnings: [],
+    })
+    fireEvent.drop(width, { dataTransfer: { files: [new File(['fixture'], 'image.png')] } })
+    await waitFor(() => expect(panel.getByLabelText('高度 Height')).toHaveValue(1024))
+    await user.keyboard('{Escape}')
+    expect(panel.getByLabelText('宽度 Width')).toHaveValue(1088)
+  })
+
+  it('adjusts sample choices to area without silently altering the requested count', async () => {
+    const { panel } = await settings()
+    const count = panel.getByLabelText('单次张数 Samples')
+    const width = panel.getByLabelText('宽度 Width')
+    const height = panel.getByLabelText('高度 Height')
+    const file = new File(['image'], 'a.png', { type: 'image/png' })
+    fireEvent.change(panel.getByLabelText('上传精准参考图'), { target: { files: [file] } })
+    await panel.findByLabelText('启用精准参考 1')
+    expect(within(count).getAllByRole('option')).toHaveLength(4)
+    change(width, '640')
+    change(height, '640')
+    expect(within(count).getAllByRole('option')).toHaveLength(6)
+    change(width, '512')
+    expect(within(count).getAllByRole('option')).toHaveLength(8)
+    change(count, '8')
+    expect(panel.getByText('单次多图按全价预估')).toBeVisible()
+    expect(panel.getByText('已启用 1 个，每次 +40 Anlas')).toBeVisible()
+    fireEvent.click(panel.getByRole('button', { name: /832×1216/ }))
+    expect(count).toHaveValue('8')
+    expect(panel.getByText(/当前尺寸每次最多 4 张/)).toBeVisible()
+    expect(panel.queryByText('已启用 1 个，每次 +40 Anlas')).not.toBeInTheDocument()
+    change(count, '1')
+    expect(panel.queryByText(/当前尺寸每次最多/)).not.toBeInTheDocument()
+  })
+
+  it('disables unused negative presets and keeps V5-only settings across temporary model changes', async () => {
+    const { panel } = await settings()
+    const preset = panel.getByLabelText('反向词预设')
+    change(preset, 'human')
+    const raw = panel.getByLabelText(/原样反向词/)
+    fireEvent.click(raw)
+    expect(preset).toBeDisabled()
+    expect(preset).toHaveValue('none')
+    fireEvent.click(raw)
+    expect(preset).toHaveValue('human')
+    const transparent = panel.getByLabelText(/透明背景/)
+    fireEvent.click(transparent)
+    fireEvent.click(panel.getByLabelText(/Straight Alpha/))
+    const quality = panel.getByLabelText('质量词预设')
+    const scale = panel.getByLabelText('引导系数 CFG')
+    change(quality, 'light')
+    change(preset, 'furry')
+    change(scale, '6.4')
+    fireEvent.click(panel.getByRole('button', { name: /V4\.5 Curated/ }))
+    expect(panel.queryByLabelText(/透明背景/)).not.toBeInTheDocument()
+    expect(quality).toHaveValue('standard')
+    expect(preset).toHaveValue('heavy')
+    expect(scale).toHaveValue('6.4')
+    fireEvent.click(panel.getByRole('button', { name: /V5 Full/ }))
+    expect(panel.getByLabelText(/透明背景/)).toBeChecked()
+    expect(panel.getByLabelText(/Straight Alpha/)).not.toBeChecked()
+    expect(panel.getByLabelText(/自动提取/)).toBeChecked()
+    expect(quality).toHaveValue('light')
+    expect(preset).toHaveValue('furry')
+    expect(scale).toHaveValue('6.4')
+  })
+
+  it('explains per-image reference extras on promotion and counts only enabled references', async () => {
+    const { panel } = await settings()
+    change(panel.getByLabelText('步数 Steps'), '29')
+    change(panel.getByLabelText('单次张数 Samples'), '2')
+    fireEvent.click(panel.getByRole('button', { name: /Medium/ }))
+    const files = ['A', 'B'].map((name) => new File([name], `${name}.png`, { type: 'image/png' }))
+    fireEvent.change(panel.getByLabelText('上传精准参考图'), { target: { files } })
+    await panel.findByText('已启用 2 个，每次 +20 Anlas')
+    expect(panel.getByText('超过 28 步，需付费')).toBeVisible()
+    fireEvent.click(panel.getByLabelText('启用精准参考 1'))
+    expect(panel.getByText('已启用 1 个，每次 +10 Anlas')).toBeVisible()
+    fireEvent.click(panel.getByLabelText('启用精准参考 2'))
+    expect(panel.queryByText(/个，每次 \+/)).not.toBeInTheDocument()
+    expect(panel.getByLabelText('步数 Steps')).toHaveValue('14')
+  })
+
+  it('does not infer free encoding from an image with a mismatched parameter hash', async () => {
+    const { client, panel } = await settings()
+    fireEvent.click(panel.getByRole('button', { name: /V4\.5 Full/ }))
+    const source = await client.prepareVibeFromImage('AA==', 'ink', 0.7, 0.6)
+    source.encodings.push({ model: 'nai-diffusion-4-5-full', paramsSha256: 'other', encoding: 'abc' })
+    vi.spyOn(client, 'importVibeFile').mockResolvedValue([source])
+    fireEvent.change(panel.getByLabelText('导入 Vibe 文件'), {
+      target: { files: [new File(['fixture'], 'ink.naiv4vibe')] },
+    })
+    await panel.findByText('编码费以本次预估为准')
+    expect(panel.queryByText(/已缓存/)).not.toBeInTheDocument()
+    change(panel.getByLabelText('Vibe 信息提取率 ink'), '0.4')
+    expect(panel.getByText('编码费以本次预估为准')).toBeVisible()
+    fireEvent.click(panel.getByRole('button', { name: /V5 Full/ }))
+    expect(panel.getByText('已挂起，不计费')).toBeVisible()
+  })
+
+  it('offers a single draw-and-lock action and a separate return to random only for a fixed seed', async () => {
+    const { panel } = await settings()
+    const seed = panel.getByLabelText('随机种子 Seed')
+    expect(panel.queryByLabelText('锁定当前种子')).not.toBeInTheDocument()
+    expect(panel.queryByLabelText('解锁随机种子')).not.toBeInTheDocument()
+    fireEvent.click(panel.getByLabelText('抽取随机种子'))
+    expect(seed).not.toHaveValue('')
+    fireEvent.click(panel.getByLabelText('解锁随机种子'))
+    expect(seed).toHaveValue('')
+  })
+})

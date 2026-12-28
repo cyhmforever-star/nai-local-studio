@@ -1,4 +1,4 @@
-import type { CharacterCard, CharacterPrompt, GenerationRecipe, Outfit, TextPreset } from '../types/domain'
+import type { CharacterCard, CharacterPrompt, GenerationRecipe, Outfit, TextPreset, VibeItem } from '../types/domain'
 import { appendPrompt, computeEffectiveState, MAX_REFERENCES } from './recipe'
 
 export type ReferenceBinding = 'keep' | 'current' | 'none'
@@ -58,6 +58,20 @@ export function makeCharacterCard(
   })
 }
 
+// Match Rust's VibeItem equality for old records without IDs. Encoding object
+// key order is immaterial, and comparing fields avoids serializing source PNGs.
+function sameVibe(a: VibeItem, b: VibeItem): boolean {
+  if (a.id || b.id) return a.id === b.id
+  return a.name === b.name && a.enabled === b.enabled && a.strength === b.strength
+    && a.informationExtracted === b.informationExtracted && a.imageBase64 === b.imageBase64
+    && a.thumbnail === b.thumbnail && a.mask === b.mask && a.encodings.length === b.encodings.length
+    && a.encodings.every((item, i) => {
+      const other = b.encodings[i]
+      return item.model === other.model && item.paramsSha256 === other.paramsSha256
+        && item.encoding === other.encoding
+    })
+}
+
 /** Mirror the native binding identity rules. A partial load can change the cost of the wrong image. */
 export function applyCharacterCard(recipe: GenerationRecipe, card: CharacterCard): GenerationRecipe | string {
   const { maxCharacters } = computeEffectiveState(recipe)
@@ -72,11 +86,7 @@ export function applyCharacterCard(recipe: GenerationRecipe, card: CharacterCard
   }
   const vibes = [...recipe.vibes]
   for (const vibe of card.vibes) {
-    // Serializing two full source images for every mismatch stalls the editor.
-    const exists = vibes.some((v) => v.id || vibe.id
-      ? v.id === vibe.id
-      : JSON.stringify(v) === JSON.stringify(vibe))
-    if (!exists) vibes.push(structuredClone(vibe))
+    if (!vibes.some((v) => sameVibe(v, vibe))) vibes.push(structuredClone(vibe))
   }
   if (preciseReferences.length > MAX_REFERENCES || vibes.length > MAX_REFERENCES) {
     return `载入后精准参考或 Vibe 将超过 ${MAX_REFERENCES} 个，未更改配方。`

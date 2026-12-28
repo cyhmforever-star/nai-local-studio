@@ -1,16 +1,52 @@
 # NAI Local Studio
 
-**NAI Local Studio** 是一款基于 **Tauri v2**（Rust 核心引擎 + React 19 / TypeScript 三栏暗色工作台）构建的跨平台原生桌面客户端，专为 **NovelAI Diffusion V5 与 V4.5** 纯生成与参考条件控制工作流打造。以对齐官方请求协议为目标，内置 **Generation Queue**（生成队列）、**Anlas Guardrail**（Anlas 扣费护栏）、本地素材库（画师串、提示词组、角色卡、衣橱、词条库和通配符）、中英双语 Danbooru 标签补全与权重快捷键、无锁定本地 **Archived Image** 无损 PNG 归档与逆向导入，以及 **XY Matrix Sweep**（XY 矩阵对比测绘）。
+**NAI Local Studio** 是 NovelAI Diffusion V5 和 V4.5 的桌面工作台。你可以编写提示词、安排角色、用现有图片重绘，生成前先核对费用。生成队列、六类常用素材和 PNG 图库都保存在本机。支持中英标签补全、参考图、实时去噪预览、XY 矩阵对比和从图片恢复配方。
 
-这是非官方客户端，源码按 [MIT 许可证](LICENSE) 开放。下载和检查更新不需要 GitHub 账号；生成图片需要你自己的 NovelAI 账户和令牌。
+这是非官方客户端，源码按 [MIT 许可证](LICENSE) 开放。下载和检查更新不需要 GitHub 账号。生成图片需要你自己的 NovelAI 账户和令牌。
 
 [下载最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest) · [更新说明](CHANGELOG.md) · [测试与验证](TESTING.md)
+
+[安装与升级](#upgrade) · [0.5.0 施工方案](docs/PLAN-0.5.0.md)
+
+## 0.5.0 工作台
+
+### 查看、更换或移除底图
+
+1. 左栏打开「底图与参考 → 选择重绘底图」，或在当前结果、图库中选「设为底图」。只取图片，保留提示词和角色。想读取图中的生成设置时，另选「导入配方」。
+2. 画布上方的**当前底图**始终指向下次重绘用的图，浏览其他结果不会换掉它。点缩略图「查看大图」，可切换「实际尺寸」与「适应窗口」，核对原图和输出尺寸。
+3. 点「调参数」定位到重绘幅度和附加噪声，也可在该处「更换底图」。选图和调整参数都不会发起生成。
+4. 点**移除底图**即可回到无底图模式，原图、其他参考和已排队的任务都不受影响。误点后可在提示条上「撤销」，其他编辑仍保留。撤销只保留在当前会话，关闭提示、选新底图或恢复完整配方后失效。
+
+![当前底图位于画布上方，生成前可看到重绘预估费用](docs/ui/workbench-0.5.0.png)
+
+### 什么情况下需要 Anlas
+
+顶部金色**付费点数 Anlas**合计订阅点数和购买点数，点开可以看分项。绿色 **V5 免费电量**是会恢复的 V5 免费生成额度。电量耗尽不影响 V4.5。参见 [NovelAI 订阅说明](https://docs.novelai.net/en/subscription/) 和 [电量说明](https://docs.novelai.net/en/faq/)。
+
+**有效 Opus 的文生图**要同时满足下表条件，工作台才按基础费减免估算。[V5 规格](https://novelai.net/v5)还要求免费电量可用。底图重绘（Img2Img）按付费估算，费用受重绘幅度影响。
+
+| 项目 | 在基础减免范围内 | 按付费预估 |
+| --- | --- | --- |
+| 输出面积 | 不超过 **1,048,576 像素**，如 832×1216、1216×832、1024×1024 | 如 1024×1088、1024×1536、1536×1024 |
+| 有效步数 | **28 步**及以下 | 29 步起 |
+| 单次张数 | 每次 **1 张**，重复多次会逐次复核 | 单次 2 张及以上 |
+| 账户和 V5 电量 | 有效 Opus，V5 电量可用 | 权益过期、无法核实，或 V5 电量耗尽、不可用、未知 |
+
+宽高分别对齐到最接近的 64 的倍数，中点向上取整，再乘出面积。V5 Medium 固定 14 步，使用精准参考时改用 High 的实际步数。重复单张时电量可能中途耗尽。
+
+基础费减免后仍可能有附加费用。每张输出每个启用的[精准参考](https://docs.novelai.net/en/image/precisereference/)加 5 Anlas。V4.5 的 [Vibe](https://docs.novelai.net/en/image/vibetransfer/) 从第 5 个起每张每个加 2 Anlas，另按同批去重后需新编码的项目每个加 2 Anlas。切换 V5 或启用精准参考时会暂停 Vibe。
+
+在生成区点**费用明细**核对本批费用与超限原因。「调回基础范围」只改超限规格，保留底图、其他参考、提示词、种子和重复次数，然后重新估价。此操作不会提交任务，也无法消除参考费等其他费用。建议保留「扣费保护」。最终扣费以服务端为准。
+
+![1024×1536 超过面积上限，费用明细标出原因与可选的调整方案](docs/ui/pricing-0.5.0.png)
+
+以上截图使用浏览器预览和模拟账户。点数、电量、示例图和估算金额仅供演示。
 
 <a id="upgrade"></a>
 
 ## 安装与升级
 
-**升级到 0.4.0 前，请先退出应用并按下文备份整个数据目录和自选图库。** 首次启动会把本地数据库结构升级至第 4 版。0.3.0 用户可在备份后重新打开应用检查更新。0.2.0 及更早版本没有更新入口，可直接手动安装[最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest)。
+**0.5.0 沿用 0.4.0 的 SQLite 第 4 版结构。** 升级前请先退出应用，按下文备份整个数据目录和自选图库。从 0.3.0 或更早版本直接升级时，首次启动会迁移数据库。0.3.0 起可在备份后打开应用检查更新。0.2.0 及更早版本没有更新入口，可直接手动安装[最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest)。
 
 | 平台 | 首次安装或手动升级 |
 | --- | --- |
@@ -31,7 +67,7 @@
    - macOS：`~/Library/Application Support/com.cyhm.nai-desktop-studio/`
    - Windows：`%APPDATA%\com.cyhm.nai-desktop-studio\`
 2. **核对 SHA-256，再安装。** Apple Silicon 选 `nai-local-studio-macos-arm64.dmg`；Windows x64 在 `nai-local-studio-windows-x64-setup.exe` 与 `nai-local-studio-windows-x64.msi` 中选一种，升级时优先沿用原安装方式。在下载目录运行 `shasum -a 256 nai-local-studio-macos-arm64.dmg` 或 PowerShell `Get-FileHash .\nai-local-studio-windows-x64-setup.exe -Algorithm SHA256`（MSI 请换文件名），与清单对应行比较。校验和不等于发行者签名：macOS 未使用 Developer ID 或公证，Windows 未配置 Authenticode。若来源、校验和或系统策略有疑问，请停止安装，不要关闭系统防护。
-3. **首次启动自动迁移，不重写 PNG。** 0.4.0 将本地数据库结构升级至第 4 版（SQLite `user_version = 4`），保留既有预设、设置、队列与图库索引。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。若要退回 0.3.0，先退出程序，另存升级后新增的图片与素材，再恢复旧程序和升级前的整份 v3 备份；不要用旧程序打开 v4 数据库。
+3. **首次启动自动迁移，不重写 PNG。** 从 0.4.0 起，本地数据库使用第 4 版结构（SQLite `user_version = 4`），保留既有预设、设置、队列与图库索引。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。若要退回 0.3.0，先退出程序，另存升级后新增的图片与素材，再恢复旧程序和升级前的整份 v3 备份；不要用旧程序打开 v4 数据库。
 4. **核对图库和暂停任务。** 图库拒绝读取或删除已检测到替换、为符号链接或超过 128 MiB 的文件。用 Finder 或资源管理器核对后，必要时选「仅移出索引」并重新扫描。未发任务可能处于暂停状态；`MaybeProcessed` 表示服务端可能已经扣费，先检查余额与收图情况。标有「仅重试本地归档」或「仅重试本地拼图」的操作不会重新请求生成。
 
 ---
@@ -43,9 +79,9 @@
 ```mermaid
 flowchart LR
   subgraph UI["React 19 + TypeScript 三栏桌面工作台"]
-    Left["左栏：模型 / Effort Mode / 采样 / Img2Img / Precise Reference / Vibe"]
-    Center["中栏：双语提示词编辑器 + 2D Character Stage + 实时去噪视口"]
-    Right["右栏与全屏视图：Generation Queue / 预设库 / XY Matrix Sweep / Gallery"]
+    Left["左栏 · 生成参数 / 底图与参考 / 素材库"]
+    Center["中栏 · 当前底图 / 实时画布 / 费用明细 / 生成和 XY 矩阵"]
+    Right["右栏 · 提示词与多角色 / 生成队列，图库独立浏览"]
   end
 
   subgraph Core["Rust StudioCore 六边形领域核心 (src-tauri)"]
@@ -96,7 +132,7 @@ flowchart LR
 | **透明背景 (`transparent`)** | 支持（自动注入前缀与 `tag_hint`） | 支持 | 支持 | 不适用（Alpha 自动白底合成） | 不适用（Alpha 自动白底合成） |
 | **Precise Reference** | 最多 **16** 张（Character / Style / C&S / **Outfit** + 同装偏好，**97** 个 1MP 桶 Lanczos3 居中裁切） | 启用 **Precise Reference** 时**自动提升为 High Effort Mode** 并按 High 计费 | 最多 **16** 张（含 Outfit，**97** 桶） | 最多 **16** 张（Character / Style / C&S + Fidelity 滑条，**3** 个黑底画布桶） | 最多 **16** 张（不含 Outfit，**3** 桶） |
 | **Vibe Transfer** | 切至 V5 时自动挂起保留配方状态 | 切至 V5 时自动挂起保留配方状态 | 切至 V5 时自动挂起保留配方状态 | 最多 **16** 个（无 Precise Reference 时生效，SHA-256 永久缓存） | 最多 **16** 个（SHA-256 永久缓存） |
-| **Anlas 基础倍率与免费额度** | `1.5×` 倍率，优先消耗 Opus V5 **Usage Battery** | `1.5×` 倍率，按 23 步计算的整个基础费用除以 `1.75` | `1.5×` 倍率，优先消耗 V5 **Usage Battery** | `1.0×` 倍率（Opus `≤1048576 px` & `≤28 步` 免费） | `1.0×` 倍率（Opus 免费窗口内 `0 Anlas`） |
+| **Anlas 基础倍率与免费额度** | `1.5×` 倍率，符合上表条件时可使用 **Usage Battery** | `1.5×` 倍率，按 23 步计算的整个基础费用除以 `1.75` | `1.5×` 倍率，符合上表条件时可使用 **Usage Battery** | `1.0×` 倍率（符合上表条件时减免基础费） | `1.0×` 倍率（符合上表条件时减免基础费） |
 
 ---
 
@@ -105,7 +141,7 @@ flowchart LR
 1. **V5 & V4.5 请求构建**
    - 本地提示词展开顺序：本地 **Snippets** 与 `__name__` **Wildcards** $\rightarrow$ 行内 `||a|b||` 随机语法 $\rightarrow$ V5 透明背景提示 $\rightarrow$ 模型专属 Quality Tags $\rightarrow$ Furry Mode `fur dataset, ` 前缀 $\rightarrow$ UC Preset 与 `nsfw` 注入 $\rightarrow$ V5 双引号 `teXt:` 自动提取 $\rightarrow$ 多角色 `1girl` / `1boy` 归一化为 `girl` / `boy`。
    - `/ai/generate-image-stream` 支持 MessagePack 实时去噪预览帧（`DenoisingFrame`）。仅当流式接口明确返回 `404` / `405` 时切换到 `/ai/generate-image` ZIP；不会因响应中断而再次发起生成。
-   - 上传式 Img2Img（Lanczos3 缩放、`color_correct: false`、`extra_noise_seed = seed - 1`）以及缩略预处理前的 Alpha LSB `stealth_pngcomp` 噪点清理（`254 -> 255`、`1 -> 0`）。
+   - 本地选图、画布结果或图库图片均可用作 Img2Img 底图（Lanczos3 缩放、`color_correct: false`、`extra_noise_seed = seed - 1`）以及缩略预处理前的 Alpha LSB `stealth_pngcomp` 噪点清理（`254 -> 255`、`1 -> 0`）。
 2. **Generation Queue 与 Anlas Guardrail（支出保护）**
    - **预估并非账单**：每张输出图按激活的 **Precise Reference** 每个 `+5 Anlas`、超出 4 个的激活 **Vibe** 每个 `+2 Anlas` 预估；同批相同来源、模型与参数的未缓存编码仅首次计入 `2 Anlas`。只有单图请求可享 Opus 基础费减免。例：V4.5 Opus、832×1216、28 步、5 个已缓存 Vibe，一次请求两图保守预估 **44**，两次符合免费条件的单图请求合计 **4**。实际扣费以服务端为准。
    - **确认范围**：开启支出保护后，正费用需显式确认。确认与当前凭据会话、配方顺序及账单明细绑定。提交失败后须重新发起；换令牌时暂停未发送的任务。恢复队列、手动重试会重新核价。
@@ -182,7 +218,7 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 
 构建完成后，macOS 原生安装包输出路径为：
 - 应用包：`src-tauri/target/release/bundle/macos/NAI Local Studio.app`
-- 磁盘映像：`src-tauri/target/release/bundle/dmg/NAI Local Studio_0.4.0_aarch64.dmg`
+- 磁盘映像：`src-tauri/target/release/bundle/dmg/NAI Local Studio_0.5.0_aarch64.dmg`
 
 ---
 

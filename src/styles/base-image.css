@@ -1,0 +1,89 @@
+/* The source stays pinned above the independently scrolling results. */
+.current-base, .base-removed, .base-thumbnail, .base-thumbnail > span:last-child > span,
+.base-viewer-image p {
+  display: flex;
+  align-items: center;
+}
+.current-base, .base-removed {
+  flex: none;
+  gap: 10px;
+  padding: 9px 16px;
+  background: #182a40;
+  border-bottom: 1px solid #354d6b;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.base-thumbnail { gap: 11px; text-align: left; }
+.base-thumbnail-frame {
+  width: 50px;
+  height: 50px;
+  border-radius: 7px;
+  border: 1px solid #5678a8;
+  flex: none;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: var(--input);
+  color: var(--gold);
+}
+.base-thumbnail-frame img { width: 100%; height: 100%; min-height: 0; min-width: 0; object-fit: contain; }
+.base-thumbnail > span:last-child { display: grid; gap: 3px; }
+.base-thumbnail b { color: var(--text); font-size: 14px; font-weight: 650; }
+.base-thumbnail > span:last-child > span { gap: 5px; color: var(--accent); font-size: 12px; }
+.base-thumbnail .lucide-expand { width: 13px; height: 13px; }
+.base-thumbnail:hover .base-thumbnail-frame { border-color: var(--accent); }
+.base-thumbnail:hover > span:last-child > span { color: var(--text); }
+.base-values { display: grid; gap: 3px; font-size: 12px; padding-left: 15px; margin-left: 7px;
+  border-left: 1px solid #405879; color: var(--muted); }
+.base-values b { font-weight: 500; color: var(--text); margin-left: 4px; }
+.current-base .base-edit { margin-left: auto; color: var(--accent); background: transparent; border-color: #416086; }
+.base-remove.chip-btn { color: #ffc2bf; border-color: #80545c; background: #372935; min-height: 33px; }
+.base-remove.chip-btn:enabled:hover { color: #fff; border-color: #ce858a; background: #5b3640; }
+.base-removed { color: var(--text); padding-block: 5px; }
+.base-removed > svg { color: var(--mint); }
+.base-removed .text-button, .base-removed .base-edit { margin-left: auto; }
+.base-removed .base-edit + .text-button { margin-left: 0; }
+.base-canvas, .base-viewer-image { display: grid; grid-template: minmax(0,1fr) / minmax(0,1fr); place-items: center; }
+.base-canvas { flex: 1; padding: 16px; min-height: 110px; }
+.base-canvas img, .base-viewer-image img { width: 100%; height: 100%; object-fit: contain; min-width: 0; min-height: 0; }
+dialog.base-viewer { width: min(1120px, calc(100vw - 56px)); }
+.base-viewer-image {
+  height: min(74vh, calc(100dvh - 192px));
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background-color: var(--matte-canvas);
+  background-image: conic-gradient(#171f2d 25%, transparent 25% 50%, #171f2d 50% 75%, transparent 75%);
+  background-size: 32px 32px;
+}
+.base-viewer-image:focus-visible { outline-offset: -3px; }
+.base-viewer-image.original { display: block; }
+.base-viewer-image.original img { display: block; width: auto; height: auto; margin-inline: auto; }
+.base-viewer-image p { justify-content: center; gap: 8px; color: var(--gold); }
+.base-viewer footer { flex-wrap: wrap; }
+.base-viewer footer > div { margin-right: auto; }
+.base-viewer footer strong { font-size: 14px; font-weight: 600; }
+.parameter-section .replace-base { min-height: 34px; padding: 5px 9px; border-style: solid; background: var(--raised); }
+
+@media (max-width: 1230px) {
+  .left-inspector .inspector-jumps { grid-template-columns: .86fr 1.19fr .95fr; padding-inline: 6px; }
+  .left-inspector .inspector-jumps button { gap: 4px; font-size: 13px; }
+}
+@media (max-height: 720px) {
+  .center-stage:has(.current-base) .canvas-toolbar { flex-basis: 35px; }
+  .center-stage:has(.current-base) .artwork-overlay-bar { padding: 7px; gap: 5px; }
+  .center-stage:has(.current-base) .stage-artwork-wrap { padding: 7px; }
+}
+@container canvas (max-width: 505px) {
+  .base-values { display: none; }
+  .current-base, .base-removed { padding-inline: 10px; gap: 7px; }
+  .base-thumbnail { gap: 8px; }
+  .base-thumbnail-frame { width: 42px; height: 42px; }
+  .current-base .chip-btn { padding-inline: 8px; }
+}
+@container canvas (max-width: 360px) {
+  .current-base { padding-block: 7px; }
+  .current-base .chip-btn { padding-inline: 6px; gap: 3px; font-size: 12px; }
+  .base-removed .text-button { padding-inline: 5px; }
+  .base-remove .lucide, .base-edit .lucide { width: 13px; height: 13px; }
+}

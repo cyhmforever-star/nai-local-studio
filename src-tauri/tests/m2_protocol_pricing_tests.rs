@@ -106,6 +106,7 @@ fn opus_account(v5_battery: Option<bool>) -> AccountState {
     AccountState {
         tier: 3,
         active: true,
+        expires_at: Some(4_102_444_800),
         is_opus: true,
         anlas_balance: 10_000,
         usage_battery: UsageBatteryState {
@@ -1145,6 +1146,61 @@ async fn http_transport_streams_msgpack_and_falls_back_to_zip_on_404() {
 // ============================================================================
 
 #[test]
+fn opus_uses_the_snapped_area_and_current_entitlement_at_quote_time() {
+    let opus = opus_account(Some(true));
+    let recipe = GenerationRecipe {
+        effort: EffortMode::High,
+        width: 1055, // rounds to 1024
+        height: 1024,
+        steps: 28,
+        ..Default::default()
+    };
+    let cost = |recipe: &GenerationRecipe, account: &AccountState| {
+        estimate_recipe_cost(recipe, Some(account))
+            .unwrap()
+            .total_anlas
+    };
+    assert_eq!(cost(&recipe, &opus), 0);
+    for over in [
+        GenerationRecipe {
+            width: 1056,
+            ..recipe.clone()
+        },
+        GenerationRecipe {
+            steps: 29,
+            ..recipe.clone()
+        },
+        GenerationRecipe {
+            n_samples: 2,
+            ..recipe.clone()
+        },
+    ] {
+        assert!(cost(&over, &opus) > 0);
+    }
+    for invalid in [
+        AccountState {
+            stale: true,
+            ..opus.clone()
+        },
+        AccountState {
+            expires_at: None,
+            ..opus.clone()
+        },
+        AccountState {
+            tier: 2,
+            ..opus.clone()
+        },
+        AccountState {
+            expires_at: Some(1),
+            account_type: Some(nai_studio::domain::AccountType::Named("unknown".into())),
+            ..opus.clone()
+        },
+    ] {
+        assert!(cost(&recipe, &invalid) > 0, "{invalid:?}");
+    }
+}
+
+#[test]
 fn pricing_applies_opus_usage_battery_and_conservative_surcharges() {
     // 1. Non-Opus / Missing account base pricing across V4.5, V5 High, V5 Medium, Img2Img, and >140 limit.
     let v45_std = GenerationRecipe {
@@ -1180,6 +1236,22 @@ fn pricing_applies_opus_usage_battery_and_conservative_surcharges() {
         10
     );
 
+    // An active subscription waives ordinary text-to-image, not Img2Img.
+    for (model, effort, expected) in [
+        (ModelId::V45Full, EffortMode::High, 10),
+        (ModelId::V5Full, EffortMode::High, 15),
+        (ModelId::V5Full, EffortMode::Medium, 8),
+    ] {
+        let recipe = GenerationRecipe {
+            model,
+            effort,
+            ..v45_img2img.clone()
+        };
+        let estimate = estimate_recipe_cost(&recipe, Some(&opus_account(Some(true)))).unwrap();
+        assert_eq!(estimate.total_anlas, expected);
+        assert!(estimate.allow_paid_spend_token.is_some());
+        assert!(verify_guardrail_confirmation(true, &estimate, None).is_err());
+    }
     // Minimum floor of 2 Anlas on tiny low-strength Img2Img.
     let tiny = GenerationRecipe {
         width: 64,
@@ -1441,4 +1513,133 @@ fn guardrail_confirmation_blocks_unconfirmed_paid_spend_and_binds_tokens_to_reci
         Ok(())
     );
     assert_eq!(verify_guardrail_confirmation(false, &est_a, None), Ok(()));
+}
+
+#[tokio::test]
+async fn vibe_batch_quotes_follow_sqlite_and_the_number_of_encode_requests() {
+    use nai_studio::{
+        db::StudioDb,
+        gateway::FakeNovelAiGateway,
+        vibe::{count_uncached_vibes, encode_or_get_cached_vibe, is_vibe_cached},
+    };
+
+    let db = StudioDb::in_memory().unwrap();
+    let gateway = FakeNovelAiGateway::default();
+    let model = ModelId::V45Full;
+    let image = solid_b64(8, 8, [4, 42, 84, 255]);
+    let mask = solid_b64(8, 8, [255, 255, 255, 255]);
+    let wrap = |s: &str| format!("data:image/png;base64,{}\r\n{}", &s[..16], &s[16..]);
+    let mut plain = make_vibe("plain", Some(image.clone()), 0.7, 0.6, None);
+    plain.mask = Some(mask.clone());
+    let mut wrapped = make_vibe("wrapped", Some(wrap(&image)), 0.7, 0.4, None);
+    wrapped.mask = Some(wrap(&mask));
+    let mut mixed = wrapped.clone();
+    mixed.mask = plain.mask.clone();
+    let first = GenerationRecipe {
+        model,
+        vibes: vec![plain, mixed],
+        ..Default::default()
+    };
+    let second = GenerationRecipe {
+        model,
+        vibes: vec![wrapped],
+        ..Default::default()
+    };
+    let batch = [first, second];
+    let quote = || {
+        estimate_batch_cost_with_cache(&batch, Some(&opus_account(None)), |v, m, _| {
+            is_vibe_cached(&db, v, m)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        count_uncached_vibes(&db, &batch[0].vibes, model).unwrap(),
+        1
+    );
+    assert_eq!(quote().total_anlas, 2);
+    gateway.set_vibe(Ok(EncodedVibePayload {
+        model,
+        params_sha256: String::new(),
+        encoding: "encoded".into(),
+    }));
+    for vibe in batch.iter().flat_map(|r| &r.vibes) {
+        encode_or_get_cached_vibe(&db, &gateway, VALID_TOKEN, vibe, model)
+            .await
+            .unwrap();
+    }
+    assert_eq!(gateway.calls().len(), 1);
+    assert_eq!(quote().total_anlas, 0);
+}
+
+#[test]
+fn vibe_batch_keeps_distinct_inputs_and_portable_mask_spelling() {
+    let model = ModelId::V45Full;
+    let mut plain = make_vibe("same-id", Some("AQIDBA==".into()), 0.7, 0.6, None);
+    plain.mask = Some("BAUG".into());
+    let mut wrapped = plain.clone();
+    wrapped.mask = Some("BA\tUG".into());
+    let portable = EncodedVibePayload {
+        model,
+        params_sha256: vibe_params_sha256(&wrapped),
+        encoding: "portable".into(),
+    };
+    let recipe = |model, vibes| GenerationRecipe {
+        model,
+        vibes,
+        ..Default::default()
+    };
+    let change = |mask: Option<&str>| VibeItem {
+        mask: mask.map(str::to_owned),
+        ..plain.clone()
+    };
+    let batch = [
+        recipe(
+            model,
+            vec![VibeItem {
+                encodings: vec![portable.clone()],
+                ..wrapped.clone()
+            }],
+        ),
+        recipe(
+            model,
+            vec![
+                VibeItem {
+                    encodings: vec![portable],
+                    ..plain.clone()
+                },
+                wrapped,
+            ],
+        ),
+        recipe(
+            model,
+            vec![change(None), change(Some("")), change(Some("BAUH"))],
+        ),
+        recipe(
+            model,
+            vec![
+                VibeItem {
+                    image_base64: Some("AQIDBQ==".into()),
+                    ..plain.clone()
+                },
+                VibeItem {
+                    information_extracted: 1.0,
+                    ..plain.clone()
+                },
+            ],
+        ),
+        recipe(ModelId::V45Curated, vec![plain]),
+    ];
+    let account = opus_account(None);
+    assert_eq!(
+        estimate_recipe_cost(&batch[0], Some(&account))
+            .unwrap()
+            .total_anlas,
+        0
+    );
+    assert_eq!(
+        estimate_batch_cost(&batch, Some(&account))
+            .unwrap()
+            .total_anlas,
+        14
+    );
 }

@@ -3,19 +3,26 @@ use image::{ImageBuffer, ImageFormat, Rgba};
 use nai_studio::{
     db::StudioDb,
     domain::{
-        CharacterCard, CharacterPosition, CharacterPrompt, DenoisingFrame, EffortMode,
-        EncodedVibePayload, GeneratedArtifact, GenerationRecipe, ModelId, QueueItem, QueueStatus,
-        Snippet, StudioSettings, TagSuggestion, Wildcard, XyAxis, XyParameter, XySweepSpec,
+        AccountState, ArchivedImage, CharacterCard, CharacterPosition, CharacterPrompt,
+        CostEstimate, DenoisingFrame, EffortMode, EncodedVibePayload, GeneratedArtifact,
+        GenerationRecipe, ModelId, QueueItem, QueueStatus, Snippet, StudioSettings, TagSuggestion,
+        Wildcard, XyAxis, XyParameter, XySweepSpec,
     },
     error::StudioError,
     gateway::{FakeNovelAiGateway, GatewayCall, HttpNovelAiGateway, NovelAiGateway},
-    queue::{store, RecordingEventSink},
+    queue::{store, RecordingEventSink, StudioEventSink},
     studio::StudioCore,
     vault::MemoryCredentialVault,
     vibe::{image_sha256, params_sha256},
 };
 use serde_json::json;
-use std::{collections::HashSet, fs, io::Cursor, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Cursor,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tempfile::TempDir;
 
 const TEST_TOKEN: &str = "pst-test-m2-queue-token-9876543210";
@@ -24,6 +31,7 @@ fn opus_subscription() -> serde_json::Value {
     json!({
         "tier": 3,
         "active": true,
+        "expiresAt": 4_102_444_800_i64,
         "trainingStepsLeft": {
             "fixedTrainingStepsLeft": 10000,
             "purchasedTrainingSteps": 2500
@@ -207,6 +215,217 @@ async fn pricing_and_encoder_agree_when_source_has_a_parameterless_vector() {
     assert!(queue[1..]
         .iter()
         .all(|item| item.status == QueueStatus::Paused));
+}
+
+#[tokio::test]
+async fn the_last_v5_image_updates_the_battery_without_resending() {
+    for response in [Ok(depleted_subscription()), Err(StudioError::Network)] {
+        let (core, gateway, sink, _temp) = setup_studio().await;
+        let refresh_failed = response.is_err();
+        gateway.push_subscription(Ok(opus_subscription()));
+        gateway.set_subscription(response);
+        successful_image(&gateway);
+        let recipe = GenerationRecipe::default();
+        core.enqueue_generation(recipe.clone(), 1, None).unwrap();
+        core.wait_for_queue_idle().await;
+        assert_eq!(core.list_queue().unwrap()[0].status, QueueStatus::Completed);
+        assert!(core.estimate_cost(&recipe).unwrap().total_anlas > 0);
+        let account = sink.accounts().pop().flatten().unwrap();
+        assert_eq!(account.stale, refresh_failed);
+        // A failed read retains the previous gauge for display only.
+        assert_eq!(account.usage_battery.available, Some(refresh_failed));
+        assert!(matches!(
+            gateway.calls().as_slice(),
+            [
+                GatewayCall::FetchAccountState,
+                GatewayCall::GenerateImage { .. },
+                GatewayCall::FetchAccountState
+            ]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_missing_expiry_or_disputed_battery_stops_discounted_jobs_before_post() {
+    for (field, value) in [
+        ("expiresAt", serde_json::Value::Null),
+        ("usage", serde_json::Value::Null),
+        (
+            "usage",
+            json!({"isNegative": false, "percent": 62, "available": false}),
+        ),
+    ] {
+        let (core, gateway, _, _temp) = setup_studio().await;
+        let mut body = opus_subscription();
+        body[field] = value;
+        gateway.set_subscription(Ok(body));
+        successful_image(&gateway);
+        core.enqueue_generation(GenerationRecipe::default(), 2, None)
+            .unwrap();
+        core.wait_for_queue_idle().await;
+        assert_eq!(gateway.calls(), [GatewayCall::FetchAccountState]);
+        assert!(core
+            .list_queue()
+            .unwrap()
+            .iter()
+            .all(|item| item.status == QueueStatus::Paused));
+        paid_confirmation(core.resume_queue(None).unwrap_err());
+    }
+}
+
+struct OnQueueUpdate<F>(F);
+
+impl<F: Fn(&[QueueItem]) + Send + Sync> StudioEventSink for OnQueueUpdate<F> {
+    fn emit_account(&self, _: Option<AccountState>) {}
+    fn emit_archive_indexed(&self, _: ArchivedImage) {}
+    fn emit_guardrail(&self, _: CostEstimate) {}
+    fn emit_denoising_frame(&self, _: DenoisingFrame) {}
+    fn emit_queue(&self, items: Vec<QueueItem>) {
+        (self.0)(&items);
+    }
+}
+
+#[tokio::test]
+async fn stopping_between_v5_images_refreshes_the_battery_before_idle() {
+    for stop in [QueueStatus::Paused, QueueStatus::Cancelled] {
+        let (core, gateway, _, _temp) = setup_studio().await;
+        core.update_settings(StudioSettings {
+            request_interval_ms: 5,
+            ..core.settings()
+        })
+        .unwrap();
+        gateway.push_subscription(Ok(opus_subscription()));
+        gateway.set_subscription(Ok(depleted_subscription()));
+        successful_image(&gateway);
+
+        // Intervene just after settlement took its Pending snapshot, before
+        // the interval ends. No timer races or real account access.
+        let controller = Mutex::new(Some(core.clone()));
+        let core = core.with_event_sink(Arc::new(OnQueueUpdate(move |items: &[QueueItem]| {
+            if items[0].status == QueueStatus::Completed && items[1].status == QueueStatus::Pending
+            {
+                let core = controller.lock().unwrap().take().unwrap();
+                if stop == QueueStatus::Paused {
+                    core.pause_queue().unwrap();
+                } else {
+                    core.cancel_queue_item(&items[1].id).unwrap();
+                }
+            }
+        })));
+        let recipe = GenerationRecipe::default();
+        core.enqueue_generation(recipe.clone(), 2, None).unwrap();
+        core.wait_for_queue_idle().await;
+
+        let queue = core.list_queue().unwrap();
+        assert_eq!(queue[0].status, QueueStatus::Completed);
+        assert_eq!(queue[1].status, stop);
+        assert!(
+            core.estimate_cost(&recipe).unwrap().total_anlas > 0,
+            "{stop:?}"
+        );
+        let blocked = if stop == QueueStatus::Paused {
+            core.resume_queue(None)
+        } else {
+            core.retry_queue_item(&queue[1].id, None)
+        };
+        paid_confirmation(blocked.unwrap_err());
+        assert!(matches!(
+            gateway.calls().as_slice(),
+            [
+                GatewayCall::FetchAccountState,
+                GatewayCall::GenerateImage { .. },
+                GatewayCall::FetchAccountState
+            ]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_second_job_leaves_no_unverified_v5_discount_or_extra_retry() {
+    for invalid_image in [false, true] {
+        let (core, gateway, _, _temp) = setup_studio().await;
+        gateway.push_subscription(Ok(opus_subscription()));
+        // Fail the second preflight, or the final read when local validation
+        // prevents that preflight. A third read would restore the free fixture.
+        gateway.push_subscription(Err(StudioError::Network));
+        successful_image(&gateway);
+        let recipe = GenerationRecipe::default();
+        let mut second = recipe.clone();
+        if invalid_image {
+            second.img2img = Some(nai_studio::domain::Img2Img {
+                image_base64: STANDARD.encode(b"broken image"),
+                strength: 0.5,
+                noise: 0.0,
+            });
+        }
+        let batch = vec![recipe.clone(), second];
+        // Even a broken Img2Img input must receive explicit approval before
+        // entering the queue. The local decode then fails before any paid POST.
+        let approval = invalid_image.then(|| {
+            let token = paid_confirmation(core.enqueue_recipes(batch.clone(), None).unwrap_err());
+            assert!(gateway.calls().is_empty());
+            assert!(core.list_queue().unwrap().is_empty());
+            token
+        });
+        core.enqueue_recipes(batch, approval).unwrap();
+        core.wait_for_queue_idle().await;
+        let queue = core.list_queue().unwrap();
+        assert_eq!(queue[0].status, QueueStatus::Completed);
+        assert_eq!(
+            queue[1].status,
+            if invalid_image {
+                QueueStatus::Failed
+            } else {
+                QueueStatus::Paused
+            }
+        );
+        assert!(core.account_state().unwrap().stale);
+        assert!(core.estimate_cost(&recipe).unwrap().total_anlas > 0);
+        assert!(matches!(
+            gateway.calls().as_slice(),
+            [
+                GatewayCall::FetchAccountState,
+                GatewayCall::GenerateImage { .. },
+                GatewayCall::FetchAccountState
+            ]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_after_preflight_can_revoke_the_discount_before_post() {
+    use futures_util::FutureExt;
+
+    let (core, gateway, _, _temp) = setup_studio().await;
+    let controller = Mutex::new(Some(core.clone()));
+    let core = core.with_event_sink(Arc::new(OnQueueUpdate(move |items: &[QueueItem]| {
+        if items
+            .iter()
+            .any(|item| item.status == QueueStatus::Running && item.resolved.is_some())
+        {
+            // Simulate a concurrent manual refresh after the item was priced.
+            let core = controller.lock().unwrap().take().unwrap();
+            core.refresh_account_state()
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+        }
+    })));
+    gateway.push_subscription(Ok(opus_subscription()));
+    gateway.set_subscription(Ok(depleted_subscription()));
+    successful_image(&gateway);
+    core.enqueue_generation(GenerationRecipe::default(), 1, None)
+        .unwrap();
+    core.wait_for_queue_idle().await;
+    assert_eq!(core.list_queue().unwrap()[0].status, QueueStatus::Paused);
+    assert_eq!(
+        gateway.calls(),
+        [
+            GatewayCall::FetchAccountState,
+            GatewayCall::FetchAccountState
+        ]
+    );
+    paid_confirmation(core.resume_queue(None).unwrap_err());
 }
 
 #[tokio::test]
@@ -663,12 +882,20 @@ async fn depleted_battery_stops_the_next_free_request_and_resume_persists_new_pr
 
     let token = paid_confirmation(core.resume_queue(None).unwrap_err());
     gateway.set_generation(Err(StudioError::Network));
+    gateway.clear_calls();
     let resumed = core.resume_queue(Some(token)).unwrap();
     assert!(resumed[1].estimated_anlas > 0);
     core.wait_for_queue_idle().await;
     let after = core.list_queue().unwrap();
     assert_eq!(after[1].status, QueueStatus::MaybeProcessed);
     assert_eq!(after[1].estimated_anlas, resumed[1].estimated_anlas);
+    assert!(matches!(
+        gateway.calls().as_slice(),
+        [
+            GatewayCall::GenerateImage { .. },
+            GatewayCall::FetchAccountState
+        ]
+    ));
 }
 
 #[tokio::test]
@@ -717,6 +944,70 @@ async fn unverifiable_free_quota_never_sends_a_generation() {
 }
 
 #[tokio::test]
+async fn paid_vibe_updates_the_balance_after_cancellation_but_a_cache_hit_does_not() {
+    let (core, gateway, _, _temp) = setup_studio().await;
+    let recipe = GenerationRecipe {
+        model: ModelId::V45Full,
+        steps: 32, // No Opus preflight to update the account after encoding.
+        vibes: vec![core
+            .prepare_vibe_from_image(
+                STANDARD.encode(make_png(32, 32, [10, 22, 120, 255])),
+                "Ink".into(),
+                1.0,
+                0.6,
+            )
+            .unwrap()],
+        ..Default::default()
+    };
+    gateway.set_vibe(Ok(EncodedVibePayload {
+        model: ModelId::V45Full,
+        params_sha256: params_sha256(1.0, None),
+        encoding: "vector".into(),
+    }));
+    let mut after = opus_subscription();
+    after["trainingStepsLeft"]["fixedTrainingStepsLeft"] = json!(9998);
+    gateway.set_subscription(Ok(after));
+    let first = core.estimate_cost(&recipe).unwrap().total_anlas;
+
+    for cached in [false, true] {
+        gateway.clear_calls();
+        let controller = Mutex::new(Some(core.clone()));
+        let core =
+            core.clone()
+                .with_event_sink(Arc::new(OnQueueUpdate(move |items: &[QueueItem]| {
+                    if let Some(item) = items.iter().find(|item| {
+                        item.status == QueueStatus::Running
+                            && item.resolved.is_some()
+                            && item.error.is_none()
+                    }) {
+                        let core = controller.lock().unwrap().take().unwrap();
+                        core.cancel_queue_item(&item.id).unwrap();
+                    }
+                })));
+        let price = core.estimate_cost(&recipe).unwrap();
+        assert_eq!(price.total_anlas, if cached { first - 2 } else { first });
+        core.enqueue_generation(recipe.clone(), 1, price.allow_paid_spend_token)
+            .unwrap();
+        core.wait_for_queue_idle().await;
+        let last = core.list_queue().unwrap().pop().unwrap();
+        assert_eq!(last.status, QueueStatus::Cancelled);
+        assert!(last.archived_image_ids.is_empty());
+        assert_eq!(core.account_state().unwrap().anlas_balance, 12498);
+        if cached {
+            assert!(gateway.calls().is_empty());
+        } else {
+            assert!(matches!(
+                gateway.calls().as_slice(),
+                [
+                    GatewayCall::EncodeVibe { .. },
+                    GatewayCall::FetchAccountState
+                ]
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn uncertain_paid_vibe_is_not_implicitly_repeated_by_the_next_item() {
     let (core, gateway, _, _temp) = setup_studio().await;
     let vibe = core
@@ -753,6 +1044,14 @@ async fn uncertain_paid_vibe_is_not_implicitly_repeated_by_the_next_item() {
     assert!(matches!(
         core.resume_queue(None),
         Err(StudioError::MaybeProcessed(_))
+    ));
+    assert!(matches!(
+        gateway.calls().as_slice(),
+        [
+            GatewayCall::FetchAccountState,
+            GatewayCall::EncodeVibe { .. },
+            GatewayCall::FetchAccountState
+        ]
     ));
 }
 
@@ -862,6 +1161,16 @@ async fn opus_zero_anlas_batch_expands_wildcards_streams_previews_and_archives_v
 
     let items = core.list_queue().unwrap();
     assert_eq!(items.len(), 6);
+    // Each subsequent preflight covers the preceding image. Only one extra
+    // account read is needed at the end of the whole batch.
+    assert_eq!(
+        gateway
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, GatewayCall::FetchAccountState))
+            .count(),
+        7
+    );
     let mut resolved_prompts = HashSet::new();
     for item in &items {
         assert_eq!(item.status, QueueStatus::Completed);

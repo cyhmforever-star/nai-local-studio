@@ -84,15 +84,25 @@ Build a cross-platform native desktop application (macOS local build + Windows c
   - `.naiv4vibe`, `.naiv4vibebundle`, and PNG `naidata` uncompressed `iTXt` chunks validate 64-hex SHA-256 IDs, data-URL thumbnails, and field ordering on export.
 
 ### 4. Anlas Pricing & Guardrail Invariants
-- Base per-image generation cost:
-  `ceil((2.951823174884865e-6 * pixels + 5.753298233447344e-7 * pixels * effective_steps) * v5_multiplier)`
-  where `effective_steps = 23.0 / 1.75` for V5 Medium and `steps` otherwise, and `v5_multiplier = 1.5` for V5 models (`1.0` for V4.5). Multiply by `strength` for Img2Img, `ceil`, clamp minimum to `2` (reject `> 140`).
-- **Opus Free Window**: Base generation cost becomes `0` when the account holds unexpired Opus (`tier >= 3` or privileged account type), `n_samples == 1`, `pixels <= 1,048,576`, `steps <= 28`, and (for V5) the V5 **Usage Battery** has remaining free quota.
-- **Reference Surcharges** (always added, even when base image is Opus-free):
+- **Per-image base price.** Let `p` be output pixels after rounding each side to the nearest multiple of 64 (ties up). Use `k = 2.951823174884865e-6` and `m = 5.753298233447344e-7`.
+  - Standard modes use `base = ceil(k*p + m*p*effective_steps)`.
+  - V5 Full Medium samples at 14 steps but uses `base = (k*p + m*p*23) / 1.75` without the first rounding. An active Precise Reference promotes Medium to High before computing the effective steps and price.
+  - The pre-discount cost is `max(2, ceil(base * model_multiplier * strength))`. Use 1.5 for V5 and 1 for V4.5. Strength defaults to 1 without Img2Img. Reject a per-image base cost above 140, then apply eligible discounts and separate surcharges.
+- **Opus Free Window.** Use a fresh, verified Opus account (tier ≥ 3 with a known future expiry, or a recognized privileged account type). Renewal status alone cannot establish entitlement. A request needs **all** of the following for a zero base estimate:
+  - No Img2Img source, exactly one sample, at most 1,048,576 aligned pixels and at most 28 effective steps. Compare each request separately if the user repeats a run.
+  - For V5, current Usage Battery availability must be affirmative. A denial takes precedence over a positive gauge. A genuinely available amount that rounds to zero displays as `<1%`. V4.5 is independent of this battery.
+- **Reference Surcharges** (added even when the base generation fee is waived):
   - `+ 5 Anlas` per active **Precise Reference** per generated image.
-  - When no **Precise References** are active on V4.5: `+ 2 Anlas` per active **Vibe** beyond 4 per image, plus `+ 2 Anlas` one-time cost for each uncached **Vibe** requiring `/ai/encode-vibe`.
+  - When no **Precise References** are active on V4.5: `+ 2 Anlas` per active **Vibe** beyond 4 per image, plus `+ 2 Anlas` once per distinct uncached **Vibe** encoding in the batch requiring `/ai/encode-vibe`.
 - **Guardrail Enforcement**: Before enqueuing a run, batch, or **XY Matrix Sweep**, `StudioCore` computes an itemized `CostEstimate` across all runs and uncached Vibe encodings. If **Anlas Guardrail** is enabled and `total_anlas > 0`, `StudioCore` refuses immediate execution and returns `GuardrailConfirmationRequired(CostEstimate)`; execution proceeds only when resubmitted with an explicit `allow_paid_spend_token` matching that estimate.
-- **Retry Safety Invariant**: `429 Too Many Requests` backs off and retries safely. Paid (`estimated_anlas > 0`) requests that fail after transmission due to dropped connections or `5xx` errors are **never** automatically resent and instead mark the queue item `MaybeProcessed` so users are never double-charged.
+- **Retry safety.** Use bounded backoff after an explicit 429. Recheck discounted quotes before sending, including after a rate-limit wait. Pause if the entitlement cannot be verified or the charge increases. Payment-ambiguous transmission or response failures are never automatically replayed. Keep the existing `MaybeProcessed` and local-only recovery paths.
+- **Workbench quote.** Keep Anlas and V5 Usage Battery visible as separate values. Show the aligned area, effective steps, sample count, repetitions and itemized estimate before submission. A deliberate adjustment can reduce excess dimensions, steps and samples without discarding prompts, seeds, references, the base image or repetitions. Requote before submission. A previous quote, a delayed file read, a repeated click or a held key cannot authorize a different submission.
+
+#### Img2Img source in the 0.5.0 workbench
+
+- Keep the editable source independent of the selected output. A local file, selected result or gallery image can become the source without importing its recipe. Reveal a persistent thumbnail, preview at actual size or fit, settings shortcut and explicit removal. Before the first result the canvas can show the source.
+- Removal clears only the draft source. Keep one in-memory undo for the removed image and its strength and noise. Preserve later edits to other fields. Dismissing the notice, choosing another source or replacing the whole recipe invalidates this undo. Never mutate an archived file or an already queued recipe.
+- Cancel or supersede stale image reads. Apply the latest slider values at completion. Pending attachment or recipe imports invalidate both normal and XY quotes until all selected inputs settle. Keep primary actions keyboard accessible and dialogs dismissible at the 920×620 minimum.
 
 ### 5. Archive, Reverse Import & XY Matrix Sweep Contracts
 - **Open Archive Persistence**: Generated PNG bytes from NovelAI are written verbatim (preserving original `Comment` / `Description` / `Software` / stealth LSB bits, and optionally injecting `naidata` when exporting vibe-Bearing PNGs) into the user-configured output directory using sanitized filename templates, while indexing recipe JSON, resolved tags, model hash/slug, seed, star flag, and file path in SQLite.

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react'
-import { BookmarkPlus, Crosshair, MapPin, Plus, Shirt, Trash2, Users } from 'lucide-react'
+import { useState } from 'react'
+import { BookmarkPlus, Crosshair, ListFilter, MapPin, Plus, Shirt, Trash2, Users } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
 import { applyTextPreset, makeCharacterCard, newPreset } from '../lib/library'
 import type { Library } from '../lib/useLibrary'
@@ -9,22 +9,11 @@ import {
   coordToGridLabel,
   nextDefaultCharacterPosition,
   snapV45Position,
-  V45_GRID_CENTERS,
 } from '../lib/recipe'
 import type { CharacterPosition, CharacterPrompt, GenerationRecipe } from '../types/domain'
+import { CharacterBoard, characterColor } from './CharacterBoard'
 import { PromptEditor } from './PromptEditor'
 import { OutfitSnapshot } from './OutfitSnapshot'
-
-const PIN_COLORS = [
-  '#ffd28b',
-  '#72dcba',
-  '#9ab8ff',
-  '#ff9b9f',
-  '#d4b2ff',
-  '#f7b279',
-  '#7fd3ed',
-  '#c9e285',
-]
 
 interface CharacterStageProps {
   recipe: GenerationRecipe
@@ -42,9 +31,7 @@ export function CharacterStage({
   onRegisterInserter,
 }: CharacterStageProps) {
   const eff = computeEffectiveState(recipe)
-  const stageRef = useRef<HTMLDivElement>(null)
   const [selectedIdx, setSelectedIdx] = useState(0)
-  const [draggingIdx, setDraggingIdx] = useState<number | null>(null)
   const { cardCapture, setCardCapture } = library
   // Characters have no persisted ID. New rows only append (including loaded
   // cards), so keep the surviving keys after a removal. A new cast remounts
@@ -57,21 +44,13 @@ export function CharacterStage({
   const activeRefs = recipe.preciseReferences.filter((r) => r.enabled).length
     + recipe.vibes.filter((v) => v.enabled).length
 
-  const activeIdx = Math.min(selectedIdx, Math.max(0, recipe.characters.length - 1))
+  // Switching to V4.5 can disable the selected seventh (or later) character.
+  // Keep grid operations on a visible target and leave disabled drafts intact.
+  const boundedIdx = Math.min(selectedIdx, Math.max(0, recipe.characters.length - 1))
+  const firstEnabled = recipe.characters.findIndex((c) => c.enabled)
+  const activeIdx = recipe.characters[boundedIdx]?.enabled || firstEnabled < 0 ? boundedIdx : firstEnabled
   const enabledCount = recipe.characters.filter((c) => c.enabled).length
   const canAdd = recipe.characters.length < eff.maxCharacters
-
-  // Release active drag cleanly even if pointerup/pointercancel fires outside `.stage-board`
-  useEffect(() => {
-    if (draggingIdx === null) return
-    const endDrag = () => setDraggingIdx(null)
-    window.addEventListener('pointerup', endDrag)
-    window.addEventListener('pointercancel', endDrag)
-    return () => {
-      window.removeEventListener('pointerup', endDrag)
-      window.removeEventListener('pointercancel', endDrag)
-    }
-  }, [draggingIdx])
 
   function normalizeForCurrentModel(raw: CharacterPosition): CharacterPosition {
     const clamped = clampFreePosition(raw)
@@ -132,7 +111,6 @@ export function CharacterStage({
       const index = afterRemoval(draft.index)
       return index === null ? null : { ...draft, index }
     })
-    setDraggingIdx(afterRemoval)
     setSelectedIdx(activeIdx > idx ? activeIdx - 1 : activeIdx)
     onChangeRecipe((prev) => ({
       ...prev,
@@ -141,6 +119,7 @@ export function CharacterStage({
   }
 
   function setCharacterCoord(idx: number, raw: CharacterPosition) {
+    setSelectedIdx(idx)
     const nextPos = normalizeForCurrentModel(raw)
     onChangeRecipe((prev) => ({
       ...prev,
@@ -149,33 +128,10 @@ export function CharacterStage({
     }))
   }
 
-  function pointerToPosition(e: PointerEvent<HTMLElement>): CharacterPosition {
-    const el = stageRef.current
-    const rect = el?.getBoundingClientRect()
-    const width = rect && rect.width > 0 ? rect.width : 250
-    const height = rect && rect.height > 0 ? rect.height : 250
-    const left = rect ? rect.left : 0
-    const top = rect ? rect.top : 0
-    const x = Math.min(1, Math.max(0, (e.clientX - left) / width))
-    const y = Math.min(1, Math.max(0, (e.clientY - top) / height))
-    return { x, y }
-  }
-
-  function handleStagePointerDown(e: PointerEvent<HTMLDivElement>) {
-    if (recipe.characters.length === 0) return
-    if ((e.target as HTMLElement).closest('button')) return
-    const pos = pointerToPosition(e)
-    setCharacterCoord(activeIdx, pos)
-  }
-
-  function handleStagePointerMove(e: PointerEvent<HTMLDivElement>) {
-    if (draggingIdx === null) return
-    const pos = pointerToPosition(e)
-    setCharacterCoord(draggingIdx, pos)
-  }
-
-  function handleStagePointerUp() {
-    if (draggingIdx !== null) setDraggingIdx(null)
+  function jumpToEditor(id: string) {
+    const editor = document.getElementById(id)
+    editor?.focus({ preventScroll: true })
+    editor?.scrollIntoView?.({ block: 'center' })
   }
 
   async function confirmSaveCard(idx: number) {
@@ -191,129 +147,42 @@ export function CharacterStage({
     <section className="panel-section character-stage-section" aria-label="多角色空间提示词与 2D 舞台">
       <div className="section-header">
         <h3><Users /> 角色舞台</h3>
-        <div className="header-inline-controls">
-          <span className="meta-pill mono-token">
-            {enabledCount} / {eff.maxCharacters} 角色
-          </span>
-          <button
-            type="button"
-            className="outline sm"
-            disabled={!canAdd}
-            onClick={addCharacter}
-          >
-            <Plus /> 添加角色
-          </button>
-        </div>
+        <span className="stage-count">{enabledCount} / {eff.maxCharacters} 角色</span>
+        <button
+          type="button"
+          className="outline sm"
+          disabled={!canAdd}
+          title={canAdd ? undefined : `当前模型最多载入 ${eff.maxCharacters} 名角色`}
+          onClick={addCharacter}
+        >
+          <Plus /> 添加角色
+        </button>
       </div>
 
-      <div className="coords-toggle-bar">
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={recipe.useCoords}
-            onChange={(e) => onChangeRecipe((prev) => ({
-              ...prev,
-              useCoords: e.target.checked,
-            }))}
-          />
-          <span>指定角色位置</span>
-        </label>
-        <span className="muted-caption">
-          {eff.effectiveV5
-            ? 'V5 自由坐标 · 0–1'
-            : 'V4.5 吸附至 5×5 网格'}
-        </span>
-      </div>
-
-      {/* Interactive 2D Coordinate Stage */}
       {recipe.characters.length > 0 && (
-        <div className="stage-board-wrapper">
-          <div
-            ref={stageRef}
-            className={`stage-board ${eff.effectiveV5 ? 'mode-v5' : 'mode-v45'}`}
-            data-testid="character-2d-stage"
-            style={{
-              aspectRatio: `${recipe.width} / ${recipe.height}`,
-            }}
-            onPointerDown={handleStagePointerDown}
-            onPointerMove={handleStagePointerMove}
-            onPointerUp={handleStagePointerUp}
-          >
-            {!eff.effectiveV5 ? (
-              <div className="v45-grid-overlay" role="group" aria-label="V4.5 5×5 坐标网格">
-                {V45_GRID_CENTERS.map((cy, rowIdx) =>
-                  V45_GRID_CENTERS.map((cx, colIdx) => {
-                    const colLetter = ['A', 'B', 'C', 'D', 'E'][colIdx]
-                    const cellCode = `${colLetter}${rowIdx + 1}`
-                    const activeChar = recipe.characters[activeIdx]
-                    const isHighlighted =
-                      activeChar?.position
-                      && Math.abs(snapV45Position(activeChar.position).x - cx) < 0.01
-                      && Math.abs(snapV45Position(activeChar.position).y - cy) < 0.01
-                    return (
-                      <button
-                        key={cellCode}
-                        type="button"
-                        className={`grid-cell-btn ${isHighlighted ? 'snapped' : ''}`}
-                        aria-label={`网格 ${cellCode}`}
-                        title={`定位角色 #${activeIdx + 1} 至 ${cellCode} (${cx}, ${cy})`}
-                        onClick={() => setCharacterCoord(activeIdx, { x: cx, y: cy })}
-                      >
-                        <span>{cellCode}</span>
-                      </button>
-                    )
-                  }),
-                )}
-              </div>
-            ) : (
-              <div className="v5-guides" aria-hidden="true">
-                <div className="guide-v left" />
-                <div className="guide-v right" />
-                <div className="guide-h top" />
-                <div className="guide-h bottom" />
-              </div>
-            )}
-
-            {recipe.characters.map((char, idx) => {
-              if (!char.enabled || !char.position) return null
-              const displayPos = eff.effectiveV5
-                ? clampFreePosition(char.position)
-                : snapV45Position(char.position)
-              const color = PIN_COLORS[idx % PIN_COLORS.length]
-              const isSelected = idx === activeIdx
-              return (
-                <button
-                  key={rowKeys[idx]}
-                  type="button"
-                  className={`character-pin ${isSelected ? 'selected' : ''}`}
-                  style={{
-                    left: `${displayPos.x * 100}%`,
-                    top: `${displayPos.y * 100}%`,
-                    borderColor: color,
-                  }}
-                  aria-label={`角色标记 #${idx + 1}`}
-                  onPointerDown={(e) => {
-                    e.stopPropagation()
-                    try {
-                      e.currentTarget.setPointerCapture?.(e.pointerId)
-                    } catch {
-                      // Synthetic JSDOM pointer events may omit active pointer registration
-                    }
-                    setSelectedIdx(idx)
-                    setDraggingIdx(idx)
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    setSelectedIdx(idx)
-                  }}
-                >
-                  <span className="pin-dot" style={{ background: color }} />
-                  <span className="pin-num">#{idx + 1}</span>
-                </button>
-              )
-            })}
-          </div>
+        <div className="coords-toggle-bar">
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={recipe.useCoords}
+              onChange={(e) => onChangeRecipe((prev) => ({
+                ...prev,
+                useCoords: e.target.checked,
+              }))}
+            />
+            <span>指定角色位置</span>
+          </label>
+          <span className="muted-caption">
+            {eff.effectiveV5
+              ? 'V5 自由坐标 · 0–1'
+              : 'V4.5 吸附至 5×5 网格'}
+          </span>
         </div>
+      )}
+
+      {recipe.characters.length > 0 && (
+        <CharacterBoard recipe={recipe} freeform={eff.effectiveV5} rowKeys={rowKeys}
+          activeIdx={activeIdx} onSelect={setSelectedIdx} onPosition={setCharacterCoord} />
       )}
 
       {/* Per-Character Cards */}
@@ -323,8 +192,23 @@ export function CharacterStage({
         </p>
       ) : (
         <div className="character-list">
+          {recipe.characters.length > 1 && (
+            <label className="character-jump">
+              <ListFilter /> 快速定位
+              <select value="" aria-label="定位角色编辑器"
+                onChange={(e) => jumpToEditor(e.target.value)}>
+                <option value="" disabled>跳至提示词…</option>
+                <option value="base-positive-prompt">基础正向提示词</option>
+                {recipe.characters.map((char, i) => (
+                  <option key={rowKeys[i]} value={`char-prompt-${i}`}>
+                    #{i + 1} {char.enabled ? '' : '（停用）'}{char.prompt.trim().slice(0, 36) || '未填写'}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {recipe.characters.map((char, idx) => {
-            const color = PIN_COLORS[idx % PIN_COLORS.length]
+            const color = characterColor(idx)
             const isSelected = idx === activeIdx
             const capReachedForEnable = !char.enabled && enabledCount >= eff.maxCharacters
             const effectivePos = char.position
@@ -337,13 +221,14 @@ export function CharacterStage({
               <div
                 key={rowKeys[idx]}
                 className={`character-editor-card ${isSelected ? 'selected' : ''} ${char.enabled ? '' : 'muted-card'}`}
+                onFocusCapture={(e) => {
+                  if (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) setSelectedIdx(idx)
+                }}
                 onClick={() => setSelectedIdx(idx)}
               >
                 <div className="character-card-header">
                   <div className="character-badge-group">
-                    <span className="char-color-pill" style={{ background: color }}>
-                      #{idx + 1}
-                    </span>
+                    <span className="char-color-pill" style={{ background: color }} />
                     <label
                       className="checkbox-row"
                       title={
@@ -365,31 +250,39 @@ export function CharacterStage({
                       />
                       <span>角色 #{idx + 1}</span>
                     </label>
-                    {effectivePos ? (
+                    {effectivePos && recipe.useCoords ? (
                       <span className="meta-pill mono-token">
                         <MapPin />
                         {eff.effectiveV5
-                          ? `(${effectivePos.x.toFixed(2)}, ${effectivePos.y.toFixed(2)})`
-                          : `${coordToGridLabel(effectivePos)} (${effectivePos.x.toFixed(1)}, ${effectivePos.y.toFixed(1)})`}
+                          ? `(${effectivePos.x}, ${effectivePos.y})`
+                          : `${coordToGridLabel(effectivePos)} (${effectivePos.x}, ${effectivePos.y})`}
                       </span>
                     ) : (
-                      <span className="meta-pill">AI 自动位置</span>
+                      <span className="meta-pill">{recipe.useCoords ? '默认位置' : 'AI 自动位置'}</span>
                     )}
                   </div>
 
+                  <button
+                    type="button"
+                    className="icon-btn-sm danger-icon"
+                    aria-label={`移除角色 #${idx + 1}`}
+                    title={`移除角色 #${idx + 1}`}
+                    disabled={saving}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      removeCharacter(idx)
+                    }}
+                  >
+                    <Trash2 />
+                  </button>
                   <div className="character-card-tools">
                     <button
                       type="button"
                       className="chip-btn"
                       onClick={(e) => {
                         e.stopPropagation()
-                        updateCharacter(idx, {
-                          position: char.position
-                            ? null
-                            : normalizeForCurrentModel(
-                              nextDefaultCharacterPosition(recipe.characters, eff.effectiveV5),
-                            ),
-                        })
+                        if (char.position) updateCharacter(idx, { position: null })
+                        else setCharacterCoord(idx, nextDefaultCharacterPosition(recipe.characters, eff.effectiveV5))
                       }}
                     >
                       <Crosshair /> {char.position ? '改为 AI 排布' : '指定坐标'}
@@ -409,57 +302,28 @@ export function CharacterStage({
                     >
                       <BookmarkPlus /> 存为角色卡
                     </button>
-                    <button
-                      type="button"
-                      className="icon-btn-sm danger-icon"
-                      aria-label={`移除角色 #${idx + 1}`}
-                      disabled={saving}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        removeCharacter(idx)
-                      }}
-                    >
-                      <Trash2 />
-                    </button>
                   </div>
                 </div>
 
-                {char.position && (
+                {effectivePos && (
                   <div className="coord-inputs-row">
-                    <label>
-                      <span>X 坐标</span>
-                      <input
-                        type="number"
-                        aria-label={`角色 #${idx + 1} X 坐标`}
-                        min={eff.effectiveV5 ? 0 : 0.1}
-                        max={eff.effectiveV5 ? 1 : 0.9}
-                        step={eff.effectiveV5 ? 0.01 : 0.2}
-                        value={effectivePos?.x ?? 0.5}
-                        onChange={(e) => {
-                          const x = Number(e.target.value)
-                          if (Number.isFinite(x)) {
-                            setCharacterCoord(idx, { x, y: char.position?.y ?? 0.5 })
-                          }
-                        }}
-                      />
-                    </label>
-                    <label>
-                      <span>Y 坐标</span>
-                      <input
-                        type="number"
-                        aria-label={`角色 #${idx + 1} Y 坐标`}
-                        min={eff.effectiveV5 ? 0 : 0.1}
-                        max={eff.effectiveV5 ? 1 : 0.9}
-                        step={eff.effectiveV5 ? 0.01 : 0.2}
-                        value={effectivePos?.y ?? 0.5}
-                        onChange={(e) => {
-                          const y = Number(e.target.value)
-                          if (Number.isFinite(y)) {
-                            setCharacterCoord(idx, { x: char.position?.x ?? 0.5, y })
-                          }
-                        }}
-                      />
-                    </label>
+                    {(['x', 'y'] as const).map((axis) => (
+                      <label key={axis}>
+                        <span>{axis.toUpperCase()} 坐标</span>
+                        <input
+                          type="number"
+                          aria-label={`角色 #${idx + 1} ${axis.toUpperCase()} 坐标`}
+                          min={eff.effectiveV5 ? 0 : 0.1}
+                          max={eff.effectiveV5 ? 1 : 0.9}
+                          step={eff.effectiveV5 ? 0.01 : 0.2}
+                          value={effectivePos[axis]}
+                          onChange={(e) => {
+                            const value = e.target.valueAsNumber
+                            if (Number.isFinite(value)) setCharacterCoord(idx, { ...effectivePos, [axis]: value })
+                          }}
+                        />
+                      </label>
+                    ))}
                   </div>
                 )}
 
@@ -497,6 +361,7 @@ export function CharacterStage({
                 <PromptEditor
                   id={`char-prompt-${idx}`}
                   label={`角色 #${idx + 1} 正向提示词`}
+                  shortLabel={`#${idx + 1} 正向提示词`}
                   rows={2}
                   placeholder="1girl, white_hair, blue_eyes, school_uniform"
                   value={char.prompt}
@@ -535,8 +400,9 @@ export function CharacterStage({
                   <PromptEditor
                     id={`char-uc-${idx}`}
                     label={`角色 #${idx + 1} 反向词 (UC)`}
+                    shortLabel={`#${idx + 1} 反向词`}
                     rows={1}
-                    placeholder="角色独立反向排除词 (可选)"
+                    placeholder="仅对该角色生效（可选）"
                     value={char.uc}
                     model={recipe.model}
                     furryMode={recipe.furryMode}

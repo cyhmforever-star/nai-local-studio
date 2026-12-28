@@ -32,14 +32,16 @@ import type {
   XySweepSpec,
 } from '../types/domain'
 import { validPreset } from './library'
+import { bindPreviewToken } from './previewPricing'
 import {
   adjustTagWeightPure,
   appendPrompt,
   computeEffectiveState,
   createDefaultRecipe,
-  estimateBatchCostLocal,
   expandXyRecipesLocal,
+  hasOpus,
   isV5Model,
+  nearestGrid64,
   priceBatchLocal,
 } from './recipe'
 
@@ -414,6 +416,15 @@ function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
   if (typeof commentObj.steps === 'number' && commentObj.steps >= 1 && commentObj.steps <= 50) {
     recipe.steps = commentObj.steps
   }
+  // metadata::reverse accepts 1..=8 here. Area-dependent limits are checked
+  // when quoting, so the editor can show and correct an oversized request.
+  const samples = commentObj.n_samples
+  if (samples != null) {
+    if (typeof samples !== 'number' || !Number.isInteger(samples) || samples < 1 || samples > 8) {
+      throw { code: 'NoMetadata', data: 'Invalid generation settings in Comment' } satisfies StudioError
+    }
+    recipe.nSamples = samples
+  }
   if (typeof commentObj.scale === 'number' && commentObj.scale >= 0) recipe.scale = commentObj.scale
   if (typeof commentObj.cfg_rescale === 'number') recipe.cfgRescale = commentObj.cfg_rescale
   if (typeof commentObj.sampler === 'string') recipe.sampler = commentObj.sampler
@@ -451,7 +462,7 @@ function parseReverseImportPayload(bytesBase64: string): ReverseImportResult {
 
   if (naidataRaw) {
     try {
-      const parsedVibes = parseVibeBytes(decodeBase64Bytes(naidataRaw), 'embedded.naiv4vibebundle')
+      const parsedVibes = parseVibeBytes(decodeBase64Bytes(naidataRaw), 'embedded.naiv4vibebundle', model)
       recipe.vibes = parsedVibes
     } catch {
       warnings.push('Embedded naidata Vibe chunk could not be decoded')
@@ -496,7 +507,15 @@ async function previewVibeFile(item: VibeItem, includeSources: boolean) {
   }
 }
 
-function parseVibeBytes(bytes: Uint8Array, fileName: string): VibeItem[] {
+function previewVibeModel(key: unknown): ModelId | undefined {
+  // Keep the preview's v45 aliases, but never attribute V4 or unknown vectors to V4.5.
+  switch (key) {
+    case 'v45full': case 'v4-5full': case 'nai-diffusion-4-5-full': return 'nai-diffusion-4-5-full'
+    case 'v45curated': case 'v4-5curated': case 'nai-diffusion-4-5-curated': return 'nai-diffusion-4-5-curated'
+  }
+}
+
+function parseVibeBytes(bytes: Uint8Array, fileName: string, fallback: ModelId): VibeItem[] {
   const png = extractPngTextChunks(bytes)
   if (png) {
     if (!png.chunks.naidata) throw { code: 'NoMetadata', data: 'Missing naidata' } satisfies StudioError
@@ -523,11 +542,12 @@ function parseVibeBytes(bytes: Uint8Array, fileName: string): VibeItem[] {
     const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id : previewId('vibe')
     const rawEncodings = obj.encodings as Record<string, Record<string, { encoding?: string }>> | undefined
     const encodings: VibeItem['encodings'] = []
+    let model = previewVibeModel(importInfo.model)
     if (rawEncodings && typeof rawEncodings === 'object') {
       for (const [modelKey, variants] of Object.entries(rawEncodings)) {
-        const mappedModel: ModelId = modelKey.includes('curated')
-          ? 'nai-diffusion-4-5-curated'
-          : 'nai-diffusion-4-5-full'
+        const mappedModel = previewVibeModel(modelKey)
+        if (!mappedModel) continue
+        model ??= mappedModel
         if (variants && typeof variants === 'object') {
           for (const [pSha, payload] of Object.entries(variants)) {
             if (typeof payload?.encoding === 'string') {
@@ -555,9 +575,9 @@ function parseVibeBytes(bytes: Uint8Array, fileName: string): VibeItem[] {
       thumbnail: thumb,
       informationExtracted: typeof importInfo.information_extracted === 'number'
         ? importInfo.information_extracted
-        : 0.7,
+        : (model ?? fallback) === 'nai-diffusion-4-5-curated' ? 1 : 0.7,
       strength: typeof importInfo.strength === 'number' ? importInfo.strength : 0.6,
-      mask: typeof importInfo.mask === 'string' ? importInfo.mask : null,
+      mask: typeof importInfo.mask === 'string' ? importInfo.mask : typeof obj.mask === 'string' ? obj.mask : null,
       encodings,
       enabled: true,
     }
@@ -586,6 +606,22 @@ function expandPreviewWildcards(text: string, entries: Map<string, string[]>): s
   return expand(text, [])
 }
 
+// SQLite lower() and NOCASE only fold ASCII characters.
+function sqliteLower(text: string): string {
+  return text.replace(/[A-Z]/g, (c) => c.toLowerCase())
+}
+
+function cleanArchiveTag(text: string): string {
+  // Strip nested weights and brackets only at the edges, as archive::clean_tag does.
+  for (;;) {
+    const next = text.replace(/^[\s{}[\]]+|[\s{}[\]]+$/g, '')
+      .replace(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*::/i, '')
+      .replace(/::$/, '')
+    if (next === text) return next.toLowerCase()
+    text = next
+  }
+}
+
 function extractPromptTags(recipe: Pick<ResolvedPrompt, 'prompt' | 'characters'>): string[] {
   const segments = [
     recipe.prompt,
@@ -594,13 +630,7 @@ function extractPromptTags(recipe: Pick<ResolvedPrompt, 'prompt' | 'characters'>
   const seen = new Set<string>()
   for (const seg of segments) {
     for (const part of seg.split(',')) {
-      const cleaned = part
-        .trim()
-        .replace(/^[-+]?\d+(?:\.\d+)?::/, '')
-        .replace(/::$/, '')
-        .replace(/[{}[\]]/g, '')
-        .trim()
-        .toLowerCase()
+      const cleaned = cleanArchiveTag(part)
       if (cleaned) seen.add(cleaned)
     }
   }
@@ -619,8 +649,11 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     requestIntervalMs: 1500,
   }
   let hasToken = false
+  const newScope = () => crypto.getRandomValues(new Uint32Array(4)).join('-')
+  let approvalScope = newScope()
   let account: AccountState | null = subscription ?? null
   let queue: QueueItem[] = []
+  const discounted = new WeakSet<GenerationRecipe>()
   // A cell's recipe is stable across queue transitions. Keep the sheet's
   // shared base off the emitted rows and release it with the last cell.
   const sheets = new WeakMap<GenerationRecipe, {
@@ -644,11 +677,38 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     emit('AccountUpdated', value)
   }
 
-  function effectiveAccount(): AccountState | null {
-    return account
+  function pausePending(expiredId?: string) {
+    queue = queue.map((item) => item.status !== 'Pending' ? item : {
+      ...item,
+      status: 'Paused',
+      error: item.id === expiredId ? '免费额度已变化，请重新确认费用后继续。' : item.error,
+    })
+    emit('QueueUpdated', [...queue])
   }
 
-  function verifyGuardrail(estimate: CostEstimate, token?: string | null) {
+  function changeCredential(present: boolean) {
+    hasToken = present
+    approvalScope = newScope()
+    if (queue.some((item) => item.status === 'Pending')) pausePending()
+    setAccount(null)
+  }
+
+  function quotePreview(recipes: GenerationRecipe[], authoredSeed?: number | null) {
+    // An unlocked XY seed is drawn once for each sweep. Just as in queue::xy_recipes,
+    // consent covers the authored seed (including null), not this random draw.
+    const inputs = authoredSeed === undefined ? recipes : recipes.map((r) => ({ ...r, seed: authoredSeed }))
+    const price = priceBatchLocal(inputs, account)
+    const token = price.estimate.allowPaidSpendToken
+    if (token) price.estimate.allowPaidSpendToken = bindPreviewToken(approvalScope, token)
+    return price
+  }
+
+  function batteryAllows(recipe: GenerationRecipe) {
+    return !isV5Model(recipe.model) || account?.usageBattery?.available === true
+  }
+
+  function authorizePreview(recipes: GenerationRecipe[], token: string | null, authoredSeed?: number | null) {
+    const { estimate, perItem } = quotePreview(recipes, authoredSeed)
     if (
       settings.anlasGuardrailEnabled
       && estimate.totalAnlas > 0
@@ -657,6 +717,19 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       emit('GuardrailConfirmationRequired', estimate)
       throw { code: 'GuardrailConfirmationRequired', data: estimate } satisfies StudioError
     }
+    // Keep the quote's actual discounts in order. Reading the clock again
+    // here could lose a discount if the account expired while hashing.
+    let remaining = estimate.lineItems.find((line) => line.label === 'Opus free generation')?.quantity ?? 0
+    for (const recipe of recipes) {
+      const eff = computeEffectiveState(recipe)
+      if (remaining && !recipe.img2img && recipe.nSamples === 1 && eff.withinOpusPixelLimit && eff.withinOpusStepLimit && batteryAllows(recipe)) {
+        discounted.add(recipe)
+        remaining -= 1
+      } else {
+        discounted.delete(recipe)
+      }
+    }
+    return perItem
   }
 
   function resolvePreview(recipe: GenerationRecipe, seed: number, medium: boolean): ResolvedPrompt {
@@ -685,9 +758,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     }
   }
 
-  function enqueuePreview(recipes: GenerationRecipe[], token: string | null, sweepId: string | null) {
-    const { estimate, perItem } = priceBatchLocal(recipes, effectiveAccount())
-    verifyGuardrail(estimate, token)
+  function enqueuePreview(
+    recipes: GenerationRecipe[], token: string | null, sweepId: string | null, authoredSeed?: number | null,
+  ) {
+    const perItem = authorizePreview(recipes, token, authoredSeed)
     const created = recipes.map((recipe, index): QueueItem => ({
       id: previewId('q'),
       recipe,
@@ -722,8 +796,14 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         return
       }
       const runningItem = queue[idx]
-      const seed = runningItem.recipe.seed ?? (100000 + Math.floor(Math.random() * 899999))
       const { recipe } = runningItem
+      if (discounted.has(recipe) && (!hasOpus(account) || !batteryAllows(recipe))) {
+        workerRunning = false
+        queuePaused = true
+        pausePending(runningItem.id)
+        return
+      }
+      const seed = recipe.seed ?? Math.floor(Math.random() * 0xffff_ffff)
       const { effectiveSteps: totalSteps, effectiveModel, effectiveMedium } = computeEffectiveState(recipe)
       let resolved: ResolvedPrompt
       try {
@@ -758,31 +838,38 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
           totalSteps,
           imageBase64: PREVIEW_PNG_BASE64,
         })
-        const archId = previewId('img')
         const dataUrl = `data:image/png;base64,${PREVIEW_PNG_BASE64}`
-        const record: ArchivedImage = {
-          id: archId,
-          path: `${settings.archiveDir || '/Preview/Archive'}/${archId}.png`,
-          model: effectiveModel,
-          modelHash: isV5Model(runningItem.recipe.model) ? '657484A5' : '4BDE2A90',
-          seed,
-          width: runningItem.recipe.width,
-          height: runningItem.recipe.height,
-          tags: extractPromptTags(resolved),
-          starred: false,
-          recipe: structuredClone(runningItem.recipe),
-          resolved,
-          createdAt: Math.floor(Date.now() / 1000),
-        }
-        archived = [record, ...archived]
-        archivedDataUrls.set(archId, dataUrl)
-        emit('ArchiveIndexed', record.id)
-
+        // Native archive_received indexes each sample in response order with
+        // the same request-level resolved prompt and seed. XY always requests one.
+        const tags = extractPromptTags(resolved)
+        const records = Array.from({ length: recipe.nSamples }, (_, ordinal): ArchivedImage => {
+          const id = `img-${runningItem.id}-${ordinal}`
+          return {
+            id,
+            path: `${settings.archiveDir || '/Preview/Archive'}/${id}.png`,
+            model: effectiveModel,
+            modelHash: isV5Model(effectiveModel) ? '657484A5' : '4BDE2A90',
+            seed,
+            width: nearestGrid64(recipe.width),
+            height: nearestGrid64(recipe.height),
+            tags: [...tags],
+            starred: false,
+            recipe: structuredClone(recipe),
+            resolved: structuredClone(resolved),
+            createdAt: Math.floor(Date.now() / 1000),
+          }
+        })
+        const archivedImageIds = records.map((record) => record.id)
+        // Publish the complete request before the first event. The gallery
+        // displays newest first, while the queue retains response order.
+        archived = [...records.reverse(), ...archived]
+        for (const id of archivedImageIds) archivedDataUrls.set(id, dataUrl)
         queue = queue.map((item) => (
           item.id === runningItem.id
-            ? { ...item, status: 'Completed', archivedImageIds: [archId] }
+            ? { ...item, status: 'Completed', archivedImageIds, error: null }
             : item
         ))
+        for (const id of archivedImageIds) emit('ArchiveIndexed', id)
 
         const sheet = sheets.get(recipe)
         if (runningItem.sweepId && sheet) {
@@ -811,8 +898,8 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
               model: base.model,
               modelHash: null,
               seed,
-              width: base.width * sheet.columns,
-              height: base.height * sheet.rows,
+              width: nearestGrid64(base.width) * sheet.columns,
+              height: nearestGrid64(base.height) * sheet.rows,
               tags: extractPromptTags({ ...gridResolved, prompt: [gridResolved.prompt, ...mounted].join(', ') }),
               starred: false,
               recipe: base,
@@ -841,13 +928,11 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     },
     async saveApiToken(token) {
       if (!/^pst-[!-~]+$/.test(token.trim())) throw { code: 'InvalidToken' } satisfies StudioError
-      hasToken = true
-      setAccount(null)
+      changeCredential(true)
       return status()
     },
     async clearApiToken() {
-      hasToken = false
-      setAccount(null)
+      changeCredential(false)
       return status()
     },
     async refreshAccountState() {
@@ -868,11 +953,11 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       if (!Number.isInteger(count) || count < 1 || count > 100) {
         throw { code: 'Validation', data: 'Batch size must be between 1 and 100' } satisfies StudioError
       }
-      return estimateBatchCostLocal(Array.from({ length: count }, () => recipe), effectiveAccount())
+      return quotePreview(Array.from({ length: count }, () => recipe)).estimate
     },
     async estimateXyCost(spec) {
       const cells = expandXyRecipesLocal(spec, snippets)
-      return estimateBatchCostLocal(cells, effectiveAccount())
+      return quotePreview(cells, spec.recipe.seed).estimate
     },
     async enqueueGeneration(recipe, count, allowPaidSpendToken = null) {
       if (!Number.isInteger(count) || count < 1 || count > 100) {
@@ -895,23 +980,21 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       })
       const sheet = { base, columns: spec.x.values.length, rows: spec.y?.values.length ?? 1, remaining: cells.length }
       for (const cell of cells) sheets.set(cell, sheet)
-      return enqueuePreview(cells, allowPaidSpendToken, previewId('xy'))
+      return enqueuePreview(cells, allowPaidSpendToken, previewId('xy'), spec.recipe.seed)
     },
     async listQueue() {
       return [...queue]
     },
     async pauseQueue() {
       queuePaused = true
-      queue = queue.map((item) => (item.status === 'Pending' ? { ...item, status: 'Paused' } : item))
-      emit('QueueUpdated', [...queue])
+      pausePending()
       return [...queue]
     },
     async resumeQueue(allowPaidSpendToken = null) {
       const runnable = queue
         .filter((item) => item.status === 'Paused' || item.status === 'Pending')
         .map((item) => item.recipe)
-      const { estimate, perItem } = priceBatchLocal(runnable, effectiveAccount())
-      verifyGuardrail(estimate, allowPaidSpendToken)
+      const perItem = authorizePreview(runnable, allowPaidSpendToken)
       queuePaused = false
       let index = 0
       queue = queue.map((item) => (
@@ -926,24 +1009,36 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     async cancelQueueItem(id) {
       const found = queue.some((item) => item.id === id)
       if (!found) throw { code: 'NotFound', data: 'Queue item' } satisfies StudioError
-      queue = queue.map((item) => (item.id === id ? { ...item, status: 'Cancelled' } : item))
+      queue = queue.map((item) => {
+        if (item.id !== id) return item
+        // Running marks dispatch in the preview. Keep the in-flight result,
+        // just as the native worker stages a response that raced cancellation.
+        if (item.status === 'Running') return { ...item, error: '已请求取消。已发出的请求仍会等待结果并归档。' }
+        if (item.status === 'Pending' || item.status === 'Paused') return { ...item, status: 'Cancelled', error: null }
+        return item
+      })
       emit('QueueUpdated', [...queue])
       return [...queue]
     },
     async retryQueueItem(id, allowPaidSpendToken = null) {
       const target = queue.find((item) => item.id === id)
       if (!target) throw { code: 'NotFound', data: 'Queue item' } satisfies StudioError
-      const est = estimateBatchCostLocal([target.recipe], effectiveAccount())
-      verifyGuardrail(est, allowPaidSpendToken)
+      if (['Pending', 'Running', 'Completed'].includes(target.status)) {
+        throw { code: 'Validation', data: '排队中、生成中或已完成的任务不能重试。' } satisfies StudioError
+      }
+      const [estimatedAnlas] = authorizePreview([target.recipe], allowPaidSpendToken)
       const nextStatus = queuePaused ? 'Paused' : 'Pending'
       queue = queue.map((item) => (
-        item.id === id ? { ...item, status: nextStatus, error: null, estimatedAnlas: est.totalAnlas } : item
+        item.id === id ? { ...item, status: nextStatus, error: null, estimatedAnlas } : item
       ))
       emit('QueueUpdated', [...queue])
       runPreviewWorker()
       return [...queue]
     },
     async removeQueueItem(id) {
+      if (queue.some((item) => item.id === id && item.status === 'Running')) {
+        throw { code: 'Validation', data: '请等待生成中的任务结束后再移除。' } satisfies StudioError
+      }
       const before = queue.length
       queue = queue.filter((item) => item.id !== id)
       if (queue.length === before) throw { code: 'NotFound', data: 'Queue item' } satisfies StudioError
@@ -973,7 +1068,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     },
     async importVibeFile(bytesBase64, fileName) {
       const bytes = decodeBase64Bytes(bytesBase64)
-      return parseVibeBytes(bytes, fileName)
+      return parseVibeBytes(bytes, fileName, settings.defaultModel)
     },
     async saveVibeBundle() { throw { code: 'PreviewOnly' } satisfies StudioError },
     async saveArchivedVibePng() { throw { code: 'PreviewOnly' } satisfies StudioError },
@@ -997,18 +1092,17 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       let items = [...archived]
       if (params.starredOnly) items = items.filter((img) => img.starred)
       if (params.model) items = items.filter((img) => img.model === params.model)
-      if (params.tag) {
-        const needle = params.tag.toLowerCase()
-        items = items.filter((img) => img.tags.some((t) => t.toLowerCase() === needle))
-      }
+      const tag = cleanArchiveTag(params.tag ?? '')
+      if (tag) items = items.filter((img) => img.tags.includes(tag))
       if (params.searchQuery?.trim()) {
         const needle = params.searchQuery.trim().toLowerCase()
-        items = items.filter((img) => (
-          img.resolved.prompt.toLowerCase().includes(needle)
-          || img.recipe.prompt.toLowerCase().includes(needle)
-          || img.tags.some((t) => t.toLowerCase().includes(needle))
-          || String(img.seed).includes(needle)
-        ))
+        // Native search ORs an exact integer seed with literal text predicates.
+        // Dates, decimal numbers and partial seeds may still match authored text.
+        const seed = /^[+-]?\d+$/.test(needle) ? Number(needle) : null
+        items = items.filter((img) => img.seed === seed || [
+          JSON.stringify(img.tags), img.path, img.model, img.modelHash ?? '',
+          img.recipe.prompt, img.resolved.prompt, img.recipe.negativePrompt, img.resolved.negativePrompt,
+        ].some((field) => sqliteLower(field).includes(needle)))
       }
       const offset = params.offset ?? 0
       const limit = params.limit ?? 50
@@ -1084,9 +1178,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         throw { code: 'NotFound', data: 'Library item' } satisfies StudioError
       }
       const name = preset.name.trim()
-      // Match SQLite NOCASE (ASCII only), including for non-Latin names.
-      const fold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase())
-      if (presets.some((p) => p.id !== preset.id && p.kind === preset.kind && fold(p.name) === fold(name))) {
+      if (presets.some((p) => p.id !== preset.id && p.kind === preset.kind && sqliteLower(p.name) === sqliteLower(name))) {
         throw { code: 'Validation', data: '此分类下已有同名素材，请换个名称' } satisfies StudioError
       }
       const saved = { ...preset, id: preset.id || previewId('preset'), name }

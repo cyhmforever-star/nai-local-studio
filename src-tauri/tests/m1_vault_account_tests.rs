@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use nai_studio::{
     db::StudioDb,
     domain::{
-        AccountState, CostEstimate, CostLineItem, DenoisingFrame, GeneratedArtifact, ModelId,
-        StudioSettings, UsageBatteryState,
+        AccountState, CostEstimate, CostLineItem, DenoisingFrame, GeneratedArtifact,
+        GenerationRecipe, ModelId, StudioSettings, UsageBatteryState,
     },
     gateway::{FakeNovelAiGateway, GatewayCall, NovelAiGateway},
     vault::{CredentialVault, MemoryCredentialVault},
@@ -211,6 +211,103 @@ async fn balances_tiers_and_usage_follow_the_subscription_response() {
     body["accountType"] = json!("support");
     gateway.set_subscription(Ok(body));
     assert!(core.refresh_account_state().await.unwrap().is_opus);
+}
+
+#[tokio::test]
+async fn renewal_alone_cannot_prove_paid_through_opus() {
+    let (core, _, gateway) = setup(StudioDb::in_memory().unwrap());
+    core.save_api_token("pst-example").unwrap();
+    let mut body = subscription(3);
+    // 2000-01-01 in milliseconds is still a past date, even below 10^12.
+    for expiry in [
+        None,
+        Some(Value::Null),
+        Some(json!(946_684_800_000_i64)),
+        Some(json!(chrono::Utc::now().timestamp())),
+    ] {
+        body.as_object_mut().unwrap().remove("expiresAt");
+        if let Some(expiry) = expiry {
+            body["expiresAt"] = expiry;
+        }
+        gateway.set_subscription(Ok(body.clone()));
+        let account = core.refresh_account_state().await.unwrap();
+        assert!(
+            !account.is_opus,
+            "unexpected expiry grant: {:?}",
+            account.expires_at
+        );
+        assert!(
+            core.estimate_cost(&GenerationRecipe::default())
+                .unwrap()
+                .total_anlas
+                > 0
+        );
+    }
+    for invalid in [json!("not-a-date"), json!(i64::MAX)] {
+        body["expiresAt"] = invalid;
+        gateway.set_subscription(Ok(body.clone()));
+        assert_eq!(
+            core.refresh_account_state().await,
+            Err(StudioError::InvalidSubscription)
+        );
+        assert!(core.account_state().is_none());
+    }
+}
+
+#[tokio::test]
+async fn only_verified_v5_usage_can_discount_a_generation() {
+    let (core, _, gateway) = setup(StudioDb::in_memory().unwrap());
+    core.save_api_token("pst-example").unwrap();
+    let v45 = GenerationRecipe {
+        model: ModelId::V45Full,
+        ..Default::default()
+    };
+    for (usage, expected) in [
+        (Value::Null, None),
+        (json!({"purchasedPercent": 55}), None),
+        (json!({"percent": 50, "available": false}), Some(false)),
+        (
+            json!({"percent": 50, "available": true, "isNegative": true}),
+            Some(false),
+        ),
+        (
+            json!({"percent": 50, "isNegative": false, "available": false}),
+            Some(false),
+        ),
+        (json!({"available": true, "depleted": true}), Some(false)),
+        (
+            json!({"percent": 80, "available": true, "remaining": 0}),
+            Some(false),
+        ),
+        (json!({"percent": -1, "available": true}), Some(false)),
+        (json!({"percent": 50, "isNegative": "true"}), None),
+        (json!({"percent": 0}), Some(false)),
+        // The provider can round a fractional charge down to zero.
+        (json!({"percent": 0, "isNegative": false}), Some(true)),
+        (json!({"percent": 0, "available": true}), Some(true)),
+        (
+            json!({"percent": 0, "remaining": 0.2, "capacity": 100}),
+            Some(true),
+        ),
+        (json!({"percentage": 12}), Some(true)),
+        (json!({"available": true}), Some(true)),
+    ] {
+        let mut body = subscription(3);
+        body["usage"] = usage.clone();
+        gateway.set_subscription(Ok(body));
+        let account = core.refresh_account_state().await.unwrap();
+        assert_eq!(account.usage_battery.available, expected, "{usage}");
+        if let Some(percent) = usage["percent"].as_f64() {
+            assert_eq!(account.usage_battery.percent, Some(percent));
+        }
+        let quote = core.estimate_cost(&GenerationRecipe::default()).unwrap();
+        assert_eq!(quote.total_anlas == 0, expected == Some(true), "{usage}");
+        assert_eq!(
+            quote.allow_paid_spend_token.is_some(),
+            expected != Some(true)
+        );
+        assert_eq!(core.estimate_cost(&v45).unwrap().total_anlas, 0);
+    }
 }
 
 #[tokio::test]

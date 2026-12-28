@@ -2,23 +2,24 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
-import { Command, Sparkles } from 'lucide-react'
+import { Shuffle, Sparkles } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
 import {
   adjustTagWeightPure,
   applyAutocompleteSuggestion,
   detectPromptSyntaxTokens,
   extractAutocompleteToken,
-  formatPostCount,
   type AutocompleteTokenSpan,
 } from '../lib/recipe'
 import type { ModelId, TagSuggestion } from '../types/domain'
+import { TagSuggestions } from './TagSuggestions'
 
 interface PromptEditorProps {
   id: string
@@ -36,6 +37,14 @@ interface PromptEditorProps {
   actions?: (readSelection: () => string) => ReactNode
   onChange: (nextValue: string) => void
   onRegisterInserter?: (insertFn: (token: string) => void) => (() => void) | void
+}
+
+interface Lookup {
+  text: string
+  caret: number
+  span: AutocompleteTokenSpan
+  model: ModelId
+  furryMode: boolean
 }
 
 export function PromptEditor({
@@ -56,16 +65,22 @@ export function PromptEditor({
   onRegisterInserter,
 }: PromptEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null)
+  const pendingSelectionRef = useRef<{ text: string; start: number; end: number } | null>(null)
   const weightSeqRef = useRef(0)
   const latestValueRef = useRef(value)
-  latestValueRef.current = value
+  const composing = useRef(false)
   const unregisterInserterRef = useRef<(() => void) | void>(undefined)
-
-  const [suggestions, setSuggestions] = useState<TagSuggestion[]>([])
+  const [lookup, setLookup] = useState<Lookup | null>(null)
+  const [result, setResult] = useState<{ lookup: Lookup; items: TagSuggestion[] } | null>(null)
   const [activeIndex, setActiveIndex] = useState(0)
-  const [open, setOpen] = useState(false)
-  const [tokenSpan, setTokenSpan] = useState<AutocompleteTokenSpan | null>(null)
+
+  // An earlier set of suggestions must never be applied to a newer token,
+  // even in the gap before its debounced lookup starts.
+  const current = !disabled && lookup?.text === value && lookup.model === model
+    && lookup.furryMode === furryMode ? lookup : null
+  const suggestions = current && result?.lookup === current ? result.items : []
+  const menuId = `${id}-suggestions`
+  const open = suggestions.length > 0
 
   function readSelection() {
     const el = textareaRef.current
@@ -73,40 +88,40 @@ export function PromptEditor({
   }
 
   useLayoutEffect(() => {
+    latestValueRef.current = value
     const pending = pendingSelectionRef.current
-    const el = textareaRef.current
-    if (pending && el) {
-      pendingSelectionRef.current = null
-      el.setSelectionRange(pending.start, pending.end)
-    }
+    pendingSelectionRef.current = null
+    if (pending?.text === value) textareaRef.current?.setSelectionRange(pending.start, pending.end)
   }, [value])
+
+  function commit(text: string, start: number, end = start) {
+    setLookup(null)
+    if (text === latestValueRef.current) {
+      textareaRef.current?.setSelectionRange(start, end)
+      return
+    }
+    pendingSelectionRef.current = { text, start, end }
+    onChange(text)
+  }
 
   function insertTokenAtCursor(token: string) {
     const el = textareaRef.current
     if (!el || el.disabled) return
+    weightSeqRef.current++
     const current = latestValueRef.current
-    const start = el.selectionStart
-    const end = el.selectionEnd
-    const before = current.slice(0, start)
-    const after = current.slice(end)
+    const before = current.slice(0, el.selectionStart)
+    const after = current.slice(el.selectionEnd)
     const needsLeadSep = before.trim().length > 0 && !/,\s*$/.test(before)
-    const needsTrailSep = after.trim().length === 0 || !/^\s*,/.test(after)
-    const prefix = needsLeadSep ? ', ' : ''
-    const suffix = needsTrailSep ? ', ' : ''
-    const cleanBefore = needsLeadSep ? before.replace(/\s+$/, '') : before
-    const nextText = `${cleanBefore}${prefix}${token}${suffix}${after}`
-    const nextCaret = cleanBefore.length + prefix.length + token.length + suffix.length
-    pendingSelectionRef.current = { start: nextCaret, end: nextCaret }
-    onChange(nextText)
+    const prefix = needsLeadSep ? before.replace(/\s+$/, '') + ', ' : before
+    const suffix = /^\s*,/.test(after) ? '' : ', '
+    const insertion = `${prefix}${token}${suffix}`
+    commit(insertion + after, insertion.length)
     el.focus()
   }
 
   const insertImplRef = useRef(insertTokenAtCursor)
   insertImplRef.current = insertTokenAtCursor
-
-  const stableInserter = useCallback((token: string) => {
-    insertImplRef.current(token)
-  }, [])
+  const stableInserter = useCallback((token: string) => insertImplRef.current(token), [])
 
   function handleFocus() {
     if (disabled) return
@@ -125,138 +140,114 @@ export function PromptEditor({
   }, [disabled])
 
   useEffect(() => {
-    if (!tokenSpan || disabled) {
-      setSuggestions([])
-      setOpen(false)
+    if (!current) {
+      setLookup(null)
+      setResult(null)
       return
     }
     let cancelled = false
     const delay = client.preview ? 10 : 80
     const timer = window.setTimeout(() => {
       void client
-        .suggestTags(tokenSpan.query, model, furryMode, !client.preview)
+        .suggestTags(current.span.query, current.model, current.furryMode, !client.preview)
         .then((items) => {
-          if (cancelled) return
-          setSuggestions(items.slice(0, 10))
-          setActiveIndex(0)
-          setOpen(items.length > 0)
+          if (!cancelled) setResult({ lookup: current, items: items.slice(0, 10) })
         })
-        .catch(() => {
-          if (!cancelled) {
-            setSuggestions([])
-            setOpen(false)
-          }
-        })
+        .catch(() => { if (!cancelled) setResult(null) })
     }, delay)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [tokenSpan, model, furryMode, client, disabled])
+  }, [current, client])
+
+  function requestSuggestions(el: HTMLTextAreaElement) {
+    const text = el.value
+    const caret = el.selectionStart
+    const span = caret === el.selectionEnd ? extractAutocompleteToken(text, caret) : null
+    setActiveIndex(0)
+    setLookup(span ? { text, caret, span, model, furryMode } : null)
+  }
 
   function handleChange(e: ChangeEvent<HTMLTextAreaElement>) {
-    const next = e.target.value
-    const caret = e.target.selectionStart ?? next.length
-    onChange(next)
-    setTokenSpan(extractAutocompleteToken(next, caret))
+    weightSeqRef.current++
+    onChange(e.currentTarget.value)
+    if (!composing.current) requestSuggestions(e.currentTarget)
+  }
+
+  function caretMatches(el: HTMLTextAreaElement) {
+    return current && el.selectionStart === current.caret && el.selectionEnd === current.caret
   }
 
   function pickSuggestion(item: TagSuggestion) {
-    if (!tokenSpan) return
-    const applied = applyAutocompleteSuggestion(value, tokenSpan, item.tag)
-    if (applied.text !== value) {
-      pendingSelectionRef.current = { start: applied.caret, end: applied.caret }
-    }
-    setOpen(false)
-    setTokenSpan(null)
-    onChange(applied.text)
-    textareaRef.current?.focus()
+    const el = textareaRef.current
+    if (!el || !current || !caretMatches(el) || composing.current) return
+    weightSeqRef.current++
+    const applied = applyAutocompleteSuggestion(value, current.span, item.tag)
+    commit(applied.text, applied.caret)
+    el.focus()
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    const el = textareaRef.current
-    if (!el || el.disabled || document.querySelector('dialog[open]')) return
+    const el = e.currentTarget
+    if (el.disabled || document.querySelector('dialog[open]')) return
+    // The IME owns Enter and arrow keys during composition. WebKit may end
+    // the composition just before its final keydown with legacy key code 229.
+    if (composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
 
     if ((e.metaKey || e.ctrlKey) && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       e.preventDefault()
-      setOpen(false)
+      setLookup(null)
       const step = e.shiftKey ? 0.05 : 0.1
       const delta = e.key === 'ArrowUp' ? step : -step
-      const selStart = el.selectionStart ?? value.length
-      const selEnd = el.selectionEnd ?? selStart
+      const selStart = el.selectionStart
+      const selEnd = el.selectionEnd
+      const local = adjustTagWeightPure(value, selStart, selEnd, delta)
+      if (local.prompt !== value) commit(local.prompt, local.selectionStart, local.selectionEnd)
 
-      // Immediate 1:1 Rust-mirrored local adjustment; only arm pendingSelectionRef if text actually changed
-      const localAdjusted = adjustTagWeightPure(value, selStart, selEnd, delta)
-      if (localAdjusted.prompt !== value) {
-        pendingSelectionRef.current = {
-          start: localAdjusted.selectionStart,
-          end: localAdjusted.selectionEnd,
-        }
-        onChange(localAdjusted.prompt)
-      }
-
-      // Also notify/reconcile through StudioCore IPC contract
       const seq = ++weightSeqRef.current
       void client
         .adjustTagWeight(value, selStart, selEnd, delta)
         .then((remote) => {
           if (seq === weightSeqRef.current && textareaRef.current?.id === id
-            && latestValueRef.current === localAdjusted.prompt
-            && remote.prompt !== localAdjusted.prompt) {
-            pendingSelectionRef.current = {
-              start: remote.selectionStart,
-              end: remote.selectionEnd,
-            }
-            onChange(remote.prompt)
+            && latestValueRef.current === local.prompt && remote.prompt !== local.prompt) {
+            commit(remote.prompt, remote.selectionStart, remote.selectionEnd)
           }
         })
         .catch(() => {})
       return
     }
 
-    if (open && suggestions.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        setActiveIndex((prev) => (prev + 1) % suggestions.length)
-        return
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        setActiveIndex((prev) => (prev - 1 + suggestions.length) % suggestions.length)
-        return
-      }
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        e.preventDefault()
-        pickSuggestion(suggestions[activeIndex] ?? suggestions[0])
-        return
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        setOpen(false)
-      }
+    if (current && e.key === 'Escape') {
+      e.preventDefault()
+      setLookup(null)
+      return
+    }
+    if (!open || !caretMatches(el) || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey) return
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const change = e.key === 'ArrowDown' ? 1 : -1
+      setActiveIndex((prev) => (prev + change + suggestions.length) % suggestions.length)
+    } else if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault()
+      pickSuggestion(suggestions[activeIndex])
     }
   }
 
-  const syntax = detectPromptSyntaxTokens(value)
+  const syntax = useMemo(() => detectPromptSyntaxTokens(value), [value])
   const overBudget = tokenBudget !== undefined && syntax.approxTokens > tokenBudget
 
   return (
     <div className={`prompt-editor ${disabled ? 'is-disabled' : ''}`}>
       <div className="prompt-editor-header">
         <label htmlFor={id} title={label}>{shortLabel ?? label}</label>
-        <div className="prompt-editor-badges">
-          {tokenBudget !== undefined && (
-            <span
-              className={`mono-readout token-meter ${overBudget ? 'over' : ''}`}
-              title={`预估 Token 用量 / 模型上限 ${tokenBudget}`}
-            >
-              ~{syntax.approxTokens}/{tokenBudget} tok
-            </span>
-          )}
-          <span className="shortcut-hint" title="选中或光标置于标签内，按 Cmd/Ctrl + ↑/↓ 调整权重">
-            <Command /> ↑↓ 权重
+        {tokenBudget !== undefined && (
+          <span className={`mono-readout token-meter ${overBudget ? 'over' : ''}`}
+            title="根据当前正文粗略估算，不含挂载词条和模型预设">
+            ≈{syntax.approxTokens} / {tokenBudget} Token
           </span>
-        </div>
+        )}
+        {disabled && <span className="prompt-paused">Medium 暂停</span>}
       </div>
 
       <div className="prompt-input-wrap">
@@ -264,6 +255,11 @@ export function PromptEditor({
           ref={textareaRef}
           id={id}
           aria-label={label}
+          aria-autocomplete="list"
+          aria-haspopup="listbox"
+          aria-controls={open ? menuId : undefined}
+          aria-activedescendant={open ? `${menuId}-${activeIndex}` : undefined}
+          aria-describedby={disabled && disabledNote ? `${id}-note` : undefined}
           rows={rows}
           disabled={disabled}
           value={value}
@@ -272,50 +268,29 @@ export function PromptEditor({
           onFocus={handleFocus}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
-          onSelect={(event) => {
-            if (event.currentTarget.selectionStart !== event.currentTarget.selectionEnd) setTokenSpan(null)
+          onCompositionStart={() => {
+            composing.current = true
+            setLookup(null)
           }}
-          onBlur={() => setTokenSpan(null)}
+          onCompositionEnd={(e) => {
+            composing.current = false
+            requestSuggestions(e.currentTarget)
+          }}
+          onSelect={(e) => { if (current && !caretMatches(e.currentTarget)) setLookup(null) }}
+          onBlur={() => {
+            composing.current = false
+            setLookup(null)
+          }}
         />
         {actions?.(readSelection)}
-
-        {open && suggestions.length > 0 && !disabled && (
-          <ul
-            className="tag-autocomplete-popup"
-            role="listbox"
-            aria-label={`${label} 双语标签建议`}
-          >
-            {suggestions.map((item, idx) => {
-              const selected = idx === activeIndex
-              return (
-                <li
-                  key={item.tag}
-                  role="option"
-                  aria-selected={selected}
-                  className={`tag-suggestion-item ${selected ? 'active' : ''}`}
-                  onMouseDown={(e) => {
-                    e.preventDefault()
-                    pickSuggestion(item)
-                  }}
-                >
-                  <div className="tag-suggestion-main">
-                    <span className="tag-canonical mono-token">{item.tag}</span>
-                    {item.aliases.length > 0 && (
-                      <span className="tag-aliases">{item.aliases.slice(0, 3).join(' · ')}</span>
-                    )}
-                  </div>
-                  <span className="tag-post-count mono-readout">
-                    {formatPostCount(item.count)}
-                  </span>
-                </li>
-              )
-            })}
-          </ul>
+        {open && (
+          <TagSuggestions id={menuId} label={label} items={suggestions}
+            activeIndex={activeIndex} onPick={pickSuggestion} />
         )}
       </div>
 
       {disabled && disabledNote ? (
-        <p className="subtle-note">{disabledNote}</p>
+        <p className="subtle-note" id={`${id}-note`}>{disabledNote}</p>
       ) : (syntax.wildcards.length > 0 || syntax.randomizers > 0) ? (
         <div className="syntax-pills-row">
           {syntax.wildcards.map((w) => (
@@ -324,9 +299,7 @@ export function PromptEditor({
             </span>
           ))}
           {syntax.randomizers > 0 && (
-            <span className="syntax-pill">
-              随机分支 ×{syntax.randomizers} (||a|b||)
-            </span>
+            <span className="syntax-pill"><Shuffle /> 随机分支 ×{syntax.randomizers}</span>
           )}
         </div>
       ) : null}

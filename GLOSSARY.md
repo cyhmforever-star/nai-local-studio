@@ -28,8 +28,14 @@ _Avoid_: style reference, LoRA
 The V5 Full model switch between High (full capability and maximum fidelity) and Medium (distilled lower-cost generation with fixed 14-step Euler Ancestral settings, automatically superseded by High whenever Precise Reference is active).
 _Avoid_: quality tier, speed mode
 
+**Img2Img base image**:
+The image used as the starting point for a redraw, together with strength and noise. The workbench displays it separately from results, Precise References and Vibes. Removing it affects only the editable recipe. Studio estimates redraws as paid.
+
+**Anlas**:
+NovelAI generation points, including the remaining subscription allocation and separately purchased points. The workbench shows the total and a breakdown. Fees may include generation, references and uncached encodings.
+
 **Usage Battery**:
-NovelAI's replenishing Opus free-generation allowance for V5 models; once depleted, V5 runs are billed against paid Anlas according to the standard per-image formula.
+NovelAI's replenishing Opus allowance for eligible V5 generation. V4.5 operates independently of the battery. An unknown or unavailable allowance cannot authorize a zero-cost V5 base estimate.
 _Avoid_: free credits, trial quota
 
 **Anlas Guardrail**:

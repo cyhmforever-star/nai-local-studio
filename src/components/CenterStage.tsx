@@ -1,30 +1,17 @@
+import { useEffect, useState } from 'react'
 import {
-  Check,
-  CheckCircle2,
-  Coins,
-  Grid,
-  ImagePlus,
-  KeyRound,
-  Lock,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Sparkles,
-  Star,
-  X,
+  Check, CheckCircle2, Expand, ImagePlus, Lock, RefreshCw, RotateCcw, Scan, Sparkles, Star, X,
 } from 'lucide-react'
-import type {
-  AccountState,
-  ArchiveDetails,
-  ArchiveEntry,
-  CostEstimate,
-  DenoisingFrame,
-  GenerationRecipe,
-  TokenStatus,
-} from '../types/domain'
-import { computeEffectiveState, modelDisplayName } from '../lib/recipe'
-
+import type { ArchiveEntry, DenoisingFrame, TokenStatus } from '../types/domain'
+import { computeEffectiveState, modelDisplayName, SAMPLER_OPTIONS } from '../lib/recipe'
+import { billedDimensions } from '../lib/billing'
+import type { Inspection } from '../lib/useArchiveMedia'
 import type { ReverseImportSelection } from '../lib/importRecipe'
+import type { BaseImageControls } from '../lib/useBaseImage'
+import { BaseImageBar } from './BaseImageBar'
+import { CanvasGuide } from './CanvasGuide'
+import { GalleryViewer } from './GalleryDialogs'
+import { GenerationBar, type GenerationBarProps } from './GenerationBar'
 
 export interface ReverseImportNotice {
   title: string
@@ -33,76 +20,47 @@ export interface ReverseImportNotice {
   selection?: ReverseImportSelection
 }
 
-interface CenterStageProps {
-  recipe: GenerationRecipe
-  account: AccountState | null
+interface CenterStageProps extends GenerationBarProps {
   token: TokenStatus
   previewMode: boolean
-  busy: boolean
   runningCount: number
   liveFrame: DenoisingFrame | null
   activeImage: ArchiveEntry | null
-  activeImageUrl: string | null
-  archived?: ArchiveDetails
-  archiveError?: string
+  inspection?: Inspection
   recentImages: ArchiveEntry[]
   imageUrls: Record<string, string>
-  costEstimate: CostEstimate | null
-  estimateError: string
-  batchCount: number
   importNotice: ReverseImportNotice | null
   libraryNotice: string
-  onToggleImportSelection?: (field: keyof ReverseImportSelection) => void
+  onToggleImportSelection: (field: keyof ReverseImportSelection) => void
   onDismissImportNotice: () => void
   onSelectRecentImage: (img: ArchiveEntry) => void
+  onRetryImage: (img: ArchiveEntry) => void
   onToggleStar: (img: ArchiveEntry) => void
   onLockSeed: (seed: number) => void
-  onSetAsImg2Img: (dataUrl: string) => void
+  baseImage: BaseImageControls
   onLoadRecipeFromImage: (img: ArchiveEntry) => void
-  onChangeBatchCount: (count: number) => void
-  onEnqueueGeneration: () => void
-  onOpenXyModal: () => void
-  onOpenSettings: () => void
-  onRefreshAccount: () => void
+  onExample: () => void
 }
 
-export function CenterStage({
-  recipe,
-  account,
-  token,
-  previewMode,
-  busy,
-  runningCount,
-  liveFrame,
-  activeImage,
-  activeImageUrl,
-  archived,
-  archiveError,
-  recentImages,
-  imageUrls,
-  costEstimate,
-  estimateError,
-  batchCount,
-  importNotice,
-  libraryNotice,
-  onToggleImportSelection,
-  onDismissImportNotice,
-  onSelectRecentImage,
-  onToggleStar,
-  onLockSeed,
-  onSetAsImg2Img,
-  onLoadRecipeFromImage,
-  onChangeBatchCount,
-  onEnqueueGeneration,
-  onOpenXyModal,
-  onOpenSettings,
-  onRefreshAccount,
-}: CenterStageProps) {
+export function CenterStage(props: CenterStageProps) {
+  const {
+    recipe, account, token, previewMode, runningCount, liveFrame, activeImage, inspection,
+    recentImages, imageUrls, importNotice, libraryNotice, onToggleImportSelection, onDismissImportNotice,
+    onSelectRecentImage, onRetryImage, onToggleStar, onLockSeed, baseImage, onLoadRecipeFromImage, onExample,
+  } = props
+  const { url: activeImageUrl, details: archived, error: archiveError } = inspection ?? {}
+  const [viewerId, setViewerId] = useState<string | null>(null)
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const eff = computeEffectiveState(recipe)
-  const batchTotalAnlas = costEstimate?.totalAnlas
-  const lineItemTooltip = costEstimate?.lineItems
-    .map((item) => `${item.label}: ${item.quantity} × ${item.unitAnlas} = ${item.totalAnlas} Anlas`)
-    .join(' | ')
+  const { width, height } = billedDimensions(recipe)
+  const selectedIndex = recentImages.findIndex((entry) => entry.id === activeImage?.id)
+  useEffect(() => {
+    if (viewerId && viewerId !== activeImage?.id) setViewerId(null)
+  }, [viewerId, activeImage?.id])
+  function retry(img: ArchiveEntry) {
+    setFailedUrl(null)
+    onRetryImage(img)
+  }
 
   const isStreaming = liveFrame !== null && (runningCount > 0 || liveFrame.step < liveFrame.totalSteps)
   const liveFrameSrc = liveFrame
@@ -113,18 +71,24 @@ export function CenterStage({
 
   return (
     <section className="center-stage" aria-label="实时画布与生成控制">
-      {/* Reverse Import / Vibe Import Dismissible Banner */}
+      <div className="canvas-toolbar">
+        <span><Scan /> {baseImage.url && !activeImage && !isStreaming ? '底图预览' : '画布'}</span>
+        <span className="canvas-settings" aria-label="当前生成规格">
+          {modelDisplayName(eff.effectiveModel)}<i />{width} × {height}<i />{eff.effectiveSteps} 步
+        </span>
+      </div>
+      <BaseImageBar base={baseImage} width={width} height={height} />
       {importNotice && (
         <div className="reverse-import-banner" role="status">
           <div className="reverse-import-text">
             <CheckCircle2 />
             <div>
               <strong>{importNotice.title}</strong>
-              <span className="import-source-badge" title={importNotice.source}>来源: {importNotice.source}</span>
+              <span className="import-source-badge" title={importNotice.source}>来源 · {importNotice.source}</span>
               {importNotice.warnings.length > 0 && (
-                <p className="import-warnings">提示: {importNotice.warnings.join(' · ')}</p>
+                <p className="import-warnings">{importNotice.warnings.join(' · ')}</p>
               )}
-              {importNotice.selection && onToggleImportSelection && (
+              {importNotice.selection && (
                 <div className="selective-import-toggles" role="group" aria-label="选择导入字段">
                   {([
                     ['prompts', '提示词'],
@@ -157,7 +121,12 @@ export function CenterStage({
         </div>
       )}
 
-      {archiveError && <div className="inline-banner amber" role="alert">归档预览：{archiveError}</div>}
+      {!isStreaming && activeImage && (archiveError || (activeImageUrl && failedUrl === activeImageUrl)) && (
+        <div className="inline-banner amber canvas-error" role="alert">
+          {archiveError ?? '原图无法显示。'}
+          <button type="button" className="chip-btn" onClick={() => retry(activeImage)}><RefreshCw /> 重试预览</button>
+        </div>
+      )}
       {/* Focal Matte Artwork Viewport */}
       <div className="viewport-shell">
         {libraryNotice && (
@@ -183,23 +152,26 @@ export function CenterStage({
               className="stage-image"
             />
           </div>
-        ) : activeImage && activeImageUrl ? (
+        ) : activeImage && activeImageUrl && failedUrl !== activeImageUrl ? (
           <div className="artwork-stage">
-            <div className="stage-artwork-wrap">
+            <button type="button" className="stage-artwork-wrap" title="打开大图" aria-label="查看画布大图"
+              onClick={() => setViewerId(activeImage.id)}>
               <img
                 src={activeImageUrl}
                 alt={activeImage.resolved.prompt || archived?.prompt || '生成作品'}
                 className="stage-image"
+                onError={() => setFailedUrl(activeImageUrl)}
               />
-            </div>
+              <Expand />
+            </button>
 
             <div className="artwork-overlay-bar">
               <div className="artwork-meta-pills">
                 <span className="meta-pill">{modelDisplayName(activeImage.model)}</span>
                 <span className="meta-pill mono-token">Seed {activeImage.seed}</span>
                 <span className="meta-pill mono-token">{activeImage.width}×{activeImage.height}</span>
-                {archived && <span className="meta-pill mono-token">{archived.steps} steps</span>}
-                {archived && <span className="meta-pill mono-token">{archived.sampler}</span>}
+                {archived && <span className="meta-pill mono-token">{archived.steps} 步</span>}
+                {archived && <span className="meta-pill mono-token">{SAMPLER_OPTIONS.find((item) => item.value === archived.sampler)?.label ?? archived.sampler}</span>}
               </div>
 
               <div className="artwork-quick-actions">
@@ -214,6 +186,7 @@ export function CenterStage({
                 <button
                   type="button"
                   className="chip-btn"
+                  aria-pressed={recipe.seed === activeImage.seed}
                   onClick={() => onLockSeed(activeImage.seed)}
                 >
                   <Lock /> 锁定此 Seed
@@ -221,9 +194,11 @@ export function CenterStage({
                 <button
                   type="button"
                   className="chip-btn"
-                  onClick={() => onSetAsImg2Img(activeImageUrl)}
+                  disabled={baseImage.url === activeImageUrl}
+                  onClick={() => baseImage.select(activeImageUrl)}
                 >
-                  <ImagePlus /> 设为 Img2Img 底图
+                  {baseImage.url === activeImageUrl ? <><Check /> 已用作底图</>
+                    : <><ImagePlus /> {baseImage.url ? '换用此图作底图' : '设为底图'}</>}
                 </button>
                 <button
                   type="button"
@@ -235,51 +210,21 @@ export function CenterStage({
               </div>
             </div>
           </div>
-        ) : (
-          <div className="empty-stage">
-            <div
-              className="aspect-guide-frame"
-              style={{
-                aspectRatio: `${recipe.width} / ${recipe.height}`,
-              }}
-            >
-              <div className="empty-stage-content">
-                <span className="frame-spec-pill mono-token">
-                  {modelDisplayName(eff.effectiveModel)} · {recipe.width} × {recipe.height} · {eff.effectiveSteps} Steps
-                </span>
-                <h2>{account ? '工作台已就绪' : '连接 NovelAI 开始创作'}</h2>
-                <p>
-                  {account
-                    ? '在右侧输入中英双语标签并点击下方「生成 / 加入队列」，或直接将任意 NovelAI PNG / .naiv4vibe 拖入窗口逆向还原完整配方。'
-                    : token.hasToken
-                      ? previewMode
-                        ? '已模拟保存令牌。可在右侧编辑双语配方、测试标签权重快捷键与生成队列。'
-                        : '持久令牌已就绪，点击刷新验证账户余额与 V5 可用电量。'
-                      : '添加 NovelAI 持久 API 令牌（pst-…）以启用 1:1 V5 / V4.5 流式生成与实时余额核验。'}
-                </p>
-                <div className="empty-stage-cta">
-                  {account ? (
-                    <button
-                      type="button"
-                      className="outline"
-                      onClick={onRefreshAccount}
-                      disabled={busy}
-                    >
-                      <RefreshCw /> 刷新账户
-                    </button>
-                  ) : (
-                    <button type="button" className="outline" onClick={onOpenSettings}>
-                      <KeyRound /> {token.hasToken ? '管理令牌' : '添加 API 令牌'}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
+        ) : activeImage ? (
+          <p className="canvas-placeholder" role="status">
+            {archiveError || failedUrl && activeImageUrl === failedUrl ? '暂时无法预览这张作品' : '正在读取作品…'}
+          </p>
+        ) : baseImage.url ? (
+          <div className="base-canvas">
+            <img src={baseImage.url} alt="重绘底图画布预览" />
           </div>
+        ) : (
+          <CanvasGuide recipe={recipe} hasToken={token.hasToken} previewMode={previewMode}
+            connected={!!account} onExample={onExample} />
         )}
 
         {/* Recent Outputs Filmstrip */}
-        {recentImages.length > 0 && (
+        {recentImages.length > 1 && (
           <div className="filmstrip" role="region" aria-label="近期生成胶片条">
             {recentImages.slice(0, 12).map((img) => {
               const thumb = imageUrls[img.id]
@@ -305,55 +250,18 @@ export function CenterStage({
         )}
       </div>
 
-      {/* Primary Generation Action Bar */}
-      <div className="generation-action-bar" aria-label="生成触发栏">
-        <div
-          className={`cost-badge ${batchTotalAnlas === 0 ? 'free' : 'paid'}`}
-          title={estimateError || lineItemTooltip || '当前配方实时 Anlas 预估'}
-          aria-live="polite"
-        >
-          <Coins />
-          {batchTotalAnlas === undefined ? (
-            <span>{estimateError ? '预估失败' : '正在预估…'}</span>
-          ) : batchTotalAnlas === 0 ? (
-            <span>0 Anlas · Opus 免费</span>
-          ) : (
-            <span>预计消耗 <b>{batchTotalAnlas}</b> Anlas</span>
-          )}
-        </div>
-
-        <div className="action-bar-controls">
-          <label className="batch-select-wrap">
-            <span>批次</span>
-            <select
-              aria-label="批量生成次数"
-              value={batchCount}
-              onChange={(e) => onChangeBatchCount(Number(e.target.value))}
-            >
-              {[1, 2, 3, 4, 5, 8, 10, 15, 20].map((n) => (
-                <option key={n} value={n}>×{n}</option>
-              ))}
-            </select>
-          </label>
-
-          <button
-            type="button"
-            className="outline"
-            onClick={onOpenXyModal}
-          >
-            <Grid /> XY 变量矩阵
-          </button>
-
-          <button
-            type="button"
-            className="primary generate-trigger"
-            disabled={busy || !costEstimate}
-            onClick={onEnqueueGeneration}
-          >
-            <Play /> 生成 / 加入队列
-          </button>
-        </div>
-      </div>
+      <GenerationBar {...props} />
+      {activeImage && viewerId === activeImage.id && (
+        <GalleryViewer image={activeImage} inspection={inspection} index={selectedIndex} count={recentImages.length}
+          onStep={(delta) => {
+            const next = recentImages[selectedIndex + delta]
+            if (next) {
+              setViewerId(next.id)
+              onSelectRecentImage(next)
+            }
+          }}
+          onRetry={() => retry(activeImage)} onClose={() => setViewerId(null)} />
+      )}
     </section>
   )
 }

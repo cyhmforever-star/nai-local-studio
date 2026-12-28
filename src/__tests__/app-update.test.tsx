@@ -7,7 +7,7 @@ import App from '../App'
 import { createPreviewIpc, createStudioIpc, type StudioIpc } from '../lib/ipc'
 import type { AppUpdate, QueueRow, QueueStatus, UpdateProgress } from '../types/domain'
 
-const release = { version: '0.4.1', notes: '新增快捷键\n<img src=x onerror=alert(1)> [链接](https://example.invalid)' }
+const release = { version: '0.5.1', notes: '新增快捷键\n<img src=x onerror=alert(1)> [链接](https://example.invalid)' }
 const download: UpdateProgress = { stage: 'downloading', downloaded: 1234, total: null }
 
 function deferred<T>() {
@@ -89,7 +89,7 @@ describe('manual application updates', () => {
     expect(check).not.toHaveBeenCalled()
     const receive = vi.fn()
     await expect(client.checkForUpdate()).rejects.toBe('unavailable')
-    await expect(client.installUpdate('0.4.1', receive)).rejects.toBe('unavailable')
+    await expect(client.installUpdate('0.5.1', receive)).rejects.toBe('unavailable')
     expect(receive).not.toHaveBeenCalled()
   })
 
@@ -100,7 +100,7 @@ describe('manual application updates', () => {
     const check = button('检查更新')
     check.focus()
     await user.keyboard('{Enter}')
-    expect(modal.getByText('发现新版本 v0.4.1')).toBeVisible()
+    expect(modal.getByText('发现新版本 v0.5.1')).toBeVisible()
     const notes = modal.getByRole('region', { name: '更新说明' })
     expect(notes.textContent).toBe(release.notes)
     expect(notes.children).toHaveLength(0)
@@ -124,7 +124,7 @@ describe('manual application updates', () => {
     client.checkForUpdate.mockReturnValueOnce(pending.promise)
     const { user, button, open } = await settings(client)
     await user.click(button('检查更新'))
-    await user.click(button('完成'))
+    await user.click(button('关闭设置'))
     await user.click(open)
     expect(screen.getByText(/等待上次检查/)).toBeVisible()
     expect(client.checkForUpdate).toHaveBeenCalledOnce()
@@ -196,7 +196,7 @@ describe('manual application updates', () => {
     expect(button('一键更新')).toHaveAccessibleDescription(/生成队列读取失败/)
     expect(document.body).not.toHaveTextContent('private detail')
     await user.click(button('一键更新'))
-    await user.click(button('完成'))
+    await user.click(button('关闭设置'))
     await user.click(screen.getByRole('tab', { name: /生成队列/ }))
     expect(screen.queryByText(/队列空闲/)).toBeNull()
     expect(screen.getByRole('button', { name: '重试读取队列' })).toBeEnabled()
@@ -272,7 +272,7 @@ describe('manual application updates', () => {
     const submit = await screen.findByRole('button', { name: '生成 / 加入队列' })
     await waitFor(() => expect(submit).toBeEnabled())
     await user.click(submit)
-    expect(screen.getByTitle('查看生成队列任务')).toHaveTextContent('队列 —')
+    expect(screen.queryByTitle('查看生成队列任务')).toBeNull()
     expect(screen.getByRole('tab', { name: /生成队列/ })).toHaveTextContent('读取失败')
     await user.click(screen.getByRole('button', { name: '令牌与设置' }))
     await user.click(screen.getByRole('button', { name: '检查更新' }))
@@ -311,7 +311,7 @@ describe('manual application updates', () => {
     expect(list).toHaveBeenCalledTimes(2)
     expect(install).toBeDisabled()
     expect(install).toHaveAccessibleDescription(/正在读取生成队列/)
-    expect(screen.getByTitle('查看生成队列任务')).toHaveTextContent('队列 —')
+    expect(screen.getByRole('tab', { name: /生成队列/ })).toHaveTextContent('…')
     await act(async () => refresh.resolve(rows('Completed')))
     expect(install).toBeEnabled()
     expect(modal.queryByText('刷新队列')).toBeNull()
@@ -334,12 +334,12 @@ describe('manual application updates', () => {
     await act(async () => refresh.resolve([]))
     expect(button('一键更新')).toBeDisabled()
     expect(button('一键更新')).toHaveAccessibleDescription(/运行中或等待中.*已暂停的任务.*可能已计费/)
-    expect(screen.getByTitle('查看生成队列任务')).toHaveTextContent('队列 4')
+    expect(screen.queryByTitle('查看生成队列任务')).toBeNull()
     expect(screen.getByRole('tab', { name: /生成队列/ })).toHaveTextContent('生成队列 (4/5)')
     await user.click(button('刷新队列'))
     expect(button('一键更新')).toBeDisabled()
     expect(modal.queryByText('刷新队列')).toBeNull()
-    expect(screen.getByTitle('查看生成队列任务')).toHaveTextContent('队列 —')
+    expect(screen.getByRole('tab', { name: /生成队列/ })).toHaveTextContent('读取失败')
     await user.click(button('重试读取队列'))
     expect(button('一键更新')).toBeEnabled()
     expect(client.installUpdate).not.toHaveBeenCalled()
@@ -389,7 +389,7 @@ describe('manual application updates', () => {
     expect(cancel.defaultPrevented).toBe(true)
     await user.click(dialog)
     expect(dialog).toHaveAttribute('open')
-    for (const name of ['关闭设置', '完成', '保存令牌', '选择目录']) expect(button(name)).toBeDisabled()
+    for (const name of ['关闭设置', '保存令牌', '选择目录']) expect(button(name)).toBeDisabled()
     expect(modal.getByLabelText('NovelAI API 令牌')).toBeDisabled()
     expect(modal.queryByText('检查更新')).toBeNull()
     act(() => progress(download))
@@ -428,7 +428,7 @@ describe('manual application updates', () => {
     await act(async () => retry.reject('private detail'))
     expect(modal.getByRole('alert')).toHaveTextContent(/更新未完成/)
     expect(document.body).not.toHaveTextContent('private detail')
-    expect(button('完成')).toBeEnabled()
+    expect(button('关闭设置')).toBeEnabled()
     expect(button('重试检查')).toBeEnabled()
   })
 })
