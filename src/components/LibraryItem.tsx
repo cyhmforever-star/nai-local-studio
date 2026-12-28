@@ -20,6 +20,7 @@ export function LibraryItem({
 }: LibraryItemProps) {
   const [expanded, setExpanded] = useState(false)
   const id = useId()
+  const expandLabel = expanded ? '收起' : '展开全文'
   // Truncate the preview only. A short multiline prompt should never have a
   // disclosure that does nothing, and a large wildcard need not render every row.
   const preview = lines.slice(0, 3).map((line) => {
@@ -48,8 +49,8 @@ export function LibraryItem({
       </div>
       {long && (
         <button type="button" className="library-expand" aria-expanded={expanded} aria-controls={id}
-          aria-label={`${expanded ? '收起' : '展开'}${type} ${name}`} onClick={() => setExpanded(!expanded)}>
-          {expanded ? '收起' : '展开全文'} <ChevronDown />
+          aria-label={`${expandLabel} · ${type} ${name}`} onClick={() => setExpanded(!expanded)}>
+          {expandLabel} <ChevronDown />
         </button>
       )}
       <div className="library-card-actions">{children}</div>

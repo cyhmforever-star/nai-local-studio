@@ -72,6 +72,7 @@ export function LibraryPanel({
   const [focusRequest, setFocusRequest] = useState(0)
   const nameInput = useRef<HTMLInputElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
+  const panel = useRef<HTMLElement>(null)
   const collection = tab === 'snippets' || tab === 'cards' || tab === 'wildcards' ? library[tab] : library.presets
   const { snippets, cards, wildcards, presets, count, total } = useMatches(library)
   const search = query.trim()
@@ -82,6 +83,7 @@ export function LibraryPanel({
 
   function selectTab(next: LibraryTab) {
     if (next === tab) return
+    panel.current?.scrollIntoView?.({ block: 'start' })
     setTab(next)
     setQuery('')
   }
@@ -316,7 +318,7 @@ export function LibraryPanel({
                   badges={<span className="meta-pill">{w.entries.length} 项候选</span>}
                   busy={collection.busy} onDelete={() => requestDelete(w)}
                   onEdit={() => requestEdit(wildcardEditor, { id: w.id, name: w.name, entriesText: w.entries.join('\n') })}>
-                  <button type="button" className="chip-btn active" aria-label={`插入 __${w.name}__`}
+                  <button type="button" className="chip-btn active" aria-label={`插入通配符 __${w.name}__`}
                     onClick={() => onInsertPromptToken(`__${w.name}__`)}>
                     插入通配符
                   </button>
@@ -333,7 +335,7 @@ export function LibraryPanel({
   }
 
   return (
-    <section className="panel-section library-panel" id="studio-library" tabIndex={-1} aria-label="素材库">
+    <section ref={panel} className="panel-section library-panel" id="studio-library" tabIndex={-1} aria-label="素材库">
       <div className="section-header">
         <h3><Layers /> 素材库</h3>
         <span className="library-count" aria-live="polite">

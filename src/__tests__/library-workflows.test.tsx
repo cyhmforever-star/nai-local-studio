@@ -466,7 +466,7 @@ describe('Character Cards', () => {
     change('角色 #1 正向提示词', 'old character')
     await user.click(button('存为角色卡'))
     change('角色 #1 角色卡名称', '旧角色')
-    await user.upload(screen.getByLabelText('导入图片 / Vibe 逆向解析'), new File(['fixture'], 'fixture.png', { type: 'image/png' }))
+    await user.upload(screen.getByLabelText('导入配方（图片 / Vibe）'), new File(['fixture'], 'fixture.png', { type: 'image/png' }))
     await screen.findByDisplayValue('new character')
     expect(screen.queryByLabelText('角色 #1 角色卡名称')).not.toBeInTheDocument()
     expect(await client.listCharacterCards()).toEqual([])

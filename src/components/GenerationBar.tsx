@@ -50,7 +50,7 @@ function CostDetails({
   const insufficient = account && !account.stale && costEstimate && account.anlasBalance < costEstimate.totalAnlas
   return (
     <StudioDialog className="pricing-dialog" id="price-title" title="费用明细" onClose={onClose}>
-      <div className="dialog-scroll">
+      <div className="dialog-scroll" role="region" aria-label="费用明细正文" tabIndex={0}>
         <div className="price-spec">
           <strong>{modelDisplayName(eff.effectiveModel)}</strong>
           <span>{batchCount} 次 × 每次 {recipe.nSamples} 张，共 {batchCount * recipe.nSamples} 张</span>
@@ -154,7 +154,7 @@ export function GenerationBar(props: GenerationBarProps) {
           </select>
         </label>
         <span className="total-images">共 {batchCount * recipe.nSamples} 张</span>
-        <button type="button" className="outline xy-trigger" aria-label="XY 变量矩阵" disabled={!!pendingInput} onClick={onOpenXyModal}>
+        <button type="button" className="outline xy-trigger" aria-label="XY 矩阵" disabled={!!pendingInput} onClick={onOpenXyModal}>
           <Grid2X2 /> XY <span>矩阵</span>
         </button>
         <button type="button" className="primary generate-trigger" aria-describedby="quote-reason"

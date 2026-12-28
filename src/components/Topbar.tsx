@@ -29,8 +29,7 @@ function Battery({ usage }: { usage?: UsageBatteryState }) {
   const value = batteryValue(usage)
   const percent = usage?.available === false ? 0 : Math.min(100, Math.max(0, usage?.percent ?? 0))
   return (
-    <span className="account-battery" id="usage-battery" data-available={usage?.available ?? 'unknown'}
-      aria-label={`V5 免费电量 · ${value}`}>
+    <span className="account-battery" data-available={usage?.available ?? 'unknown'}>
       <svg viewBox="0 0 30 18" fill="none" aria-hidden="true">
         <rect x="1" y="2" width="25" height="14" rx="3.5" stroke="currentColor" strokeWidth="1.7" />
         <path stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" d="M29 7v4" />
@@ -47,7 +46,7 @@ function AccountDetails({ account, onClose }: { account: AccountState | null; on
   const status = opusStatus(account)
   return (
     <StudioDialog id="usage-heading" title="账户用量" className="usage-dialog" onClose={onClose}>
-      <div className="dialog-scroll">
+      <div className="dialog-scroll" role="region" aria-label="账户用量详情" tabIndex={0}>
         <p className={status ? 'usage-warning' : 'usage-valid'}>
           {status ? `${status}，暂不计入 Opus 减免。` : 'Opus 权益有效。'}
           {account?.stale && '下方仅为上次查询结果。'}
@@ -116,7 +115,7 @@ export function Topbar({
       </nav>
       <label className="import-trigger-btn" title="从 PNG、WebP 或 Vibe 文件导入配方">
         <FileUp /> <span>导入配方</span>
-        <input type="file" aria-label="导入图片 / Vibe 逆向解析"
+        <input type="file" aria-label="导入配方（图片 / Vibe）"
           accept={`${VIBE_FILES},.webp,image/webp`} onChange={handleFileChange} />
       </label>
       <div className="account-cluster">
@@ -124,10 +123,10 @@ export function Topbar({
           {subscription && <b>{subscription}</b>}
           <span><i />{status}</span>
         </span>
-        <button type="button" className="account-usage" aria-haspopup="dialog" aria-label="查看账户用量"
-          aria-describedby="usage-status usage-balance usage-battery"
+        <button type="button" className="account-usage" aria-haspopup="dialog" title="查看账户用量"
+          aria-describedby="usage-status"
           aria-expanded={details} data-stale={!!account?.stale} onClick={() => setDetails(true)}>
-          <span className="account-balance" id="usage-balance" title={breakdown}>
+          <span className="account-balance" title={breakdown}>
             <Coins />
             <span>
               <span className="meter-label">付费点数</span>
@@ -145,7 +144,7 @@ export function Topbar({
         )}
       </div>
       <div className="topbar-actions">
-        <button type="button" className="guardrail" role="switch" aria-label="Anlas Guardrail"
+        <button type="button" className="guardrail" role="switch" aria-label={guarded ? '扣费保护' : '扣费保护已关'}
           aria-checked={guarded} disabled={busy} onClick={onToggleGuardrail}
           title={guarded ? '付费前需要确认' : '支出保护已关闭，付费操作将直接提交'}>
           {guarded ? <ShieldCheck /> : <ShieldOff />}

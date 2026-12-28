@@ -165,19 +165,17 @@ export function LeftInspector({
               <span>算力</span>
               <button
                 type="button"
-                aria-label="Medium (14步极速)"
                 aria-pressed={eff.requestedMedium}
                 onClick={() => selectEffort('medium')}
               >
-                Medium · 14 步
+                Medium (14步极速)
               </button>
               <button
                 type="button"
-                aria-label="High (标准高精)"
                 aria-pressed={!eff.requestedMedium}
                 onClick={() => selectEffort('high')}
               >
-                High · 高精
+                High (标准高精)
               </button>
             </div>
             {eff.promotedToHigh && (

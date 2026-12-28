@@ -77,7 +77,8 @@ export function BaseImageBar({ base, width, height }: Props) {
 
   return (
     <div className="current-base" role="region" aria-label="当前重绘底图">
-      <button type="button" ref={preview} className="base-thumbnail" aria-label="查看当前底图大图"
+      <button type="button" ref={preview} className="base-thumbnail"
+        aria-label={failed ? '当前底图 预览失败' : '当前底图 查看大图'}
         aria-haspopup="dialog" onClick={() => { setActual(false); setOpened(true) }}>
         <span className="base-thumbnail-frame">
           {failed ? <ImageOff /> : <img src={url} alt="Img2Img 底图预览"

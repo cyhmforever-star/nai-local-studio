@@ -230,6 +230,7 @@ dialog::backdrop { background: #050912bf; backdrop-filter: blur(5px); }
 .dialog-interior > footer { border-top: 1px solid var(--border); }
 .dialog-scroll { overflow-y: auto; min-height: 0; overscroll-behavior: contain; display: grid; gap: 18px;
   padding: 18px 22px; grid-template-columns: minmax(0, 1fr); font-variant-numeric: tabular-nums; }
+.dialog-scroll:focus-visible { outline-offset: -3px; }
 .dialog-scroll h3 { font-size: 15px; font-weight: 650; }
 .dialog-scroll section p, .dialog-scroll .price-disclaimer, .dialog-interior > footer p {
   font-size: 13px; line-height: 1.65; color: var(--muted); }

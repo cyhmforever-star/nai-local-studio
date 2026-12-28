@@ -312,7 +312,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     const client = createPreviewIpc()
     const submit = vi.spyOn(client, 'enqueueXySweep')
     render(<App client={client} />)
-    await user.click(await screen.findByRole('button', { name: /XY 变量矩阵/ }))
+    await user.click(await screen.findByRole('button', { name: /XY 矩阵/ }))
     const editor = await screen.findByRole('dialog', { name: /XY 变量对照矩阵/ })
     const scan = within(editor).getByRole('button', { name: /提交 XY 矩阵扫描/ })
     await waitFor(() => expect(scan).toBeEnabled())
@@ -344,7 +344,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     await user.type(screen.getByLabelText('通配符名称'), 'sky_mood')
     fireEvent.change(screen.getByLabelText('通配符候选项'), { target: { value: 'starry_sky\nsunset' } })
     await user.click(screen.getByRole('button', { name: /新建通配符/ }))
-    await user.click(await screen.findByRole('button', { name: '插入 __sky_mood__' }))
+    await user.click(await screen.findByRole('button', { name: '插入通配符 __sky_mood__' }))
 
     const promptBox = screen.getByLabelText('正向提示词 (Base Prompt)') as HTMLTextAreaElement
     expect(promptBox.value).toContain('__sky_mood__')
@@ -370,9 +370,9 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     render(<App client={client} />)
     await user.click(await screen.findByRole('button', { name: '挂载至配方' }))
     await user.click(screen.getByRole('tab', { name: /通配符/ }))
-    await user.click(await screen.findByRole('button', { name: '插入 __sky_mood__' }))
+    await user.click(await screen.findByRole('button', { name: '插入通配符 __sky_mood__' }))
 
-    await user.click(screen.getByRole('button', { name: /XY 变量矩阵/ }))
+    await user.click(screen.getByRole('button', { name: /XY 矩阵/ }))
     const xyDialog = await screen.findByRole('dialog')
 
     const xInput = within(xyDialog).getByLabelText('X 轴取值列表')
@@ -418,7 +418,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
       searchQuery: 'neon_lights', starredOnly: true,
     })))
     expect(within(galleryGrid).getAllByRole('listitem')).toHaveLength(1)
-    await user.click(screen.getByRole('button', { name: /一键回填至工作台/ }))
+    await user.click(screen.getByRole('button', { name: /回填配方至工作台/ }))
     expect(await screen.findByLabelText('正向提示词 (Base Prompt)')).toHaveValue('__sky_mood__, ')
     expect(screen.getByText(/已从归档作品/)).toBeVisible()
   })
@@ -446,7 +446,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
       'reverse-fixture.png',
     )
 
-    const reverseInput = await screen.findByLabelText('导入图片 / Vibe 逆向解析')
+    const reverseInput = await screen.findByLabelText('导入配方（图片 / Vibe）')
     await user.upload(reverseInput, pngFile)
 
     expect(await screen.findByText('已从图片元数据完整还原生成配方')).toBeVisible()
@@ -842,7 +842,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(actual.img2img?.imageBase64).toBeTruthy()
     expect(actual.preciseReferences[0].imageBase64).toBeTruthy()
     expect(actual.vibes[0].imageBase64).toBeTruthy()
-    await user.click(screen.getByRole('button', { name: /XY 变量矩阵/ }))
+    await user.click(screen.getByRole('button', { name: /XY 矩阵/ }))
     await waitFor(() => expect(xy).toHaveBeenCalled())
     expect(xy.mock.calls.at(-1)![0].recipe).toMatchObject({ prompt: '', img2img: { imageBase64: '' }, vibes: [] })
     expect(quotes).not.toHaveBeenCalled()
@@ -947,7 +947,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
       expect(client.saveArchivedVibePng).toHaveBeenCalledWith(entry.id)
       expect(await screen.findByText('已保存 PNG 副本')).toBeVisible()
       expect(client.getArchivedRecipe).not.toHaveBeenCalled()
-      await user.click(screen.getByRole('button', { name: '一键回填至工作台' }))
+      await user.click(screen.getByRole('button', { name: '回填配方至工作台' }))
       expect(client.getArchivedRecipe).toHaveBeenCalledWith(entry.id)
       expect(await screen.findByLabelText('正向提示词 (Base Prompt)')).toHaveValue('tag_17')
     } finally {
@@ -1043,7 +1043,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
     expect(screen.getByText('2 / 32 角色')).toBeVisible()
 
     // 3. Disable guardrail for direct enqueue test and verify Running status is not clobbered back to Pending
-    await user.click(screen.getByRole('switch', { name: 'Anlas Guardrail' }))
+    await user.click(screen.getByRole('switch', { name: '扣费保护' }))
     const generate = screen.getByRole('button', { name: /生成 \/ 加入队列/ })
     await waitFor(() => expect(generate).toBeEnabled())
     await user.click(generate)
@@ -1091,7 +1091,7 @@ describe('M3 Studio Workbench, 2D Stage, Guardrail & Gallery Workflows', () => {
         seed: 5566,
       }),
     })
-    await user.upload(screen.getByLabelText('导入图片 / Vibe 逆向解析'), importedPng)
+    await user.upload(screen.getByLabelText('导入配方（图片 / Vibe）'), importedPng)
     await user.type(screen.getByLabelText('词条名称'), '光效')
     await user.type(screen.getByLabelText('词条内容'), 'backlighting')
     await user.click(screen.getByRole('button', { name: /新建词条/ }))

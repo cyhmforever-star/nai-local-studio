@@ -64,7 +64,7 @@ describe('Image read order', () => {
     vi.spyOn(client, 'reverseImportImage').mockResolvedValue({ recipe, source: 'fixture', warnings: [] })
     upload(base, 'old')
     upload(references, 'oldRef')
-    upload('导入图片 / Vibe 逆向解析', 'import.png')
+    upload('导入配方（图片 / Vibe）', 'import.png')
     await finish('old')
     await finish('oldRef')
     expect(screen.getByLabelText(base)).toBeInTheDocument()
@@ -103,7 +103,7 @@ describe('Image read order', () => {
       vi.spyOn(client, 'importVibeFile').mockResolvedValue([vibe])
       upload(base, 'base')
       upload(references, 'ref')
-      upload('导入图片 / Vibe 逆向解析', filename)
+      upload('导入配方（图片 / Vibe）', filename)
       await finish(filename)
       await finish('base')
       await finish('ref')
@@ -174,7 +174,7 @@ describe('Image read order', () => {
     const { client, finish } = await workbench()
     const submit = screen.getByRole('button', { name: '生成 / 加入队列' })
     const enqueue = vi.spyOn(client, 'enqueueGeneration').mockResolvedValue([])
-    const xy = screen.getByRole('button', { name: 'XY 变量矩阵' })
+    const xy = screen.getByRole('button', { name: 'XY 矩阵' })
     upload(base, 'a')
     expect(submit).toBeDisabled()
     expect(xy).toBeDisabled()
@@ -210,7 +210,7 @@ describe('Image read order', () => {
     await finish('b', outcome === 'cancel' ? 'load' : outcome)
     expect(screen.getByAltText('Img2Img 底图预览')).toHaveAttribute('src', imageUrl('a'))
     await waitFor(() => expect(submit).toBeEnabled())
-    expect(screen.getByRole('button', { name: 'XY 变量矩阵' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'XY 矩阵' })).toBeEnabled()
   })
 
   it('allows import toggles to restore the original base only until the next deliberate source edit', async () => {
@@ -219,7 +219,7 @@ describe('Image read order', () => {
     vi.spyOn(client, 'reverseImportImage').mockResolvedValue({ recipe, source: 'fixture', warnings: [] })
     upload(base, 'a')
     await finish('a')
-    upload('导入图片 / Vibe 逆向解析', 'import.png')
+    upload('导入配方（图片 / Vibe）', 'import.png')
     await finish('import.png')
     const settings = screen.getByLabelText('模型与采样')
     const thumb = () => screen.queryByAltText('Img2Img 底图预览')
@@ -244,7 +244,7 @@ describe('Image read order', () => {
 
   it('waits for all selected references and Vibe preparations before enabling either submission', async () => {
     const { finish } = await workbench()
-    const xy = screen.getByRole('button', { name: 'XY 变量矩阵' })
+    const xy = screen.getByRole('button', { name: 'XY 矩阵' })
     const submit = screen.getByRole('button', { name: '生成 / 加入队列' })
     await waitFor(() => expect(submit).toBeEnabled())
     upload(references, 'one')

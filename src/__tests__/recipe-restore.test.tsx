@@ -66,7 +66,7 @@ describe('Recipe restoration and local edits', () => {
     expect(snapshot).toHaveTextContent('blue coat')
     expect(snapshot).toHaveTextContent('反向：ribbon')
     expect(within(snapshot).queryByRole('button')).not.toBeInTheDocument()
-    fireEvent.click(inspector.getByRole('button', { name: '一键回填至工作台' }))
+    fireEvent.click(inspector.getByRole('button', { name: '回填配方至工作台' }))
     expect(await screen.findByLabelText('角色 #1 当前穿搭')).toHaveTextContent('blue coat')
     expect(screen.getByLabelText('角色 #1 正向提示词')).toHaveValue('silver hair')
   })

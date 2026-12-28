@@ -156,7 +156,7 @@ export function GalleryInspector({
 
       <div className="gallery-inspector-actions">
         <button type="button" className="primary" disabled={disabled || exporting} onClick={onRestore}
-          aria-label="一键回填至工作台" title="用作品的完整配方替换当前工作台参数">
+          aria-label="回填配方至工作台" title="用作品的完整配方替换当前工作台参数">
           <RotateCcw /> 回填配方
         </button>
         {onUseBase && (

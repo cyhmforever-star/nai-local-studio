@@ -301,14 +301,14 @@ export function GalleryView({
                   <article key={item.id} data-image-id={item.id} role="listitem" className="gallery-card"
                     onClick={() => view(index)}>
                     <button type="button" tabIndex={active ? 0 : -1} className="gallery-tile"
-                      disabled={disabled} aria-label={`查看作品 Seed ${item.seed}`} aria-pressed={active}
+                      disabled={disabled} aria-pressed={active} title="查看作品"
                       onDoubleClick={() => view(index, true)} onKeyDown={(event) => tileKey(event, index)}>
                       <span className="gallery-card-thumb">
-                        {src ? <img src={src} alt="" /> : <span className="gallery-thumb-fallback">PNG</span>}
+                        {src ? <img src={src} alt="" /> : <span className="gallery-thumb-fallback" aria-hidden="true">PNG</span>}
                         {xy && <span className="gallery-xy"><Grid /> XY 对比矩阵</span>}
                       </span>
                       <span className="gallery-card-caption">
-                        <strong>{modelDisplayName(item.model)}</strong>
+                        <strong>{modelDisplayName(item.model)}</strong>{' '}
                         <span className="mono-token">Seed {item.seed}</span>
                       </span>
                     </button>

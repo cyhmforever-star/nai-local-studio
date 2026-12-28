@@ -70,7 +70,7 @@ describe('Visible and reversible Img2Img source', () => {
     await waitFor(() => expect(thumbnail()).toHaveAttribute('src', data('wide')))
     expect(bar()).toHaveTextContent('重绘幅度 0.45')
     expect(bar()).toHaveTextContent('附加噪声 0.15')
-    fireEvent.click(button('查看当前底图大图'))
+    fireEvent.click(button('当前底图 查看大图'))
     const viewer = within(screen.getByRole('dialog', { name: '当前底图' }))
     expect(viewer.getByRole('img')).toHaveAttribute('src', data('wide'))
     fireEvent.click(viewer.getByRole('button', { name: '实际尺寸' }))

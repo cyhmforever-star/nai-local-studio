@@ -125,7 +125,7 @@ function RemovalDialog({
   return (
     <StudioDialog className="queue-confirm" id="queue-removal-title"
       title={position ? `移除任务 #${position}` : '清理全部已结束的任务'} onClose={onCancel}>
-      <div className="dialog-scroll">
+      <div className="dialog-scroll" role="region" aria-label="任务移除详情" tabIndex={0}>
         {position ? (
           <p className="queue-confirm-prompt">{STATUS[rows[0].status].label} · {promptExcerpt(rows[0])}</p>
         ) : (

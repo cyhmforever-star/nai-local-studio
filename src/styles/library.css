@@ -11,6 +11,10 @@
   font-variant-numeric: tabular-nums;
 }
 .library-panel .sub-tabs {
+  position: sticky;
+  z-index: 3;
+  top: var(--parameter-nav-height);
+  box-shadow: 0 0 0 5px var(--surface);
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
@@ -19,6 +23,8 @@
   background: var(--input);
   border: 1px solid var(--border);
 }
+/* Leave room for two rows of category buttons when tabbing up the list. */
+.library-panel .library-tab-body :is(input, textarea, select, button) { scroll-margin-block-start: 90px; }
 .library-panel .sub-tabs button {
   min-height: 34px;
   border: 1px solid transparent;
