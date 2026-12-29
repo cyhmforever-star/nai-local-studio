@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import type { StudioError, TextPreset } from '../types/domain'
 import { errorMessage, type StudioIpc } from './ipc'
-import { presetLabels, type ReferenceBinding } from './library'
+import { presetLabels, withSavedItem, type ReferenceBinding } from './library'
 
 export const libraryTabs = ['artist', 'prompt', 'cards', 'outfit', 'snippets', 'wildcards'] as const
 export type LibraryTab = typeof libraryTabs[number]
 
 // The gallery unmounts the inspector. Keep its unsaved text in this session,
 // separate from persisted rows and the live recipe's reference data.
-function useInlineEditor<T extends Record<string, string>>(empty: T) {
+function useInlineEditor<T extends Record<string, string>>(empty: T, clearError: () => void) {
   const [initial, setInitial] = useState(empty)
   const [draft, setDraft] = useState(empty)
   const [expanded, setExpanded] = useState<boolean | null>(null)
@@ -19,6 +19,7 @@ function useInlineEditor<T extends Record<string, string>>(empty: T) {
     setExpanded(next.id ? true : null)
   }
   function patch(changes: Partial<T>) {
+    clearError()
     setDraft((current) => ({ ...current, ...changes }))
     setExpanded(true)
   }
@@ -97,12 +98,13 @@ function useCollection<T extends { id: string; name: string }>(
     }
   }
 
-  function save(item: T) {
+  function save(item: T, afterSave?: (saved: T) => void) {
     return write(async () => {
       const saved = await upsert(item)
       pendingRead.current?.add(saved.id)
-      setItems((current) => [...current.filter((row) => row.id !== saved.id), saved])
+      setItems((current) => withSavedItem(current, saved))
       onSaved(saved)
+      afterSave?.(saved)
     })
   }
 
@@ -123,13 +125,20 @@ function useCollection<T extends { id: string; name: string }>(
 }
 
 export function useLibrary(client: StudioIpc, onSnippetRemoved: (id: string) => void) {
-  const [tab, setTab] = useState<LibraryTab>('snippets')
-  const [query, setQuery] = useState('')
-  const snippetEditor = useInlineEditor({ id: '', name: '', text: '' })
-  const cardEditor = useInlineEditor({ id: '', name: '', prompt: '', uc: '', binding: 'current' as ReferenceBinding })
+  const [view, setView] = useState<{ tab: LibraryTab; query: string; saved?: { id: string } }>({
+    tab: 'snippets', query: '',
+  })
+  const { tab, query, saved } = view
+  const setTab = (tab: LibraryTab) => setView({ tab, query: '' })
+  const setQuery = (query: string) => setView(prev => ({ tab: prev.tab, query }))
+  function revealSaved({ id }: { id: string }) {
+    // A late write must not take over a different tab or search.
+    setView(current => current === view ? { ...view, saved: { id } } : current)
+  }
+  const [snippetRequest, requestSnippet] = useState<string | null>(null)
   const [cardCapture, setCardCapture] = useState<{ index: number; name: string; bindRefs: boolean } | null>(null)
-  const wildcardEditor = useInlineEditor({ id: '', name: '', entriesText: '' })
   const [draft, setDraft] = useState<TextPreset | null>(null)
+  const [fromList, setFromList] = useState(false)
   const [notice, setNotice] = useState('')
   useEffect(() => {
     if (!notice) return
@@ -146,14 +155,22 @@ export function useLibrary(client: StudioIpc, onSnippetRemoved: (id: string) => 
   const presets = useCollection(client.listTextPresets, client.upsertTextPreset, client.deleteTextPreset,
     (p) => setNotice(`已保存${presetLabels[p.kind]}：${p.name}`))
 
-  function editPreset(preset: TextPreset | null) {
+  const snippetEditor = useInlineEditor({ id: '', name: '', text: '' }, snippets.clearError)
+  const cardEditor = useInlineEditor({
+    id: '', name: '', prompt: '', uc: '', binding: 'current' as ReferenceBinding,
+  }, cards.clearError)
+  const wildcardEditor = useInlineEditor({ id: '', name: '', entriesText: '' }, wildcards.clearError)
+
+  function editPreset(preset: TextPreset | null, inList = false) {
     presets.clearError()
+    setFromList(inList)
     setDraft(preset)
   }
 
   return {
     snippets, cards, wildcards, presets, draft, editPreset, notice, notify: setNotice,
-    tab, setTab, query, setQuery, snippetEditor, cardEditor, wildcardEditor, cardCapture, setCardCapture,
+    tab, setTab, query, setQuery, saved, revealSaved, fromList, snippetRequest, requestSnippet,
+    snippetEditor, cardEditor, wildcardEditor, cardCapture, setCardCapture,
   }
 }
 

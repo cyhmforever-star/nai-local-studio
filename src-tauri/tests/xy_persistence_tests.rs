@@ -166,8 +166,13 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     fs::create_dir(&archive).unwrap();
     let mut spec = spec();
     spec.recipe.use_coords = true;
+    spec.recipe.prompt_group = Some(nai_studio::domain::LibrarySource {
+        id: "fake-private-group-id".into(),
+        name: "fake-private-group-name".into(),
+    });
     spec.recipe.characters = vec![CharacterPrompt {
         prompt: "artist at desk".into(),
+        source_card: None,
         outfit: None,
         uc: "standing".into(),
         position: Some(CharacterPosition { x: 0.15, y: 0.85 }),
@@ -177,6 +182,10 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     let dressed = CharacterPrompt {
         prompt: "silver hair, ".into(),
         uc: "helmet".into(),
+        source_card: Some(nai_studio::domain::LibrarySource {
+            id: "fake-private-card-id".into(),
+            name: "fake-private-card-name".into(),
+        }),
         outfit: Some(Outfit {
             name: "fake-private-outfit-name".into(),
             prompt: "blue coat".into(),
@@ -188,6 +197,7 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     portable.push(CharacterPrompt {
         prompt: "silver hair, blue coat".into(),
         uc: "helmet, red scarf".into(),
+        source_card: None,
         outfit: None,
         ..dressed
     });
@@ -284,9 +294,11 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
         (recipe.width, recipe.height)
     );
     assert_eq!(imported.characters, portable);
+    assert!(imported.prompt_group.is_none());
     // The local editable recipe keeps the independent snapshot. Portable text
     // must be immediately reusable without duplicating clothing or its UC.
     assert_eq!(entries[0].recipe.characters, recipe.characters);
+    assert_eq!(entries[0].recipe.prompt_group, recipe.prompt_group);
     assert_eq!(entries[0].resolved.characters, portable);
     assert!(entries[0].tags.contains(&"blue coat".into()));
     for restored in [&entries[0].recipe, &imported] {
@@ -303,6 +315,7 @@ async fn xy_grid_survives_mid_sweep_restart_and_fresh_archive_index() {
     assert!(entries[0].tags.contains(&"xy-grid".into()));
     assert!(entries[0].tags.contains(&"blue coat".into()));
     assert_eq!(entries[0].recipe.characters, portable);
+    assert!(entries[0].recipe.prompt_group.is_none());
     assert_eq!(entries[0].resolved.characters, portable);
     core.delete_archived_image(&first_cell_id, false).unwrap();
     assert_eq!(core.reindex_archive().unwrap(), 1);

@@ -125,6 +125,7 @@ fn character(prompt: &str) -> CharacterPrompt {
         uc: "extra hands".into(),
         enabled: true,
         position: Some(CharacterPosition { x: 0.12, y: 0.91 }),
+        source_card: None,
         outfit: None,
     }
 }
@@ -136,9 +137,17 @@ fn actual_model_random_choices_multiple_characters_and_settings_survive_without_
         model: ModelId::V5FullMedium,
         steps: 14,
         prompt: "||day|night||".into(),
+        prompt_group: Some(crate::domain::LibrarySource {
+            id: "private-group-id".into(),
+            name: "private-group-name".into(),
+        }),
         negative_prompt: "flat color".into(),
         characters: vec![
             CharacterPrompt {
+                source_card: Some(crate::domain::LibrarySource {
+                    id: "private-card-id".into(),
+                    name: "private-card-name".into(),
+                }),
                 outfit: Some(Outfit {
                     name: "private-outfit".into(),
                     prompt: "blue shirt".into(),
@@ -225,6 +234,8 @@ fn actual_model_random_choices_multiple_characters_and_settings_survive_without_
         "thumbnail",
         "encoding",
         "snippetIds",
+        "promptGroup",
+        "sourceCard",
         "sourceId",
         "requestId",
     ] {

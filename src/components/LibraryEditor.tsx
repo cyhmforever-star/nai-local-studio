@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { ChevronDown, PenLine, Plus, Save } from 'lucide-react'
 import type { InlineEditor } from '../lib/useLibrary'
 import { saveOnShortcut } from './LibraryDialog'
@@ -13,16 +13,21 @@ interface LibraryEditorProps<T extends Record<string, string>> {
   startOpen: boolean
   onSubmit: () => Promise<void>
   clearError: () => void
+  error: string
   children: ReactNode
 }
 
 export function LibraryEditor<T extends Record<string, string>>({
-  editor, label, create, update, busy, valid, startOpen, onSubmit, clearError, children,
+  editor, label, create, update, busy, valid, startOpen, onSubmit, clearError, error, children,
 }: LibraryEditorProps<T>) {
   const formId = useId()
   const editing = Boolean(editor.draft.id)
   const open = editor.expanded ?? startOpen
   const canSave = valid && !busy && (!editing || editor.dirty)
+  const issue = useRef<HTMLParagraphElement>(null)
+  useLayoutEffect(() => {
+    if (error && !document.querySelector('dialog[open]')) issue.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [error])
   return (
     <div className="library-editor">
       <button type="button" className="library-editor-toggle" aria-expanded={open} aria-controls={formId}
@@ -35,8 +40,9 @@ export function LibraryEditor<T extends Record<string, string>>({
       <form id={formId} className="compact-form" hidden={!open}
         onFocus={() => editor.setExpanded(true)}
         onSubmit={(e) => { e.preventDefault(); if (canSave) void onSubmit() }}
-        onKeyDown={saveOnShortcut} onChange={clearError}>
+        onKeyDown={saveOnShortcut}>
         {children}
+        {error && <p className="message" role="alert" ref={issue}>{error}</p>}
         <div className="form-actions">
           {editing && (
             <button type="button" className="ghost-btn" disabled={busy}

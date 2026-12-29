@@ -358,7 +358,14 @@ dialog.rt-studio[open] { display: flex; flex-direction: column; }
 .rt-version:only-child .rt-thumb { flex: 1; flex-direction: row; justify-content: flex-start; gap: 8px; }
 .rt-version:only-child .rt-thumb > span { height: 64px; width: 72px; }
 .rt-gallery-actions { font-size: 13px; }
-.rt-gallery-actions .rt-row button { flex: 1; padding-inline: 5px; }
+.rt-gallery-actions .rt-move button { flex: 1; padding-inline: 5px; }
+.rt-gallery-actions .rt-delete { color: var(--danger); min-height: 28px; }
+.rt-gallery-actions .rt-delete svg { width: 15px; height: 15px; }
+.rt-gallery-actions .rt-delete:enabled:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.rt-delete-list { max-height: 30vh; overflow: auto; padding: 0; margin: 0; }
+.rt-delete-list li { display: flex; align-items: center; gap: 8px; padding-block: 4px; font-size: 13px; }
+.rt-delete-list img { width: 44px; height: 44px; object-fit: contain; border-radius: 4px; }
+.rt-delete-list small { white-space: nowrap; font-size: 12px; }
 @media (max-width: 1090px) {
   .rt-top nav button { padding-inline: 10px; }
   .rt-source span { display: none; }

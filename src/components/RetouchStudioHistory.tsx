@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef } from 'react'
-import { FolderInput, FolderOutput, GitBranch, History, Loader2, RefreshCw } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { FolderInput, FolderOutput, GitBranch, History, Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
 import { useArchiveMedia, useVisibleThumbnails } from '../lib/useArchiveMedia'
 import { useRetouchChoices, useRetouchHistory } from '../lib/useRetouchHistory'
 import type { ArchiveEntry } from '../types/domain'
 import type { RetouchVersion } from '../types/retouch'
+import { GalleryDialog } from './GalleryDialogs'
 import { RetouchDiff, RetouchStudioCompare, versionName } from './RetouchStudioCompare'
 import { actionName } from './RetouchStudioTools'
 
@@ -12,7 +13,7 @@ interface Props {
   client: StudioIpc
   source: ArchiveEntry | null
   revision: string
-  onGalleryChange: () => void
+  onGalleryChange: (deleted?: string[]) => void
   onEdit: (image: ArchiveEntry) => void
 }
 
@@ -30,6 +31,48 @@ function stamp(row: RetouchVersion) {
   return new Date(row.image.createdAt * 1000).toLocaleString('zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   })
+}
+
+function DeleteDialog({ versions, thumbnails, preview, busy, onClose, onConfirm }: {
+  versions: RetouchVersion[], thumbnails: Record<string, string>, preview: boolean, busy: boolean,
+  onClose: () => void, onConfirm: () => void
+}) {
+  const inGallery = versions.filter((row) => row.inGallery).length
+  const cancel = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => { cancel.current?.focus({ preventScroll: true }) }, [])
+  return (
+    <GalleryDialog title="删除微调图像？" kind="delete" onClose={onClose}>
+      <div className="gallery-delete-body">
+        <h2><Trash2 />删除微调图像？</h2>
+        <div className="gallery-delete-target">
+          <strong>已选 {versions.length} 张{inGallery > 0 && '，其中 ' + inGallery + ' 张也会从主图库移除'}</strong>
+          <ul className="rt-delete-list">
+            {versions.map((version) => {
+              const { image, inGallery, role } = version
+              return (
+                <li key={image.id}>
+                  {thumbnails[image.id] && <img alt="" src={thumbnails[image.id]} />}
+                  <span>{versionName({ image, version })} {role}</span>
+                  {image.starred && <small className="rt-amber">已收藏</small>}
+                  {inGallery && <small className="rt-mint">主图库</small>}
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+        <p>保留原图和其他版本，包括从所选图像继续微调的结果。</p>
+        <p className="gallery-delete-warning">{preview ? '离线预览只删除本页记录，不影响本地文件。'
+          : '将永久删除所选版本的本地 PNG 和微调记录，无法撤销。'}</p>
+        <footer>
+          <button ref={cancel} type="button" className="outline sm" disabled={busy}
+            data-help="保留图像和勾选状态，返回微调历史。" onClick={onClose}>取消</button>
+          <button type="button" className="outline sm gallery-remove-file" disabled={busy}
+            data-help={preview ? '删除本页所选的模拟图像。' : '永久删除所选微调版本和文件，保留原图和其他版本。'}
+            onClick={onConfirm}>{busy ? '正在删除…' : '确认删除'}</button>
+        </footer>
+      </div>
+    </GalleryDialog>
+  )
 }
 
 export function RetouchStudioHistory({ client, source, revision, onGalleryChange, onEdit }: Props) {
@@ -75,6 +118,7 @@ export function RetouchStudioHistory({ client, source, revision, onGalleryChange
           </button>
         </header>
         {error && <p className="rt-history-note danger-text" role="alert">{error}</p>}
+        {history.cleanupWarning && <p className="rt-history-note rt-amber" role="alert">{history.cleanupWarning}</p>}
         {missing && <p className="rt-history-note rt-amber">原图已移走或无法读取，仍可比较和继续修改已有版本。</p>}
         <div ref={list} className="rt-scroll rt-history-list" role="region" aria-label="微调版本列表" tabIndex={0}>
           {right && <RetouchDiff left={left} right={{ image: right.image, version: right }} inspections={inspections} />}
@@ -122,9 +166,19 @@ export function RetouchStudioHistory({ client, source, revision, onGalleryChange
         </div>
         <footer className="rt-gallery-actions">
           {history.notice && <p className="rt-mint" role="status">{history.notice}</p>}
-          {right && <strong>{checked.length ? '已勾选 ' + checked.length + ' 张' : '操作当前版本 · 可勾选多张'}</strong>}
-          <p className="muted-caption">仅改变展示位置。保留的版本仍占用本机磁盘。</p>
-          <div className="rt-row">
+          {right && (
+            <div className="rt-row">
+              <strong>{checked.length ? '已勾选 ' + checked.length + ' 张' : '操作当前版本 · 可勾选多张'}</strong>
+              <button type="button" className="text-button rt-delete" onClick={history.requestDelete}
+                disabled={disabled || history.includesSource}
+                data-help="核对要删除的微调图像。确认后永久删除所选版本的文件和记录。">
+                <Trash2 />删除图像
+              </button>
+            </div>
+          )}
+          {history.includesSource ? <p className="rt-amber">包含当前修改起点。请关闭工作台，再从图库打开微调历史删除。</p>
+            : <p className="muted-caption">移回历史或加入主图库都会保留本地文件。</p>}
+          <div className="rt-row rt-move">
             <button type="button" className="outline sm" disabled={disabled || !history.remove.length}
               data-help="从主图库隐藏选中的微调版本，保留文件、来源和收藏状态。"
               onClick={() => history.move(false, onGalleryChange)}><FolderOutput />移回微调历史</button>
@@ -134,6 +188,9 @@ export function RetouchStudioHistory({ client, source, revision, onGalleryChange
           </div>
         </footer>
       </aside>
+      {history.deletion && <DeleteDialog versions={history.deletion} thumbnails={thumbnails}
+        preview={client.preview} busy={history.busy} onClose={history.cancelDelete}
+        onConfirm={() => history.confirmDelete(onGalleryChange)} />}
     </div>
   )
 }

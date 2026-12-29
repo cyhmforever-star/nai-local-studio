@@ -562,3 +562,11 @@ pub async fn set_retouch_gallery(
 ) -> Result<(), StudioError> {
     blocking(core, move |core| core.set_retouch_gallery(&ids, in_gallery)).await
 }
+
+#[tauri::command(async)]
+pub async fn delete_retouch_versions(
+    core: State<'_, StudioCore>,
+    ids: Vec<String>,
+) -> Result<Option<String>, StudioError> {
+    blocking(core, move |core| core.delete_retouch_versions(&ids)).await
+}

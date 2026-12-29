@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowRight, Expand, Maximize, Trash2, X } from 'lucide-react
 import type { ArchiveEntry } from '../types/domain'
 import type { Inspection } from '../lib/useArchiveMedia'
 
-function GalleryDialog({ title, kind, onClose, onStep, children }: {
+export function GalleryDialog({ title, kind, onClose, onStep, children }: {
   title: string
   kind: 'viewer' | 'delete'
   onClose: () => void

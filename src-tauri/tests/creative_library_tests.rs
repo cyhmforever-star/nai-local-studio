@@ -1,12 +1,14 @@
 use nai_studio::{
     db::StudioDb,
     domain::{
-        CharacterCard, CharacterPosition, CharacterPrompt, EffortMode, GenerationRecipe, ModelId,
-        Outfit, PreciseRefType, PreciseReference, QualityTags, Snippet, TextPreset, TextPresetKind,
-        Wildcard,
+        CharacterCard, CharacterPosition, CharacterPrompt, EffortMode, GenerationRecipe,
+        LibrarySource, ModelId, Outfit, PreciseRefType, PreciseReference, QualityTags, Snippet,
+        TextPreset, TextPresetKind, Wildcard,
     },
     gateway::FakeNovelAiGateway,
-    library::{apply_snippets_and_wildcards, upsert_snippet, upsert_wildcard},
+    library::{
+        apply_character_card, apply_snippets_and_wildcards, upsert_snippet, upsert_wildcard,
+    },
     metadata::{embed_png_text_chunks, reverse_import_from_bytes},
     protocol::compile_generation_request,
     vault::MemoryCredentialVault,
@@ -191,6 +193,7 @@ fn upgrade_from_v3_preserves_snippet_ids_old_cards_wildcards_and_reservations() 
             std::slice::from_ref(&snippet)
         );
         let cards = core.list_character_cards().unwrap();
+        assert_eq!(cards[0].character.source_card, None);
         assert_eq!(cards[0].character.outfit, None);
         assert_eq!(cards[0].character.position, None);
         assert_eq!(cards[0].character.prompt, "blue eyes");
@@ -244,6 +247,47 @@ fn mounted_snippets_keep_recipe_order_through_request_assembly() {
 }
 
 #[test]
+fn character_source_is_local_to_each_recipe_copy_and_survives_card_deletion() {
+    let core = studio(StudioDb::in_memory().unwrap(), &Arc::default());
+    let card = core
+        .upsert_character_card(CharacterCard {
+            id: String::new(),
+            name: "旅人".into(),
+            character: serde_json::from_value(serde_json::json!({
+                "prompt": "green eyes", "uc": "", "position": null, "enabled": true
+            }))
+            .unwrap(),
+            precise_references: vec![],
+            vibes: vec![],
+        })
+        .unwrap();
+    let mut recipe = GenerationRecipe::default();
+    apply_character_card(&mut recipe, &card);
+    apply_character_card(&mut recipe, &card);
+    recipe.characters[0].prompt = "blue eyes".into();
+    core.delete_character_card(&card.id).unwrap();
+    let json = serde_json::to_value(&recipe).unwrap();
+    let expected = serde_json::json!({ "id": card.id, "name": card.name });
+    assert_eq!(json["characters"][0]["sourceCard"], expected);
+    assert_eq!(json["characters"][1]["sourceCard"], expected);
+    assert_eq!(json["characters"][1]["prompt"], "green eyes");
+    assert_eq!(
+        serde_json::from_value::<GenerationRecipe>(json).unwrap(),
+        recipe
+    );
+    let copy = core
+        .upsert_character_card(CharacterCard {
+            id: String::new(),
+            name: "旅人副本".into(),
+            character: recipe.characters[0].clone(),
+            ..card
+        })
+        .unwrap();
+    assert!(copy.character.source_card.is_none());
+    assert_eq!(core.list_character_cards().unwrap(), vec![copy]);
+}
+
+#[test]
 fn wardrobe_is_a_per_character_snapshot_and_composes_once_before_wire_encoding() {
     let db = StudioDb::in_memory().unwrap();
     upsert_wildcard(
@@ -260,6 +304,10 @@ fn wardrobe_is_a_per_character_snapshot_and_composes_once_before_wire_encoding()
         uc: "helmet".into(),
         position: Some(CharacterPosition { x: 0.3, y: 0.5 }),
         enabled: true,
+        source_card: Some(LibrarySource {
+            id: "private-card-id".into(),
+            name: "private-card-name".into(),
+        }),
         outfit: Some(Outfit {
             name: "未发往服务的搭配名".into(),
             prompt: "__coat__, ||socks|boots||".into(),
@@ -268,6 +316,7 @@ fn wardrobe_is_a_per_character_snapshot_and_composes_once_before_wire_encoding()
     };
     let second = CharacterPrompt {
         prompt: "green eyes".into(),
+        source_card: None,
         outfit: None,
         uc: "mask".into(),
         position: None,
@@ -281,6 +330,10 @@ fn wardrobe_is_a_per_character_snapshot_and_composes_once_before_wire_encoding()
         let recipe = GenerationRecipe {
             model,
             effort,
+            prompt_group: Some(LibrarySource {
+                id: "private-group-id".into(),
+                name: "private-group-name".into(),
+            }),
             characters: vec![first.clone(), second.clone()],
             ..Default::default()
         };
@@ -301,10 +354,15 @@ fn wardrobe_is_a_per_character_snapshot_and_composes_once_before_wire_encoding()
             }
         );
         assert_eq!(chars[0].position, first.position);
+        assert!(chars[0].source_card.is_none());
         assert!(chars[0].outfit.is_none());
         assert_eq!(chars[1].prompt, "green eyes");
         let wire = compiled.request.to_string();
         assert!(wire.contains("blue coat"));
+        assert!(!wire.contains("private-card-"));
+        assert!(!wire.contains("private-group-"));
+        assert!(!wire.contains("promptGroup"));
+        assert!(!wire.contains("sourceCard"));
         assert!(!wire.contains("未发往服务的搭配名"));
         assert!(!wire.contains("__coat__"));
         let png = embed_png_text_chunks(
@@ -346,6 +404,7 @@ fn medium_with_outfit(negative: &str) -> GenerationRecipe {
             uc: String::new(),
             position: None,
             enabled: true,
+            source_card: None,
             outfit: Some(Outfit {
                 name: "local wardrobe name".into(),
                 prompt: "coat".into(),
@@ -479,6 +538,7 @@ fn cards_remain_dressed_after_a_wardrobe_edit_or_delete() {
                 uc: String::new(),
                 position: None,
                 enabled: true,
+                source_card: None,
                 outfit: Some(outfit.clone()),
             },
         })

@@ -1,10 +1,12 @@
-import { useMemo, type KeyboardEvent } from 'react'
-import { Bookmark, ChevronDown, Keyboard, ListOrdered, Palette, PenLine, Save, X } from 'lucide-react'
+import type { KeyboardEvent } from 'react'
+import { ChevronDown, Keyboard, ListOrdered, Palette, PenLine, Save } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
 import { newPreset } from '../lib/library'
 import type { Library } from '../lib/useLibrary'
 import { computeEffectiveState } from '../lib/recipe'
 import type { GenerationRecipe } from '../types/domain'
+import { useCharacterRows } from '../lib/useCharacterRows'
+import { ActiveRecipe } from './ActiveRecipe'
 import { CharacterStage } from './CharacterStage'
 import { PromptEditor } from './PromptEditor'
 import { QueuePanel, type QueueView } from './QueuePanel'
@@ -47,12 +49,7 @@ export function RightInspector({
   onRefreshAccount,
 }: RightInspectorProps) {
   const eff = computeEffectiveState(recipe)
-  // The worker walks the recipe in order. XY can repeat an ID, and an old
-  // archive can refer to deleted snippets that must still be detachable.
-  const snippetsById = useMemo(() => new Map(library.snippets.items.map((s) => [s.id, s])), [library.snippets.items])
-  const activeSnippets = recipe.snippetIds
-    .map((id, index) => ({ id, index, snippet: snippetsById.get(id) }))
-    .filter(({ snippet }) => snippet || library.snippets.status === 'ready')
+  const rows = useCharacterRows(recipe, library, onChangeRecipe)
   const queueCount = queue.activeCount === null ? (queue.status === 'failed' ? '读取失败' : '…')
     : queue.activeCount > 0 ? `${queue.activeCount}/${queue.rows.length}` : queue.rows.length
 
@@ -107,25 +104,7 @@ export function RightInspector({
         aria-labelledby="studio-prompts-tab" hidden={tab !== 'prompts'}>
         {tab === 'prompts' && <>
           <section className="panel-section base-prompts">
-            {activeSnippets.length > 0 && (
-              <div className="mounted-snippets-bar" role="group" aria-label="已挂载词条">
-                <span className="mounted-label"><Bookmark /> 已挂载词条</span>
-                {activeSnippets.map(({ id, index, snippet }) => (
-                  <button
-                    key={`${index}:${id}`}
-                    type="button"
-                    className={snippet ? 'chip-btn active' : 'chip-btn danger-chip'}
-                    title={snippet ? `点击卸载：${snippet.text}` : '素材库中没有此词条，请卸载后再生成'}
-                    onClick={() => onChangeRecipe((prev) => ({
-                      ...prev,
-                      snippetIds: prev.snippetIds.filter((_, i) => i !== index),
-                    }))}
-                  >
-                    {snippet?.name ?? `缺失词条 #${index + 1} · 卸载`} <X />
-                  </button>
-                ))}
-              </div>
-            )}
+            <ActiveRecipe recipe={recipe} library={library} rows={rows} onChangeRecipe={onChangeRecipe} />
 
             <PromptEditor
               id="base-positive-prompt"
@@ -138,7 +117,7 @@ export function RightInspector({
               furryMode={recipe.furryMode}
               tokenBudget={eff.tokenBudget}
               client={client}
-              onChange={(val) => onChangeRecipe((prev) => ({ ...prev, prompt: val }))}
+              onChange={(val) => onChangeRecipe((prev) => ({ ...prev, prompt: val, promptGroup: undefined }))}
               onRegisterInserter={onRegisterInserter}
               actions={(readSelection) => (
                 <div className="prompt-save-actions">
@@ -166,7 +145,7 @@ export function RightInspector({
               model={recipe.model}
               furryMode={recipe.furryMode}
               client={client}
-              onChange={(val) => onChangeRecipe((prev) => ({ ...prev, negativePrompt: val }))}
+              onChange={(val) => onChangeRecipe((prev) => ({ ...prev, negativePrompt: val, promptGroup: undefined }))}
               onRegisterInserter={onRegisterInserter}
             />
             <details className="prompt-help">
@@ -187,6 +166,7 @@ export function RightInspector({
           </section>
 
           <CharacterStage
+            rows={rows}
             recipe={recipe}
             client={client}
             onChangeRecipe={onChangeRecipe}

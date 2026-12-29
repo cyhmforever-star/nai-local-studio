@@ -50,7 +50,7 @@ export function PresetList({ kind, library, items, recipe, onApply, onDelete }: 
 
   return (
     <div className="library-tab-body">
-      <button type="button" className="outline sm" disabled={busy} onClick={() => library.editPreset(newPreset(kind))}>
+      <button type="button" className="outline sm" disabled={busy} onClick={() => library.editPreset(newPreset(kind), true)}>
         <Plus /> 新建{label}
       </button>
       {kind === 'outfit' && (recipe.characters.length === 0 ? (
@@ -72,9 +72,11 @@ export function PresetList({ kind, library, items, recipe, onApply, onDelete }: 
       ) : (
         <ul className="library-list">
           {items.map((p) => (
-            <LibraryItem key={p.id} type={label} name={p.name} busy={busy}
+            <LibraryItem key={p.id} rowId={p.id} type={label} name={p.name} busy={busy}
+              selected={kind === 'prompt' && recipe.promptGroup?.id === p.id}
+              badges={kind === 'prompt' && recipe.promptGroup?.id === p.id && <span className="status-tag mint">已载入</span>}
               lines={[p.prompt, p.negativePrompt && `反向 · ${p.negativePrompt}`].filter(Boolean)}
-              onEdit={() => library.editPreset(p)} onDelete={() => onDelete(p)}>
+              onEdit={() => library.editPreset(p, true)} onDelete={() => onDelete(p)}>
               <button type="button" className="chip-btn active" aria-label={`${action} ${p.name}`}
                 disabled={busy || (kind === 'outfit' && targetIndex < 0)} onClick={() => apply(p)}>
                 {action}

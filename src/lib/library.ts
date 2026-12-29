@@ -5,6 +5,14 @@ export type ReferenceBinding = 'keep' | 'current' | 'none'
 
 export const presetLabels = { artist: '画师串', prompt: '提示词组', outfit: '穿搭' } as const
 
+/** Updating or renaming a row keeps its position within this library session. */
+export function withSavedItem<T extends { id: string }>(items: readonly T[], saved: T): T[] {
+  const index = items.findIndex(item => item.id === saved.id)
+  const next = items.slice()
+  next[index < 0 ? next.length : index] = saved
+  return next
+}
+
 export function newPreset(kind: TextPreset['kind'], prompt = '', negativePrompt = ''): TextPreset {
   return { id: '', kind, name: '', prompt, negativePrompt }
 }
@@ -29,13 +37,21 @@ export function applyTextPreset(
   preset: TextPreset,
   target?: number,
 ): GenerationRecipe {
-  if (preset.kind === 'artist') return { ...recipe, prompt: appendPrompt(recipe.prompt, preset.prompt) }
-  if (preset.kind === 'prompt') return { ...recipe, prompt: preset.prompt, negativePrompt: preset.negativePrompt }
+  if (preset.kind === 'artist') return { ...recipe, prompt: appendPrompt(recipe.prompt, preset.prompt), promptGroup: undefined }
+  if (preset.kind === 'prompt') return {
+    ...recipe, prompt: preset.prompt, negativePrompt: preset.negativePrompt,
+    promptGroup: { id: preset.id, name: preset.name },
+  }
   if (target === undefined || !recipe.characters[target]) return recipe
   return {
     ...recipe,
     characters: recipe.characters.map((c, index) => index === target ? { ...c, outfit: outfitSnapshot(preset) } : c),
   }
+}
+
+/** Only an instantiated character in an editable recipe has card provenance. */
+export function withoutCardSource({ sourceCard: _, ...character }: CharacterPrompt): CharacterPrompt {
+  return character
 }
 
 /** A card owns a snapshot; editing text must not rebind to an unrelated live recipe. */
@@ -50,7 +66,7 @@ export function makeCharacterCard(
   return structuredClone({
     id: original?.id ?? '',
     name: name.trim(),
-    character,
+    character: withoutCardSource(character),
     preciseReferences: binding === 'current'
       ? recipe.preciseReferences.filter((r) => r.enabled)
       : source?.preciseReferences ?? [],
@@ -93,7 +109,9 @@ export function applyCharacterCard(recipe: GenerationRecipe, card: CharacterCard
   }
   return {
     ...recipe,
-    characters: [...recipe.characters, structuredClone(card.character)],
+    characters: [...recipe.characters, {
+      ...structuredClone(card.character), sourceCard: { id: card.id, name: card.name },
+    }],
     useCoords: recipe.useCoords || Boolean(card.character.enabled && card.character.position),
     preciseReferences,
     vibes,

@@ -6,7 +6,7 @@ use crate::{
     db::StudioDb,
     StudioError, StudioResult,
 };
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -15,10 +15,10 @@ use std::{
     path::Path,
 };
 
-const PICKS: &str = "gallery.json";
+pub(super) const PICKS: &str = "gallery.json";
 const MAX_PICK_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Picks {
     selected: BTreeMap<String, String>,
@@ -53,7 +53,31 @@ impl Picks {
         Ok(picks)
     }
 
-    fn write(&self, dir: &Path) -> StudioResult<()> {
+    pub(super) fn remove(&mut self, id: &str) {
+        self.selected.remove(id);
+    }
+
+    /// Rebuild known choices even if the recovery file was lost or stale.
+    /// Keep picks for versions not yet rescanned in this database.
+    pub(super) fn refresh(&mut self, conn: &Connection, dir: &Path) -> StudioResult<()> {
+        let root = dir.parent().ok_or(StudioError::InvalidArchiveDirectory)?;
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.png_sha256, h.in_gallery FROM archived_images a
+             JOIN retouch_history h ON h.archive_id=a.id WHERE a.path=?1 || a.id || '.png'",
+        )?;
+        let mut rows = stmt.query([history_prefix(root)?])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if row.get::<_, bool>(2)? {
+                self.selected.insert(id, row.get(1)?);
+            } else {
+                self.selected.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare(&self, dir: &Path) -> StudioResult<tempfile::NamedTempFile> {
         check_dir(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         let bytes = serde_json::to_vec(self).map_err(|_| StudioError::Database)?;
@@ -64,7 +88,13 @@ impl Picks {
         }
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(dir.join(PICKS)).map_err(|e| e.error)?;
+        Ok(tmp)
+    }
+
+    fn write(&self, dir: &Path) -> StudioResult<()> {
+        self.prepare(dir)?
+            .persist(dir.join(PICKS))
+            .map_err(|e| e.error)?;
         sync_archive_dir(dir)
     }
 }
@@ -94,9 +124,7 @@ pub(super) fn set(db: &StudioDb, dir: &Path, ids: &[String], in_gallery: bool) -
     let mut conn = db.connection();
     let tx = conn.transaction()?;
     let old = Picks::read(dir)?;
-    let mut picks = Picks {
-        selected: old.selected.clone(),
-    };
+    let mut picks = old.clone();
     for id in ids {
         let path = target_path(dir, id)?;
         let changed = tx.execute(
@@ -108,25 +136,8 @@ pub(super) fn set(db: &StudioDb, dir: &Path, ids: &[String], in_gallery: bool) -
             return Err(missing());
         }
     }
-    // Rebuild known choices from SQLite, even if the recovery file was lost
-    // or stale. Leave choices for not-yet-rescanned images undisturbed.
-    {
-        let root = dir.parent().ok_or(StudioError::InvalidArchiveDirectory)?;
-        let mut stmt = tx.prepare(
-            "SELECT a.id, a.png_sha256, h.in_gallery FROM archived_images a
-             JOIN retouch_history h ON h.archive_id=a.id WHERE a.path=?1 || a.id || '.png'",
-        )?;
-        let mut rows = stmt.query([history_prefix(root)?])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            if row.get::<_, bool>(2)? {
-                picks.selected.insert(id, row.get(1)?);
-            } else {
-                picks.selected.remove(&id);
-            }
-        }
-    }
-    if old.selected != picks.selected {
+    picks.refresh(&tx, dir)?;
+    if old != picks {
         if let Err(err) = picks.write(dir).and_then(|()| Ok(tx.commit()?)) {
             // The transaction rolls back on error. Revert a published recovery
             // file too if SQLite could not durably commit the selection.

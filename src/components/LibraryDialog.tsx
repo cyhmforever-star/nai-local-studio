@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowRightLeft, BookmarkPlus } from 'lucide-react'
 import { presetLabels, validPreset } from '../lib/library'
 import type { Library } from '../lib/useLibrary'
 import type { TextPreset } from '../types/domain'
+import { LibraryPromptField } from './PromptTags'
 
 interface LibraryDialogProps {
   title: string
@@ -104,7 +105,7 @@ export function PresetEditor({ initial, library }: { initial: TextPreset; librar
       error={presets.error}
       onCancel={() => editPreset(null)}
       onConfirm={async () => {
-        if (await presets.save(draft)) editPreset(null)
+        if (await presets.save(draft, library.fromList ? library.revealSaved : undefined)) editPreset(null)
       }}
     >
       <p className="subtle-note">{hints[draft.kind]}</p>
@@ -113,18 +114,11 @@ export function PresetEditor({ initial, library }: { initial: TextPreset; librar
         <input aria-label={`${label}名称`} value={draft.name} disabled={presets.busy}
           placeholder="同一分类内名称不能重复" onChange={(e) => update({ name: e.target.value })} />
       </label>
-      <label>
-        {artist ? '画师串内容' : '正向词'}
-        <textarea aria-label={artist ? '画师串内容' : `${label}正向词`} rows={artist ? 5 : 3}
-          value={draft.prompt} disabled={presets.busy} spellCheck={false}
-          onChange={(e) => update({ prompt: e.target.value })} />
-      </label>
+      <LibraryPromptField caption={artist ? '画师串内容' : '正向词'} label={artist ? '画师串内容' : `${label}正向词`}
+        rows={artist ? 4 : 3} value={draft.prompt} disabled={presets.busy} onChange={prompt => update({ prompt })} />
       {!artist && (
-        <label>
-          反向词
-          <textarea aria-label={`${label}反向词`} rows={2} value={draft.negativePrompt} disabled={presets.busy}
-            spellCheck={false} onChange={(e) => update({ negativePrompt: e.target.value })} />
-        </label>
+        <LibraryPromptField caption="反向词" label={`${label}反向词`} rows={2}
+          value={draft.negativePrompt} disabled={presets.busy} onChange={negativePrompt => update({ negativePrompt })} />
       )}
     </LibraryDialog>
   )

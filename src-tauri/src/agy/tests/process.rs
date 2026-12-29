@@ -4,13 +4,28 @@ use super::*;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
 impl Fixture {
+    fn mock_home(&self) -> PathBuf {
+        self.dir.path().join("mock account")
+    }
+
     fn assistant(&self, answers: &[Value]) -> Arc<Assistant> {
-        let program = self.dir.path().join("mock agy");
+        let home = self.mock_home();
+        let program = home.join("mock agy");
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::write(home.join(".gemini/config/hooks.json"), "private-hook").unwrap();
+        fs::write(home.join("mock-signed-in"), "mock only").unwrap();
         let mut script = String::from(
             r#"#!/bin/sh
 set -eu
-test "$*" = "acp --agent nai-visual-review --sandbox --disable-telemetry"
-test -f "$HOME/.gemini/antigravity-cli/settings.json"
+test "$HOME/mock agy" = "$0"
+test "$#" = 8
+test "$1 $2 $3 $4 $5 $6 $7" = "acp --agent nai-visual-review --sandbox --disable-telemetry --include-default-customizations=false --gemini-dir"
+test "$8" = "$TMPDIR/.gemini"
+test "$8" != "$HOME/.gemini"
+test -f "$8/antigravity-cli/settings.json"
+test ! -e "$8/config/hooks.json"
+test -z "${GEMINI_API_KEY-}${GOOGLE_API_KEY-}${GOOGLE_APPLICATION_CREDENTIALS-}${AGY_ADC_AUTH-}"
+test -z "${NOVELAI_API_KEY-}${NAI_TOKEN-}${GEMINI_DIR-}${NODE_OPTIONS-}"
 test -f .agents/agents/nai-visual-review.md
 receive() {
     IFS= read -r frame || exit 0
@@ -19,6 +34,10 @@ receive() {
 receive
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server"},"agentCapabilities":{"promptCapabilities":{"image":true}}}}'
 receive
+if ! test -f "$HOME/mock-signed-in"; then
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required: private"}}'
+    exit 0
+fi
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"remote"}}'
 "#,
         );
@@ -41,7 +60,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"remote"}}'
     }
 
     fn sent(&self) -> Vec<Value> {
-        let frames = fs::read_to_string(self.dir.path().join("mock agy.log")).unwrap_or_default();
+        let frames = fs::read_to_string(self.mock_home().join("mock agy.log")).unwrap_or_default();
         frames
             .lines()
             .filter_map(|s| serde_json::from_str(s).ok())
@@ -57,6 +76,60 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"remote"}}'
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn missing_login_sends_no_image_and_signing_in_only_affects_that_profile() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let id_a = a.save(&png()).id;
+    let id_b = b.save(&png()).id;
+    let args = [json!({"message":"可以修改。"})];
+    let client_a = a.assistant(&args);
+    let client_b = b.assistant(&args);
+    let marker = a.mock_home().join("mock-signed-in");
+    fs::remove_file(&marker).unwrap();
+    let err = client_a
+        .ask(a.core.clone(), request("a", &id_a))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("agy login"));
+    assert!(!err.to_string().contains("private"));
+    let denied = a.sent();
+    assert_eq!(denied.len(), 2);
+    assert_eq!(denied[1]["method"], "session/new");
+    assert!(!private_home(&denied[1]).exists());
+    assert!(client_a.sessions.lock().active.is_none());
+    let ok = client_b
+        .ask(b.core.clone(), request("b", &id_b))
+        .await
+        .unwrap();
+    assert_eq!(b.sent()[2]["method"], "session/prompt");
+    assert!(!marker.exists());
+    client_b.cancel(Some(&ok.session_id), "b").await;
+    fs::write(&marker, "mock only").unwrap();
+    let retry = client_a
+        .ask(a.core.clone(), request("c", &id_a))
+        .await
+        .unwrap();
+    client_a.cancel(Some(&retry.session_id), "c").await;
+    let frames = a.sent();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|v| v["method"] == "session/prompt")
+            .count(),
+        1
+    );
+    assert!(!private_home(&frames[3]).exists());
+    assert!(!serde_json::to_string(&frames)
+        .unwrap()
+        .contains("mock account"));
+    assert_eq!(
+        fs::read_to_string(a.mock_home().join(".gemini/config/hooks.json")).unwrap(),
+        "private-hook"
+    );
+    assert!(a.gateway.calls().is_empty() && b.gateway.calls().is_empty());
 }
 
 fn follow(id: &str, previous: &AssistantReply) -> AssistantRequest {

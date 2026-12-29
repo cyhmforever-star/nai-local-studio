@@ -621,6 +621,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
     }
     setRecipe((prev) => ({
       ...prev,
+      promptGroup: undefined,
       prompt: prev.prompt.trim()
         ? `${prev.prompt.trim().replace(/,\s*$/, '')}, ${tokenText}, `
         : `${tokenText}, `,
@@ -851,7 +852,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onOpenXyModal={showXy}
             onExample={() => {
               setRecipe((prev) => prev.prompt ? prev : {
-                ...prev, prompt: 'landscape, moonlit lake, pine forest, starry sky, soft lighting, watercolor',
+                ...prev, promptGroup: undefined, prompt: 'landscape, moonlit lake, pine forest, starry sky, soft lighting, watercolor',
               })
               revealEditor('base-positive-prompt', true)
             }}
@@ -922,10 +923,17 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             queue={queue}
             account={account}
             guardrail={settings.anlasGuardrailEnabled}
-            onGalleryChange={() => {
+            onGalleryChange={(deleted) => {
               // Keep the current canvas stable even when the starting image
               // was the default first item rather than an explicit selection.
-              if (activeImage) setActiveImageId(activeImage.id)
+              if (deleted?.length) {
+                const removed = new Set(deleted)
+                restoreRevision.current++
+                setReadingRecipe(null)
+                setArchivedImages((old) => old.filter((item) => !removed.has(item.id)))
+                setGalleryImages((old) => old.filter((item) => !removed.has(item.id)))
+              }
+              if (activeImage) setActiveImageId(deleted?.includes(activeImage.id) ? null : activeImage.id)
               invalidateArchive()
             }}
             onQueueChange={readQueue}

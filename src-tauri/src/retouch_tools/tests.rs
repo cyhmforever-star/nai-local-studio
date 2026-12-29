@@ -124,6 +124,10 @@ fn focus_projects_only_the_cropped_wire_coordinates_and_bills_the_working_size()
     old.characters.push(CharacterPrompt {
         prompt: "girl".into(),
         uc: "hat".into(),
+        source_card: Some(crate::domain::LibrarySource {
+            id: "private-card-id".into(),
+            name: "private-card-name".into(),
+        }),
         outfit: None,
         enabled: true,
         position: Some(point),
@@ -138,11 +142,16 @@ fn focus_projects_only_the_cropped_wire_coordinates_and_bills_the_working_size()
     assert_eq!(p["height"], 1024);
     assert_eq!(result.resolved.characters[0].position, Some(point));
     assert_eq!(result.recipe.characters[0].position, Some(point));
+    assert!(result.resolved.characters[0].source_card.is_none());
+    assert!(!result.request.body.to_string().contains("private-card-"));
     let center = json!({"x":0.5,"y":0.5});
     assert_eq!(p["characterPrompts"][0]["center"], center);
     for key in ["v4_prompt", "v4_negative_prompt"] {
         assert_eq!(p[key]["caption"]["char_captions"][0]["centers"][0], center);
     }
+    let director = prepare(&draft(RetouchTool::Cleanup), &source, Some(&old)).unwrap();
+    assert!(director.resolved.characters[0].source_card.is_none());
+    assert!(!director.request.body.to_string().contains("private-card-"));
 }
 
 #[test]
@@ -155,11 +164,19 @@ fn resolved_character_text_is_not_normalized_again_and_raw_inputs_still_resolve(
         prompt: "girl, poster reading 1girl, 1boy".into(),
         uc: "hat".into(),
         enabled: true,
+        source_card: None,
         outfit: None,
         position: Some(CharacterPosition { x: 0.3, y: 0.5 }),
     });
     let preserved = prepare_with_resolved(&edit, &source, Some(&old), true).unwrap();
     assert_eq!(preserved.resolved.characters, old.characters);
+    old.characters[0].source_card = Some(crate::domain::LibrarySource {
+        id: "private-card-id".into(),
+        name: "private-card-name".into(),
+    });
+    let replay = prepare_with_resolved(&edit, &source, Some(&old), true).unwrap();
+    assert_eq!(replay.resolved.characters, preserved.resolved.characters);
+    assert!(!replay.request.body.to_string().contains("private-card-"));
     assert_eq!(
         preserved.request.body["parameters"]["v4_prompt"]["caption"]["char_captions"][0]
             ["char_caption"],
@@ -196,6 +213,7 @@ fn curated_inpaint_fallback_never_drops_extra_characters() {
             prompt: "traveler".into(),
             uc: String::new(),
             enabled: true,
+            source_card: None,
             outfit: None,
             position: None,
         };

@@ -120,6 +120,7 @@ impl Plan {
         recipe.precise_references.clear();
         recipe.vibes.clear();
         recipe.snippet_ids.clear();
+        recipe.prompt_group = None;
         recipe.n_samples = draft.count;
         let mut quote = CostEstimate::default();
         let name = label(draft);

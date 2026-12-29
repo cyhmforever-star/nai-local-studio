@@ -11,6 +11,7 @@ import {
 } from 'react'
 import { Shuffle, Sparkles } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
+import { authoredOffset, textareaOffset, textareaValue } from '../lib/promptTags'
 import {
   adjustTagWeightPure,
   applyAutocompleteSuggestion,
@@ -20,6 +21,7 @@ import {
 } from '../lib/recipe'
 import type { ModelId, TagSuggestion } from '../types/domain'
 import { TagSuggestions } from './TagSuggestions'
+import { PromptTags } from './PromptTags'
 
 interface PromptEditorProps {
   id: string
@@ -96,6 +98,8 @@ export function PromptEditor({
 
   function commit(text: string, start: number, end = start) {
     setLookup(null)
+    start = textareaOffset(text, start)
+    end = textareaOffset(text, end)
     if (text === latestValueRef.current) {
       textareaRef.current?.setSelectionRange(start, end)
       return
@@ -109,8 +113,8 @@ export function PromptEditor({
     if (!el || el.disabled) return
     weightSeqRef.current++
     const current = latestValueRef.current
-    const before = current.slice(0, el.selectionStart)
-    const after = current.slice(el.selectionEnd)
+    const before = current.slice(0, authoredOffset(current, el.selectionStart))
+    const after = current.slice(authoredOffset(current, el.selectionEnd))
     const needsLeadSep = before.trim().length > 0 && !/,\s*$/.test(before)
     const prefix = needsLeadSep ? before.replace(/\s+$/, '') + ', ' : before
     const suffix = /^\s*,/.test(after) ? '' : ', '
@@ -200,8 +204,8 @@ export function PromptEditor({
       setLookup(null)
       const step = e.shiftKey ? 0.05 : 0.1
       const delta = e.key === 'ArrowUp' ? step : -step
-      const selStart = el.selectionStart
-      const selEnd = el.selectionEnd
+      const selStart = authoredOffset(value, el.selectionStart)
+      const selEnd = authoredOffset(value, el.selectionEnd)
       const local = adjustTagWeightPure(value, selStart, selEnd, delta)
       if (local.prompt !== value) commit(local.prompt, local.selectionStart, local.selectionEnd)
 
@@ -262,7 +266,7 @@ export function PromptEditor({
           aria-describedby={disabled && disabledNote ? `${id}-note` : undefined}
           rows={rows}
           disabled={disabled}
-          value={value}
+          value={textareaValue(value)}
           placeholder={placeholder}
           spellCheck={false}
           onFocus={handleFocus}
@@ -289,6 +293,14 @@ export function PromptEditor({
         )}
       </div>
 
+      {!disabled && value && (
+        <PromptTags label={shortLabel ?? label} value={value} input={textareaRef}
+          onChange={(text) => {
+            weightSeqRef.current++
+            setLookup(null)
+            onChange(text)
+          }} />
+      )}
       {disabled && disabledNote ? (
         <p className="subtle-note" id={`${id}-note`}>{disabledNote}</p>
       ) : (syntax.wildcards.length > 0 || syntax.randomizers > 0) ? (

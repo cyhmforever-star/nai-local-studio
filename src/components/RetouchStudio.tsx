@@ -24,7 +24,7 @@ interface Props {
   account: AccountState | null
   guardrail: boolean
   onClose: () => void
-  onGalleryChange: () => void
+  onGalleryChange: (deleted?: string[]) => void
   onQueueChange: () => void
 }
 
@@ -33,7 +33,7 @@ type Panel = 'assistant' | 'tools' | 'history'
 const panels = [
   ['assistant', '修图助手', MessageSquareText, '用中文讨论改法，查看和选择助手的建议。'],
   ['tools', '微调工具', SlidersHorizontal, '选择工具、填写提示词，并核对费用。'],
-  ['history', '微调历史', History, '比较版本、选择新的修改起点，或将满意的结果加入主图库。'],
+  ['history', '微调历史', History, '比较版本、继续修改、加入主图库或删除微调图像。'],
 ] as const
 
 function useSource(client: StudioIpc, id: string) {

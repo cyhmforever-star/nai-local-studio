@@ -33,11 +33,15 @@ export function useRetouchHistory(ipc: RetouchIpc, source: ArchiveEntry | null, 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [cleanupWarning, setCleanupWarning] = useState<string | null>(null)
   const [more, setMore] = useState(false)
   const [retryCount, setRetryCount] = useState(0)
   const [rightId, setRightId] = useState('')
   const [leftId, setLeftId] = useState('')
   const [checked, setChecked] = useState<string[]>([])
+  const [pending, setPending] = useState<{
+    versions: RetouchVersion[], revision: string, source: ArchiveEntry | null
+  } | null>(null)
   const rootId = useRef<string | null>(null)
   const depth = useRef(pageSize)
   const lock = useRef(false)
@@ -45,6 +49,7 @@ export function useRetouchHistory(ipc: RetouchIpc, source: ArchiveEntry | null, 
 
   useEffect(() => {
     const ticket = ++serial.current
+    if (!lock.current) setPending(null)
     setLoading(true)
     setError('')
     async function read() {
@@ -72,19 +77,26 @@ export function useRetouchHistory(ipc: RetouchIpc, source: ArchiveEntry | null, 
   const add = selected.filter((row) => !row.inGallery)
   const remove = selected.filter((row) => row.inGallery)
   const disabled = loading || busy
+  const includesSource = selected.some(({ image }) => image.id === source?.id)
+  // Bind confirmation to the actual versions the user saw. An incoming
+  // result can change the default (first) version while the dialog is open.
+  const confirmedSelection = pending && pending.revision === revision && pending.source === source
+    && pending.versions.length === selected.length && pending.versions.every((row, i) => row === selected[i])
+  const deletion = pending && (busy || (confirmedSelection && !loading)) ? pending.versions : null
 
   async function run(action: (current: () => boolean) => Promise<void>) {
     if (lock.current || loading) return
     lock.current = true
     setBusy(true)
     setNotice('')
+    setCleanupWarning(null)
     setError('')
     const ticket = serial.current
     const current = () => ticket === serial.current
     try {
       await action(current)
     } catch (err) {
-      if (current()) setError(errorMessage(err))
+      if (current() || deletion) setError(errorMessage(err))
     } finally {
       lock.current = false
       setBusy(false)
@@ -118,6 +130,38 @@ export function useRetouchHistory(ipc: RetouchIpc, source: ArchiveEntry | null, 
     })
   }
 
+  function requestDelete() {
+    if (!disabled && selected.length && !includesSource) setPending({ versions: selected, revision, source })
+  }
+
+  function confirmDelete(onGalleryChange: (deleted: string[]) => void) {
+    if (disabled || !deletion || includesSource) return
+    const ids = deletion.map(({ image }) => image.id)
+    const removed = new Set(ids)
+    void run(async () => {
+      try {
+        const warning = await ipc.deleteVersions(ids)
+        // Drop all links to the deleted images even if an unrelated queue
+        // update raced this request or reloading the next page fails.
+        setRows((old) => old.filter(({ image }) => !removed.has(image.id)))
+        setChecked((old) => old.filter((id) => !removed.has(id)))
+        setLeftId((old) => removed.has(old) ? '' : old)
+        if (right && removed.has(right.image.id)) {
+          const index = rows.indexOf(right)
+          const adjacent = rows.slice(index + 1).find(({ image }) => !removed.has(image.id))
+            ?? rows.slice(0, index).reverse().find(({ image }) => !removed.has(image.id))
+          setRightId(adjacent?.image.id ?? '')
+        }
+        if (warning) setCleanupWarning(warning)
+        else setNotice('已删除 ' + ids.length + ' 张微调图像。')
+        setRetryCount((n) => n + 1)
+        onGalleryChange(ids)
+      } finally {
+        setPending(null)
+      }
+    })
+  }
+
   function pick(id: string) {
     if (leftId === id) setLeftId(right?.image.id ?? '')
     setRightId(id)
@@ -143,6 +187,8 @@ export function useRetouchHistory(ipc: RetouchIpc, source: ArchiveEntry | null, 
   return {
     all, toggleAll, rows, more, loading, disabled, error, notice, loadMore, retry: () => setRetryCount((n) => n + 1),
     checked, check, add, remove, move, leftId, setLeftId, right, pick,
+    deletion, includesSource, busy, cleanupWarning, requestDelete, confirmDelete,
+    cancelDelete: () => { if (!lock.current) setPending(null) },
   }
 }
 
@@ -150,12 +196,12 @@ export function useRetouchHistory(ipc: RetouchIpc, source: ArchiveEntry | null, 
 // missing original. The edited versions remain available on their own.
 export function useRetouchChoices(ipc: RetouchIpc, source: ArchiveEntry | null, rows: RetouchVersion[],
   right: RetouchVersion | undefined, leftId: string) {
-  const [extra, setExtra] = useState<{ rootId: string, sourceId: string, images: RetouchChoice[] }>()
+  const [extra, setExtra] = useState<{ rootId: string, sourceId: string, images: RetouchChoice[], rows: RetouchVersion[] }>()
   const rootId = right?.rootId
   const sourceId = right?.sourceId
   const choices = useMemo(() => {
     const result = new Map<string, RetouchChoice>()
-    if (extra?.rootId === rootId && extra?.sourceId === sourceId) {
+    if (extra?.rows === rows && extra.rootId === rootId && extra.sourceId === sourceId) {
       for (const choice of extra?.images ?? []) result.set(choice.image.id, choice)
     }
     if (source && !source.isRetouch) result.set(source.id, { image: source })
@@ -178,7 +224,7 @@ export function useRetouchChoices(ipc: RetouchIpc, source: ArchiveEntry | null, 
         images.push({ image, version })
       } catch { /* The underlying file or archive entry may have been removed. */ }
     })).then(() => {
-      if (active) setExtra({ rootId, sourceId, images })
+      if (active) setExtra({ rootId, sourceId, images, rows })
     })
     return () => { active = false }
   }, [ipc, source, rootId, sourceId, rows])
@@ -188,6 +234,6 @@ export function useRetouchChoices(ipc: RetouchIpc, source: ArchiveEntry | null, 
     ?? options.find(({ image }) => image.id === sourceId)
     ?? options.find(({ image }) => image.id === rootId)
     ?? options.find(({ version }) => version?.rootId === rootId)
-  const missing = !!rootId && extra?.rootId === rootId && extra.sourceId === sourceId && !choices.has(rootId)
+  const missing = !!rootId && extra?.rows === rows && extra.rootId === rootId && extra.sourceId === sourceId && !choices.has(rootId)
   return { choices, options, left, missing }
 }

@@ -1,5 +1,6 @@
 //! Each retouch result has a normal immutable archive ID and a separate,
 //! durable lineage. The main gallery is a projection of explicit selections.
+mod deletion;
 mod records;
 #[cfg(test)]
 mod tests;
@@ -205,12 +206,15 @@ impl StudioCore {
                 skip -= 1;
                 continue;
             }
-            result.push(
-                self.db()
-                    .connection()
-                    .prepare_cached(LOOKUP)?
-                    .query_row([id], RetouchVersion::from_row)?,
-            );
+            let version = self
+                .db()
+                .connection()
+                .prepare_cached(LOOKUP)?
+                .query_row([id], RetouchVersion::from_row)
+                .optional()?;
+            // A concurrent confirmed deletion can retire a snapshotted ID.
+            let Some(version) = version else { continue };
+            result.push(version);
             if result.len() == limit.min(100) {
                 break;
             }

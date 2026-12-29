@@ -167,7 +167,7 @@ describe('Mounted snippets', () => {
     fireEvent.click(second)
     fireEvent.click(first)
     const bar = within(screen.getByLabelText('已挂载词条'))
-    expect(bar.getAllByRole('button').map((chip) => chip.textContent?.trim())).toEqual(['B', 'A'])
+    expect(bar.getAllByRole('button', { name: /^编辑挂载词条 / }).map((chip) => chip.textContent?.trim())).toEqual(['B', 'A'])
     const generate = screen.getByText('生成 / 加入队列')
     await waitFor(() => expect(generate).toBeEnabled())
     await act(async () => { fireEvent.click(generate) })
@@ -178,7 +178,7 @@ describe('Mounted snippets', () => {
     const client = createPreviewIpc()
     const recipe = createDefaultRecipe()
     recipe.characters = [{ enabled: true, prompt: 'restored', uc: '', position: null }]
-    recipe.snippetIds = ['rim', 'missing', 'rim']
+    recipe.snippetIds = ['rim', 'missing', 'rim', 'other-missing']
     vi.spyOn(client, 'listArchivedImages').mockResolvedValue([{
       id: 'old', path: 'old.png', model: recipe.model, modelHash: null, seed: 7,
       width: 832, height: 1216, tags: [], starred: false, createdAt: 1, recipe,
@@ -193,10 +193,12 @@ describe('Mounted snippets', () => {
     expect(positive(1)).toHaveValue('restored')
     expect(screen.getByLabelText(base)).toHaveValue('rim light, ')
     const bar = within(screen.getByLabelText('已挂载词条'))
-    expect(bar.getAllByRole('button')).toHaveLength(3)
+    expect(bar.getAllByRole('button', { name: /卸载/ })).toHaveLength(3)
+    fireEvent.click(screen.getByRole('button', { name: '另有 1 项 · 词条缺失' }))
+    fireEvent.click(bar.getByRole('button', { name: '缺失词条 #4 · 卸载' }))
     fireEvent.click(bar.getByRole('button', { name: '缺失词条 #2 · 卸载' }))
     expect(bar.getAllByText('轮廓')).toHaveLength(2)
-    fireEvent.click(bar.getAllByText('轮廓')[0])
+    fireEvent.click(bar.getByRole('button', { name: '卸载词条 #1 轮廓' }))
     expect(bar.getAllByText('轮廓')).toHaveLength(1)
   })
 })

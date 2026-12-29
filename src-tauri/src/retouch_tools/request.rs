@@ -2,7 +2,7 @@ use super::{
     is_local, plan::Plan, uses_generation, PreparedRetouch, RetouchEndpoint, RetouchRequest,
 };
 use crate::{
-    domain::{GenerationRecipe, ModelId, ResolvedPrompt},
+    domain::{CharacterPrompt, GenerationRecipe, ModelId, ResolvedPrompt},
     imaging::{clean_stealth_alpha, flatten, lanczos3_resize},
     protocol::{
         prompt::append_suffix,
@@ -191,7 +191,14 @@ pub fn prepare_with_resolved(
         prompt: recipe.prompt.clone(),
         negative_prompt: recipe.negative_prompt.clone(),
         seed: recipe.seed.unwrap_or_default(),
-        characters: recipe.characters.clone(),
+        characters: recipe
+            .characters
+            .iter()
+            .map(|c| CharacterPrompt {
+                source_card: None,
+                ..c.clone()
+            })
+            .collect(),
     };
     Ok(PreparedRetouch {
         request,

@@ -15,6 +15,8 @@ export interface GenerationRecipe {
   effort: EffortMode
   prompt: string
   negativePrompt: string
+  /** Local attribution for an applied, unmodified pair of base fields. */
+  promptGroup?: LibrarySource | null
   width: number
   height: number
   steps: number
@@ -54,9 +56,17 @@ export interface ResolvedPrompt {
   characters: CharacterPrompt[]
 }
 
+/** Snapshot of a local library entry when it was applied. */
+export interface LibrarySource {
+  id: string
+  name: string
+}
+
 export interface CharacterPrompt {
   prompt: string
   uc: string
+  /** Local snapshot of the card at load time. Absent on older recipes and imported PNGs. */
+  sourceCard?: LibrarySource | null
   outfit?: Outfit | null
   position: CharacterPosition | null
   enabled: boolean

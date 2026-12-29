@@ -35,12 +35,12 @@ export function applyImport(
     return selected[field] ? imported : before
   }
   const settings = source('settings')
-  const { prompt, negativePrompt } = source('prompts')
+  const { prompt, negativePrompt, promptGroup } = source('prompts')
   const { characters, useCoords } = source('characters')
   const { vibes, normalizeReferenceStrengthMultiple } = source('vibes')
   return {
     ...settings,
-    prompt, negativePrompt, characters, useCoords,
+    prompt, negativePrompt, promptGroup, characters, useCoords,
     seed: source('seed').seed,
     vibes, normalizeReferenceStrengthMultiple,
     // Metadata never authorizes importing private local assets, snippet links or a base image.

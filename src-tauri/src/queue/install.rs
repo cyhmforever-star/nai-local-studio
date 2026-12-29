@@ -4,6 +4,16 @@ use crate::{db::StudioDb, StudioCore, StudioError, StudioResult};
 use parking_lot::MutexGuard;
 
 impl GenerationQueue {
+    /// A version cannot disappear between an enqueue's source check and its
+    /// queue insert. Keep the submission lock private to the queue module.
+    pub(crate) fn with_submission_lock<T>(
+        &self,
+        action: impl FnOnce() -> StudioResult<T>,
+    ) -> StudioResult<T> {
+        let _guard = self.lock_submission()?;
+        action()
+    }
+
     pub(super) fn lock_submission(&self) -> StudioResult<MutexGuard<'_, QueueState>> {
         let state = self.state.lock();
         if state.installing_update {

@@ -52,35 +52,71 @@ fn windows_uses_the_official_install_location_even_if_local_app_data_is_missing(
 
 #[test]
 fn process_is_scoped_to_a_clean_profile_without_api_key_or_tool_access() {
+    let account = tempfile::Builder::new()
+        .prefix("test account ")
+        .tempdir()
+        .unwrap();
     let a = Profile::create().unwrap();
     let b = Profile::create().unwrap();
     assert_ne!(a.root.path(), b.root.path());
-    let command = a.command(Path::new("fixture-only"));
+    let command = a
+        .command(Path::new("fixture-only"), account.path())
+        .unwrap();
     let command = command.as_std();
     assert_eq!(command.get_current_dir(), Some(a.workspace.as_path()));
+    let args = command.get_args().collect::<Vec<_>>();
     assert_eq!(
-        command.get_args().collect::<Vec<_>>(),
-        ["acp", "--agent", NAME, "--sandbox", "--disable-telemetry"]
+        &args[..7],
+        [
+            "acp",
+            "--agent",
+            NAME,
+            "--sandbox",
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+            "--gemini-dir"
+        ]
     );
+    assert_eq!(args.len(), 8);
+    assert_eq!(args[7], a.root.path().join(".gemini").as_os_str());
+    assert!(a.gemini.is_absolute());
+    assert!(!a.gemini.starts_with(&a.workspace));
+    assert!(!a.gemini.starts_with(account.path()));
+    assert_ne!(a.gemini, b.gemini);
+    assert!(!fs::symlink_metadata(&a.gemini).unwrap().is_symlink());
     let env: HashMap<_, _> = command
         .get_envs()
         .map(|(k, v)| (k.to_str().unwrap(), v))
         .collect();
+    let (home, alternate) = if cfg!(windows) {
+        ("USERPROFILE", "HOME")
+    } else {
+        ("HOME", "USERPROFILE")
+    };
+    assert_eq!(env[home], Some(account.path().as_os_str()));
+    assert!(!env.contains_key(alternate));
     for key in [
-        "HOME",
-        "USERPROFILE",
         "APPDATA",
         "LOCALAPPDATA",
         "TMPDIR",
         "TEMP",
         "TMP",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
     ] {
         assert_eq!(env[key], Some(a.root.path().as_os_str()));
     }
     for key in [
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
+        "GEMINI_CLI_HOME",
+        "GEMINI_DIR",
         "AGY_ADC_AUTH",
+        "AGY_CLI_SETTINGS",
         "NOVELAI_API_KEY",
         "NAI_TOKEN",
         "NODE_OPTIONS",
@@ -120,6 +156,16 @@ fn process_is_scoped_to_a_clean_profile_without_api_key_or_tool_access() {
     let root = a.root.path().to_path_buf();
     drop(a);
     assert!(!root.exists());
+    assert!(account.path().is_dir());
+    assert_eq!(fs::read_dir(account.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn an_invalid_or_temporary_login_home_fails_before_process_launch() {
+    let profile = Profile::create().unwrap();
+    for path in [Path::new(""), Path::new("relative"), profile.root.path()] {
+        assert!(profile.command(Path::new("fixture-only"), path).is_err());
+    }
 }
 
 #[tokio::test]

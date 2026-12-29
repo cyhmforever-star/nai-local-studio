@@ -74,7 +74,7 @@ fn default_center(taken: &[CharacterPosition], freeform: bool) -> CharacterPosit
 }
 
 /// Wire captions and portable XY metadata share the same join rules. Leave
-/// the editable snapshot in the recipe and keep its name out of both copies.
+/// editable snapshots in the recipe and keep all library names out of both copies.
 pub(crate) fn flatten_outfit(c: &CharacterPrompt) -> CharacterPrompt {
     let mut prompt = c.prompt.clone();
     let mut uc = c.uc.clone();
@@ -85,6 +85,7 @@ pub(crate) fn flatten_outfit(c: &CharacterPrompt) -> CharacterPrompt {
     CharacterPrompt {
         prompt,
         uc,
+        source_card: None,
         outfit: None,
         ..*c
     }
@@ -119,6 +120,7 @@ fn resolve_characters(
         // text. The one-time 1girl / 1boy replacement is not idempotent.
         let mut character = if already_resolved {
             CharacterPrompt {
+                source_card: None,
                 outfit: None,
                 ..c.clone()
             }

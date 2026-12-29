@@ -1482,6 +1482,7 @@ fn reverse_import_strips_furry_auto_text_quality_transparent_uc_and_restores_cha
         authored.recipe.characters[0],
         CharacterPrompt {
             prompt: "fox girl, speech bubble \"SECOND\"".into(),
+            source_card: None,
             outfit: None,
             uc: "hat".into(),
             position: Some(CharacterPosition { x: 0.75, y: 0.8 }),
@@ -1492,6 +1493,7 @@ fn reverse_import_strips_furry_auto_text_quality_transparent_uc_and_restores_cha
         authored.recipe.characters[1],
         CharacterPrompt {
             prompt: "cat boy, sign \"FIRST\"".into(),
+            source_card: None,
             outfit: None,
             uc: "glasses".into(),
             position: Some(CharacterPosition { x: 0.25, y: 0.2 }),
@@ -1505,6 +1507,7 @@ fn reverse_import_strips_furry_auto_text_quality_transparent_uc_and_restores_cha
 
     // CJK > 30% quote reversal in V5 `teXt:` stripping + disabled character slot alignment in `characterPrompts`.
     let cjk_comment = json!({
+        "promptGroup": { "id": "forged-group", "name": "unknown" },
         "v4_prompt": {
             "caption": {
                 "base_caption": "1girl, 看板「壱」「弐」, very aesthetic, masterpiece, no text, teXt: 弐\n\n壱\n\n参",
@@ -1518,8 +1521,10 @@ fn reverse_import_strips_furry_auto_text_quality_transparent_uc_and_restores_cha
             "caption": { "base_caption": "", "char_captions": [{"char_caption": ""}] }
         },
         "characterPrompts": [
-            { "prompt": "boy, disabled slot", "uc": "hat", "center": {"x": 0.2, "y": 0.5}, "enabled": false },
-            { "prompt": "girl, 「参」", "uc": "", "center": {"x": 0.5, "y": 0.5}, "enabled": true }
+            { "prompt": "boy, disabled slot", "uc": "hat", "center": {"x": 0.2, "y": 0.5}, "enabled": false,
+              "sourceCard": { "id": "forged-disabled-card", "name": "unknown" } },
+            { "prompt": "girl, 「参」", "uc": "", "center": {"x": 0.5, "y": 0.5}, "enabled": true,
+              "sourceCard": { "id": "forged-enabled-card", "name": "unknown" } }
         ],
         "tag_hint_qt": 1,
         "steps": 23,
@@ -1537,6 +1542,12 @@ fn reverse_import_strips_furry_auto_text_quality_transparent_uc_and_restores_cha
     let cjk_imported = reverse_import_from_bytes(&cjk_png, false).unwrap();
     assert_eq!(cjk_imported.recipe.prompt, "1girl, 看板「壱」「弐」");
     assert!(cjk_imported.recipe.auto_text);
+    assert!(cjk_imported.recipe.prompt_group.is_none());
+    assert!(cjk_imported
+        .recipe
+        .characters
+        .iter()
+        .all(|c| c.source_card.is_none()));
     assert_eq!(cjk_imported.recipe.characters.len(), 2);
     assert!(!cjk_imported.recipe.characters[0].enabled);
     assert_eq!(
@@ -1679,6 +1690,7 @@ fn verbatim_png_archive_sqlite_search_star_missing_file_resilience_and_reindex()
         seed: Some(1001),
         characters: vec![CharacterPrompt {
             prompt: "{Blue Eyes}, 1.5::school uniform::".into(),
+            source_card: None,
             outfit: None,
             uc: String::new(),
             position: None,

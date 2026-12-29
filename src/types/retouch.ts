@@ -97,4 +97,6 @@ export interface RetouchIpc {
   version(id: string): Promise<RetouchVersion | null>
   source(id: string): Promise<ArchiveEntry>
   setGallery(ids: string[], inGallery: boolean): Promise<void>
+  /** A warning means the deletion committed but temporary-file cleanup needs attention. */
+  deleteVersions(ids: string[]): Promise<string | null>
 }

@@ -117,12 +117,14 @@ fn read_prompts(settings: &Value, actual: bool, seed: u64) -> StudioResult<Resol
                     prompt: text(&[&c["char_caption"], &editor["prompt"]])?,
                     uc: text(&[&n["char_caption"], &editor["uc"]])?,
                     position: position(&editor["center"]).or_else(|| position(&c["centers"][0])),
+                    source_card: None,
                     outfit: None,
                     enabled,
                 });
             } else {
                 characters.push(CharacterPrompt {
                     prompt: text(&[&editor["prompt"]])?,
+                    source_card: None,
                     outfit: None,
                     uc: text(&[&editor["uc"]])?,
                     position: position(&editor["center"]),
@@ -142,6 +144,7 @@ fn read_prompts(settings: &Value, actual: bool, seed: u64) -> StudioResult<Resol
                 uc: text(&[&n["char_caption"], &editor["uc"]])?,
                 position: position(&editor["center"]).or_else(|| position(&c["centers"][0])),
                 enabled: editor["enabled"].as_bool().unwrap_or(true),
+                source_card: None,
                 outfit: None,
             });
         }

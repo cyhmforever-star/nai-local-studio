@@ -1,8 +1,8 @@
-import { useState } from 'react'
 import { BookmarkPlus, Crosshair, ListFilter, MapPin, Plus, Shirt, Trash2, Users } from 'lucide-react'
 import type { StudioIpc } from '../lib/ipc'
 import { applyTextPreset, makeCharacterCard, newPreset } from '../lib/library'
 import type { Library } from '../lib/useLibrary'
+import { characterName, jumpToEditor, type CharacterRows } from '../lib/useCharacterRows'
 import {
   clampFreePosition,
   computeEffectiveState,
@@ -17,6 +17,7 @@ import { OutfitSnapshot } from './OutfitSnapshot'
 
 interface CharacterStageProps {
   recipe: GenerationRecipe
+  rows: CharacterRows
   client: StudioIpc
   onChangeRecipe: (updater: (prev: GenerationRecipe) => GenerationRecipe) => void
   library: Library
@@ -25,30 +26,20 @@ interface CharacterStageProps {
 
 export function CharacterStage({
   recipe,
+  rows,
   client,
   onChangeRecipe,
   library,
   onRegisterInserter,
 }: CharacterStageProps) {
   const eff = computeEffectiveState(recipe)
-  const [selectedIdx, setSelectedIdx] = useState(0)
+  const { activeIdx, setSelectedIdx, rowKeys, removeCharacter } = rows
   const { cardCapture, setCardCapture } = library
-  // Characters have no persisted ID. New rows only append (including loaded
-  // cards), so keep the surviving keys after a removal. A new cast remounts
-  // this stage in App. Never serialize these editor keys into a recipe.
-  const [survivingKeys, setSurvivingKeys] = useState<number[]>([])
-  const rowKeys = [...survivingKeys]
-  while (rowKeys.length < recipe.characters.length) rowKeys.push((rowKeys.at(-1) ?? -1) + 1)
   const saving = library.cards.busy
   const outfits = library.presets.items.filter((p) => p.kind === 'outfit')
   const activeRefs = recipe.preciseReferences.filter((r) => r.enabled).length
     + recipe.vibes.filter((v) => v.enabled).length
 
-  // Switching to V4.5 can disable the selected seventh (or later) character.
-  // Keep grid operations on a visible target and leave disabled drafts intact.
-  const boundedIdx = Math.min(selectedIdx, Math.max(0, recipe.characters.length - 1))
-  const firstEnabled = recipe.characters.findIndex((c) => c.enabled)
-  const activeIdx = recipe.characters[boundedIdx]?.enabled || firstEnabled < 0 ? boundedIdx : firstEnabled
   const enabledCount = recipe.characters.filter((c) => c.enabled).length
   const canAdd = recipe.characters.length < eff.maxCharacters
 
@@ -100,24 +91,6 @@ export function CharacterStage({
     })
   }
 
-  function removeCharacter(idx: number) {
-    function afterRemoval(target: number | null) {
-      if (target === null || target === idx) return null
-      return target > idx ? target - 1 : target
-    }
-    setSurvivingKeys(rowKeys.filter((_, i) => i !== idx))
-    setCardCapture((draft) => {
-      if (!draft) return null
-      const index = afterRemoval(draft.index)
-      return index === null ? null : { ...draft, index }
-    })
-    setSelectedIdx(activeIdx > idx ? activeIdx - 1 : activeIdx)
-    onChangeRecipe((prev) => ({
-      ...prev,
-      characters: prev.characters.filter((_, i) => i !== idx),
-    }))
-  }
-
   function setCharacterCoord(idx: number, raw: CharacterPosition) {
     setSelectedIdx(idx)
     const nextPos = normalizeForCurrentModel(raw)
@@ -126,12 +99,6 @@ export function CharacterStage({
       useCoords: true,
       characters: prev.characters.map((c, i) => (i === idx ? { ...c, position: nextPos } : c)),
     }))
-  }
-
-  function jumpToEditor(id: string) {
-    const editor = document.getElementById(id)
-    editor?.focus({ preventScroll: true })
-    editor?.scrollIntoView?.({ block: 'center' })
   }
 
   async function confirmSaveCard(idx: number) {
@@ -198,10 +165,11 @@ export function CharacterStage({
               <select value="" aria-label="定位角色编辑器"
                 onChange={(e) => jumpToEditor(e.target.value)}>
                 <option value="" disabled>跳至提示词…</option>
+                <option value="active-recipe-heading">回到当前使用</option>
                 <option value="base-positive-prompt">基础正向提示词</option>
                 {recipe.characters.map((char, i) => (
                   <option key={rowKeys[i]} value={`char-prompt-${i}`}>
-                    #{i + 1} {char.enabled ? '' : '（停用）'}{char.prompt.trim().slice(0, 36) || '未填写'}
+                    #{i + 1} {char.enabled ? '' : '（停用）'}{characterName(char)}
                   </option>
                 ))}
               </select>
@@ -357,6 +325,11 @@ export function CharacterStage({
                       确认保存角色卡
                     </button>
                   </form>
+                )}
+                {char.sourceCard && (
+                  <div className="character-source" role="group" aria-label={`角色 #${idx + 1} 来源`}>
+                    来自角色卡 <strong title={char.sourceCard.name}>{char.sourceCard.name}</strong>
+                  </div>
                 )}
                 <PromptEditor
                   id={`char-prompt-${idx}`}

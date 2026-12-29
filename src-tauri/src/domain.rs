@@ -70,6 +70,9 @@ pub struct GenerationRecipe {
     pub effort: EffortMode,
     pub prompt: String,
     pub negative_prompt: String,
+    /// Attribution for the authored base pair, kept in the local recipe only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_group: Option<LibrarySource>,
     pub width: u32,
     pub height: u32,
     pub steps: u32,
@@ -104,6 +107,7 @@ impl Default for GenerationRecipe {
             effort: EffortMode::Medium,
             prompt: String::new(),
             negative_prompt: String::new(),
+            prompt_group: None,
             width: 832,
             height: 1216,
             steps: 23,
@@ -154,12 +158,21 @@ pub struct ResolvedPrompt {
 pub struct CharacterPrompt {
     pub prompt: String,
     pub uc: String,
+    /// Local snapshot at load time. Never resolve a character from the library again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_card: Option<LibrarySource>,
     /// Authored snapshot, not a reference to a mutable wardrobe item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outfit: Option<Outfit>,
     /// None leaves placement to the model.
     pub position: Option<CharacterPosition>,
     pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySource {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

@@ -487,6 +487,22 @@ async fn archive_indexes_wire_model_but_preserves_editable_recipe() {
     let recipe = GenerationRecipe {
         model: ModelId::V5Full,
         effort: EffortMode::Medium,
+        prompt: "forest".into(),
+        prompt_group: Some(nai_studio::domain::LibrarySource {
+            id: "private-prompt-id".into(),
+            name: "private-prompt-name".into(),
+        }),
+        characters: vec![CharacterPrompt {
+            prompt: "traveler".into(),
+            uc: String::new(),
+            source_card: Some(nai_studio::domain::LibrarySource {
+                id: "private-card-id".into(),
+                name: "private-card-name".into(),
+            }),
+            outfit: None,
+            position: None,
+            enabled: true,
+        }],
         ..Default::default()
     };
     core.enqueue_generation(recipe.clone(), 1, None).unwrap();
@@ -496,6 +512,14 @@ async fn archive_indexes_wire_model_but_preserves_editable_recipe() {
         .unwrap();
     assert_eq!(indexed.len(), 1);
     assert_eq!(indexed[0].recipe, recipe);
+    assert_eq!(core.archived_recipe(&indexed[0].id).unwrap(), recipe);
+    assert_eq!(core.list_queue().unwrap()[0].recipe, recipe);
+    assert!(!serde_json::to_string(&indexed[0].resolved)
+        .unwrap()
+        .contains("private-"));
+    assert!(gateway.calls().iter().any(|call| matches!(
+        call, GatewayCall::GenerateImage { request, .. } if !request.to_string().contains("private-")
+    )));
     assert!(indexed[0].path.contains("_v5medium_"));
 }
 
@@ -1715,6 +1739,7 @@ async fn crash_recovery_pause_resume_cancel_tags_library_and_reverse_import() {
             name: "Rei".into(),
             character: CharacterPrompt {
                 prompt: "girl, silver hair".into(),
+                source_card: None,
                 outfit: None,
                 uc: "hat".into(),
                 position: Some(CharacterPosition { x: 0.3, y: 0.5 }),

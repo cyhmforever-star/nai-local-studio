@@ -20,6 +20,8 @@ use tokio::{
 const NAME: &str = "nai-visual-review";
 const MAX_FRAME: u64 = 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024;
+// agy discovers the OS account separately from its configurable Gemini data root.
+const ACCOUNT_HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
 fn unavailable() -> StudioError {
     invalid("无法启动官方 Antigravity，请检查 agy 安装及 ACP 支持。仍可手动微调。")
@@ -44,7 +46,9 @@ fn remote_error(error: &Value) -> StudioError {
         .to_ascii_lowercase();
     // Never echo a server error, tool name, stderr, environment, or session id.
     match error["code"].as_i64() {
-        Some(-32000 | 401) => invalid("请先在官方 agy 客户端登录 Google 账号，再重新分析。"),
+        Some(-32000 | 401) => invalid(
+            "当前系统用户的 Antigravity 登录不可用。请在本机终端运行 agy login，完成后再点「重新分析」。",
+        ),
         Some(-32002) => expired(),
         Some(429) => invalid("Antigravity 额度不足或请求过于频繁，请检查订阅额度。未自动重试。"),
         _ if [
@@ -63,7 +67,7 @@ fn remote_error(error: &Value) -> StudioError {
             invalid("Antigravity 未能读取图片，请在官方客户端确认模型支持看图。")
         }
         _ if msg.contains("auth") || msg.contains("login") || msg.contains("sign in") => {
-            invalid("Antigravity 登录已失效，请在官方客户端重新登录后再分析。")
+            invalid("Antigravity 登录已失效。请在本机终端运行 agy login，完成后再点「重新分析」。")
         }
         _ => disconnected(),
     }
@@ -103,6 +107,7 @@ pub(super) fn program() -> StudioResult<PathBuf> {
 
 struct Profile {
     root: TempDir,
+    gemini: PathBuf,
     workspace: PathBuf,
 }
 
@@ -115,11 +120,17 @@ impl Profile {
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
         let root = builder.prefix("nai-assistant-").tempdir()?;
+        // The child starts in workspace. Relative overrides could select the
+        // wrong settings (including a user's default profile) after chdir.
+        if !root.path().is_absolute() {
+            return Err(invalid("无法确定助手隔离目录，未发送作品。"));
+        }
         let workspace = root.path().join("workspace");
         let agents = workspace.join(".agents/agents");
         fs::create_dir_all(&agents)?;
         // CLI hooks, plugins and pre-authorized rules can act outside ACP.
-        // Start with a fresh profile; leave all sign-in to agy's OS keyring.
+        // Keep app data, settings and global customizations in a fresh Gemini
+        // directory. The official CLI alone resolves its unified login.
         // https://antigravity.google/docs/subagents/
         // https://antigravity.google/docs/permissions/
         // https://antigravity.google/docs/cli/reference/
@@ -138,7 +149,8 @@ mcpServers: []
 "#
         );
         fs::write(agents.join(format!("{NAME}.md")), agent)?;
-        let config = root.path().join(".gemini/antigravity-cli");
+        let gemini = root.path().join(".gemini");
+        let config = gemini.join("antigravity-cli");
         fs::create_dir_all(&config)?;
         fs::write(
             config.join("settings.json"),
@@ -153,28 +165,49 @@ mcpServers: []
             })
             .to_string(),
         )?;
-        Ok(Self { root, workspace })
+        Ok(Self {
+            root,
+            gemini,
+            workspace,
+        })
     }
 
-    fn command(&self, program: &Path) -> Command {
+    fn command(&self, program: &Path, account_home: &Path) -> StudioResult<Command> {
+        if !account_home.is_absolute() || account_home == self.root.path() {
+            return Err(invalid("无法定位本机用户目录，未发送作品。"));
+        }
         let mut cmd = Command::new(program);
-        cmd.args(["acp", "--agent", NAME, "--sandbox", "--disable-telemetry"])
-            .current_dir(&self.workspace)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env_clear()
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-            .env("LANG", "en_US.UTF-8");
+        cmd.args([
+            "acp",
+            "--agent",
+            NAME,
+            "--sandbox",
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+            "--gemini-dir",
+        ])
+        .arg(&self.gemini)
+        .current_dir(&self.workspace)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear()
+        // Substituting an empty HOME here makes an already signed-in
+        // agy return -32000. Never copy or parse any credential files.
+        .env(ACCOUNT_HOME, account_home)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("LANG", "en_US.UTF-8");
         for key in [
-            "HOME",
-            "USERPROFILE",
             "APPDATA",
             "LOCALAPPDATA",
             "TMPDIR",
             "TMP",
             "TEMP",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
         ] {
             cmd.env(key, self.root.path());
         }
@@ -194,7 +227,7 @@ mcpServers: []
                     .env("PATH", PathBuf::from(system).join("System32"));
             }
         }
-        cmd
+        Ok(cmd)
     }
 }
 
@@ -209,8 +242,15 @@ impl Acp {
     pub async fn start(program: &Path, size: [u32; 2]) -> StudioResult<Self> {
         let profile =
             Profile::create().map_err(|_| invalid("无法创建隔离的助手目录，未发送作品。"))?;
+        #[cfg(not(test))]
+        let home = std::env::home_dir();
+        // In tests only the synthetic account containing the mock executable
+        // is visible, never the developer's home or installed login.
+        #[cfg(test)]
+        let home = program.parent().map(Path::to_path_buf);
+        let home = home.ok_or_else(|| invalid("无法定位本机用户目录，未发送作品。"))?;
         let mut child = profile
-            .command(program)
+            .command(program, &home)?
             .spawn()
             .map_err(|_| unavailable())?;
         let mut peer = Peer::new(

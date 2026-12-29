@@ -31,7 +31,7 @@ import type {
   Wildcard,
   XySweepSpec,
 } from '../types/domain'
-import { validPreset } from './library'
+import { validPreset, withoutCardSource, withSavedItem } from './library'
 import { bindPreviewToken } from './previewPricing'
 import { createPreviewArtwork } from './previewArtwork'
 import { createPreviewRetouch } from './previewRetouch'
@@ -146,6 +146,7 @@ const desktop: StudioIpc = {
     source: (id) => invoke('retouch_source', { id }),
     version: (id) => invoke('retouch_version', { id }),
     setGallery: (ids, inGallery) => invoke('set_retouch_gallery', { ids, inGallery }),
+    deleteVersions: (ids) => invoke('delete_retouch_versions', { ids }),
   },
   checkForUpdate: () => invoke('check_for_update'),
   installUpdate: (version, onProgress) => invoke('install_update', {
@@ -686,6 +687,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
   const retouch = createPreviewRetouch({
     dir: archiveRoot,
     archive: () => archived,
+    removeArchived(ids) {
+      archived = archived.filter(image => !ids.has(image.id))
+      for (const id of ids) archivedDataUrls.delete(id)
+    },
     queue: () => queue,
     quote: (recipe) => quotePreview([recipe]).estimate,
     submit: (recipe, token) => enqueuePreview([recipe], token, null)[0],
@@ -792,10 +797,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       prompt: resolveText(base),
       negativePrompt: medium ? '' : resolveText(recipe.negativePrompt),
       seed,
-      characters: recipe.characters.filter((c) => c.enabled).map(({ outfit, ...c }) => ({
-        ...c,
-        prompt: resolveText(c.prompt, outfit?.prompt).replace('1girl', 'girl').replace('1boy', 'boy'),
-        uc: medium ? '' : resolveText(c.uc, outfit?.negativePrompt),
+      characters: recipe.characters.filter((c) => c.enabled).map(({ prompt, uc, position, enabled, outfit }) => ({
+        position, enabled,
+        prompt: resolveText(prompt, outfit?.prompt).replace('1girl', 'girl').replace('1boy', 'boy'),
+        uc: medium ? '' : resolveText(uc, outfit?.negativePrompt),
       })).filter((c) => c.prompt !== ''),
     }
   }
@@ -853,7 +858,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         if (edit) retouch.source(edit.draft.sourceId)
         resolved = edit ? {
           prompt: recipe.prompt, negativePrompt: effectiveMedium ? '' : recipe.negativePrompt,
-          characters: recipe.characters, seed,
+          characters: recipe.characters.map(withoutCardSource), seed,
         } : resolvePreview(recipe, seed, effectiveMedium)
       } catch (error) {
         queue[idx] = { ...runningItem, status: 'Failed', resolved: null, error: errorMessage(error) }
@@ -942,10 +947,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
               prompt: base.prompt.trim() ? `xy-grid, ${base.prompt.trim()}` : 'xy-grid',
               negativePrompt: base.negativePrompt,
               seed,
-              characters: base.characters.map(({ outfit, ...c }) => ({
-                ...c,
-                prompt: appendPrompt(c.prompt, outfit?.prompt ?? ''),
-                uc: appendPrompt(c.uc, outfit?.negativePrompt ?? ''),
+              characters: base.characters.map(({ prompt, uc, position, enabled, outfit }) => ({
+                position, enabled,
+                prompt: appendPrompt(prompt, outfit?.prompt ?? ''),
+                uc: appendPrompt(uc, outfit?.negativePrompt ?? ''),
               })),
             }
             const mounted = base.snippetIds.map((id) => snippets.find((s) => s.id === id)?.text)
@@ -1224,7 +1229,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
       }
       const saved = { ...snippet, id }
-      snippets = [...snippets.filter((s) => s.id !== saved.id), saved]
+      snippets = withSavedItem(snippets, saved)
       return { ...saved }
     },
     async deleteSnippet(id) {
@@ -1248,7 +1253,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         throw { code: 'Validation', data: '此分类下已有同名素材，请换个名称' } satisfies StudioError
       }
       const saved = { ...preset, id: preset.id || previewId('preset'), name }
-      presets = [...presets.filter((p) => p.id !== saved.id), saved]
+      presets = withSavedItem(presets, saved)
       return { ...saved }
     },
     async deleteTextPreset(id) {
@@ -1272,8 +1277,8 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       if (characterCards.some((c) => c.id !== id && c.name === cleanName)) {
         throw { code: 'Validation', data: 'Library name is already in use' } satisfies StudioError
       }
-      const saved = { ...card, id, name: cleanName }
-      characterCards = [...characterCards.filter((c) => c.id !== saved.id), structuredClone(saved)]
+      const saved = { ...card, id, name: cleanName, character: withoutCardSource(card.character) }
+      characterCards = withSavedItem(characterCards, structuredClone(saved))
       return saved
     },
     async deleteCharacterCard(id) {
@@ -1304,7 +1309,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         name: normalizedName,
         entries: cleanedEntries,
       }
-      wildcards = [...wildcards.filter((w) => w.id !== saved.id), saved]
+      wildcards = withSavedItem(wildcards, saved)
       return structuredClone(saved)
     },
     async deleteWildcard(id) {

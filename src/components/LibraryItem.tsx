@@ -1,7 +1,9 @@
-import { useId, useState, type ReactNode } from 'react'
+import { memo, useId, useState, type ReactNode } from 'react'
 import { ChevronDown, Edit3, Trash2 } from 'lucide-react'
+import { promptTags } from '../lib/promptTags'
 
 interface LibraryItemProps {
+  rowId: string
   name: string
   type: string
   title?: string
@@ -9,27 +11,47 @@ interface LibraryItemProps {
   badges?: ReactNode
   selected?: boolean
   busy: boolean
+  editor?: ReactNode
   onEdit: () => void
   onDelete: () => void
   children: ReactNode
 }
 
-/** Keep primary actions below the text and editing controls beside the name. */
-export function LibraryItem({
-  type, name, title, lines, badges, selected, busy, onEdit, onDelete, children,
-}: LibraryItemProps) {
+// The workbench updates on every keystroke. Parse unchanged library rows only once.
+const LibraryPreview = memo(function LibraryPreview({ lines, type, name }: Pick<LibraryItemProps, 'lines' | 'type' | 'name'>) {
   const [expanded, setExpanded] = useState(false)
   const id = useId()
-  const expandLabel = expanded ? '收起' : '展开全文'
-  // Truncate the preview only. A short multiline prompt should never have a
-  // disclosure that does nothing, and a large wildcard need not render every row.
-  const preview = lines.slice(0, 3).map((line) => {
-    const head = line.slice(0, 72).split('\n', 3).join('\n').replace(/[\ud800-\udbff]$/, '')
-    return head.length < line.length ? `${head}…` : line
-  })
-  const long = lines.length > 3 || preview.some((line, i) => line !== lines[i])
+  const tags = type === '通配符' ? lines : lines.flatMap(line => promptTags(line).map(t => t.text))
+  const preview = tags.slice(0, 2)
+  const rest = tags.length - preview.length
+  const showFull = rest > 0 || lines.length > 1 || preview.some(t => t.length > 8 || t.includes('\n'))
   return (
-    <li className={`library-card${selected ? ' selected' : ''}`}>
+    <div className="library-card-main">
+      <div className="library-preview">
+        {!expanded && preview.map((tag, i) => (
+          <span key={i} className="library-tag" title={tag}>{tag}</span>
+        ))}
+        {showFull && (
+          <button type="button" className="library-expand" aria-expanded={expanded} aria-controls={id}
+            aria-label={`${expanded ? '收起' : '展开全文'} · ${type} ${name}`} onClick={() => setExpanded(!expanded)}
+            data-help={expanded ? '收起原文，显示标签' : '查看完整原文和分隔符'}>
+            {expanded ? '收起' : rest ? `+${rest}` : '全文'} <ChevronDown />
+          </button>
+        )}
+      </div>
+      <div id={id} hidden={!expanded}>
+        {expanded && lines.map((line, i) => <p key={i} className="library-excerpt">{line}</p>)}
+      </div>
+    </div>
+  )
+}, (a, b) => a.type === b.type && a.name === b.name && a.lines.length === b.lines.length
+  && a.lines.every((line, i) => line === b.lines[i]))
+
+export function LibraryItem({
+  rowId, type, name, title, lines, badges, selected, busy, onEdit, onDelete, editor, children,
+}: LibraryItemProps) {
+  return (
+    <li className={`library-card${selected ? ' selected' : ''}${editor ? ' editing' : ''}`} data-row-id={rowId}>
       <div className="library-card-title">
         <strong>{title ?? name}</strong>
         <button type="button" className="icon-btn-sm" title={`编辑${type}`}
@@ -42,18 +64,12 @@ export function LibraryItem({
         </button>
       </div>
       {badges && <div className="library-card-badges">{badges}</div>}
-      <div className="library-card-main" id={id}>
-        {(expanded ? lines : preview).map((line, index) =>
-          <p key={index} className="library-excerpt" data-clipped={line !== lines[index]}>{line}</p>,
-        )}
-      </div>
-      {long && (
-        <button type="button" className="library-expand" aria-expanded={expanded} aria-controls={id}
-          aria-label={`${expandLabel} · ${type} ${name}`} onClick={() => setExpanded(!expanded)}>
-          {expandLabel} <ChevronDown />
-        </button>
+      {editor || (
+        <>
+          <LibraryPreview name={name} type={type} lines={lines} />
+          <div className="library-card-actions">{children}</div>
+        </>
       )}
-      <div className="library-card-actions">{children}</div>
     </li>
   )
 }

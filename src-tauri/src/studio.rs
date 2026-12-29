@@ -590,6 +590,7 @@ impl StudioCore {
 
     pub fn upsert_character_card(&self, mut card: CharacterCard) -> StudioResult<CharacterCard> {
         card.name = card.name.trim().to_owned();
+        card.character.source_card = None;
         if card.character.prompt.trim().is_empty() {
             return Err(StudioError::Validation("请填写角色正向提示词".into()));
         }

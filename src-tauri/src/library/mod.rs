@@ -6,7 +6,7 @@ pub(crate) use presets::{delete_text_preset, list_text_presets, upsert_text_pres
 
 use crate::{
     db::StudioDb,
-    domain::{CharacterCard, GenerationRecipe, Snippet, Wildcard},
+    domain::{CharacterCard, GenerationRecipe, LibrarySource, Snippet, Wildcard},
     error::{StudioError, StudioResult},
 };
 use rusqlite::{params, ErrorCode, Row};
@@ -99,7 +99,13 @@ pub fn upsert_character_card(db: &StudioDb, card: &CharacterCard) -> StudioResul
             "Non-finite character card value".into(),
         ));
     }
-    let json = serde_json::to_string(card).map_err(|_| StudioError::Database)?;
+    // Lower-level callers may pass a character copied directly from a recipe.
+    // Avoid duplicating its bound image payloads on the normal IPC path.
+    let mut card = std::borrow::Cow::Borrowed(card);
+    if card.character.source_card.is_some() {
+        card.to_mut().character.source_card = None;
+    }
+    let json = serde_json::to_string(&card).map_err(|_| StudioError::Database)?;
     upsert(
         db,
         &card.id,
@@ -181,7 +187,12 @@ pub fn delete_wildcard(db: &StudioDb, id: &str) -> StudioResult<()> {
 /// so inserting the same card twice does not add duplicate conditioning charges.
 pub fn apply_character_card(recipe: &mut GenerationRecipe, card: &CharacterCard) {
     recipe.use_coords |= card.character.position.is_some() && card.character.enabled;
-    recipe.characters.push(card.character.clone());
+    let mut character = card.character.clone();
+    character.source_card = Some(LibrarySource {
+        id: card.id.clone(),
+        name: card.name.clone(),
+    });
+    recipe.characters.push(character);
     for reference in &card.precise_references {
         if !recipe
             .precise_references

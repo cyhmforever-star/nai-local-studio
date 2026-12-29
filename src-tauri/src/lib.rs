@@ -81,6 +81,7 @@ pub fn run() {
             commands::retouch_version,
             commands::retouch_source,
             commands::set_retouch_gallery,
+            commands::delete_retouch_versions,
             commands::estimate_cost,
             commands::estimate_xy_cost,
             commands::enqueue_generation,

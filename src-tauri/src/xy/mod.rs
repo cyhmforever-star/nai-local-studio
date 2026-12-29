@@ -81,7 +81,10 @@ impl Change<'_> {
     fn apply(&self, recipe: &mut GenerationRecipe) {
         match *self {
             Self::SnippetId(id) => recipe.snippet_ids.push(id.to_owned()),
-            Self::Text(text) => append_prompt(&mut recipe.prompt, text),
+            Self::Text(text) => {
+                append_prompt(&mut recipe.prompt, text);
+                recipe.prompt_group = None;
+            }
             Self::Sampler(name) => recipe.sampler = name.into(),
             Self::Scale(scale) => recipe.scale = scale,
             Self::Steps(steps) => recipe.steps = steps,

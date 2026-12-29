@@ -1,0 +1,47 @@
+/* Compact views over the original text. Keep removal a separate keyboard target. */
+.library-prompt-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.prompt-tags, .prompt-tag-list {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.prompt-tag-list { width: 100%; }
+.prompt-tag-list[data-expanded="true"] {
+  max-height: 142px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 3px;
+  margin-block: -3px;
+}
+.prompt-tag {
+  display: inline-flex;
+  min-width: 0;
+  max-width: calc(50% - 3px);
+  align-items: center;
+  border-radius: 6px;
+  background: var(--selected);
+  color: var(--accent);
+}
+.prompt-tag:only-child, .prompt-tag-list[data-expanded="true"] .prompt-tag { max-width: 100%; }
+.prompt-tag button, .tag-more {
+  border-radius: 5px;
+  font-size: 12px;
+  min-height: 25px;
+  line-height: 1.35;
+  min-width: 0;
+}
+.tag-select { padding: 3px 2px 3px 7px; }
+.tag-select span, .library-tag, .active-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.prompt-tag-list[data-expanded="true"] .tag-select span { white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; }
+.tag-remove { flex: none; width: 25px; color: var(--muted); }
+.tag-more { color: var(--accent); gap: 3px; padding-inline: 6px; font-variant-numeric: tabular-nums; }
+.tag-remove svg, .tag-more svg { width: 13px; height: 13px; }
+.tag-select:enabled:hover, .tag-more:hover { color: var(--text); background: #8eb9ff24; }
+.tag-remove:enabled:hover { color: var(--danger); background: #ff9d9e17; }

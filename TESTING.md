@@ -1,5 +1,33 @@
 # Empirical Verification & Packaging Audit (`TESTING.md`)
 
+## 1.0.0 — current recipe, library edits and retouch history
+
+### Local checks on macOS arm64, 2026-12-29 UTC
+
+**736 offline tests passed.** Vitest passed 423 tests in 33 files. Rust passed 232 default tests and the separately selected high-entropy XY test. The release suite passed 80 tests. This count excludes reruns, browser checks and the standalone CLI diagnostic. TypeScript, the production frontend build, Rust formatting, locked offline Clippy with warnings denied and the macOS arm64 release build without bundling passed.
+
+| Area | Results |
+| --- | --- |
+| Active recipe | Repeated and missing Snippets, multiple copies of a Character Card, disabled characters, edits to copied and mounted items, paused Medium UC, and the confirmation before clearing both prompts. Older local recipes load without guessed sources. Generated requests, assistant inputs and portable XY metadata omit the source labels. |
+| Library | In a 20-item list the ninth Snippet stayed ninth after editing. Chromium and Edge reported the same vertical position before and after saving at 920×620 and 1440×920. Checked rename outside a search, late saves, retry after duplicate name, keyboard submission and focus under the sticky tabs. A nonpersistent macOS WKWebView also exercised all six categories. |
+| Tags | Exact occurrence removal, weighted phrases, quoted text, escaped commas, random choices, multiline Wildcards, CRLF offsets and IME composition. Checked selection and scrolling in a 101-tag field. |
+| Retouch | Single and mixed selections, explicit confirmation, cancel as initial focus, deleting a gallery pick, protecting an editing source, failed saves, stale refreshes and double clicks. Temporary archives exercise branch retention, directory changes, replacement files, missing or corrupted recovery records, rollback and reindexing. Browser tests use synthetic artwork and page-local preview IPC. |
+| Assistant | Simulated OS accounts, login failure before image upload, session cleanup and denial of tool and permission requests. A separate macOS diagnostic with outbound IP traffic blocked reached session creation in agy 1.6.4 with local sign-in. No model prompt or attachment was submitted. See [login isolation](docs/adr/0005-agy-login-isolation.md). |
+
+No personal gallery, installed studio app or paid API was used for regression. Live model output, billing, Windows sign-in and interactive operating-system upgrades remain unverified.
+
+### Recheck the 1.0.0 workflows
+
+Use the [offline commands](#reproduce-from-the-repository-root) and the browser prerequisites below. Each run uses a fresh browser context, blocks off-origin requests and writes evidence under `src-tauri/target/codex-checks/`. Library runs use ports 4201 and 4202. Retouch runs share port 4199 and should run in sequence.
+
+```bash
+pnpm build
+node scripts/verify-library.mjs --production
+node scripts/verify-library.mjs --production --edge
+node scripts/verify-retouch.mjs
+node scripts/verify-retouch.mjs --edge
+```
+
 ## 0.6.0 — retouch studio and button help
 
 ### Local results — 2026-12-29 UTC, macOS arm64

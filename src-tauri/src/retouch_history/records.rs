@@ -2,7 +2,7 @@
 //! immutable sidecar, never alpha-channel metadata, is the recovery source.
 use super::{check_dir, history_prefix, target_path, valid_id, visibility::Picks, DIRECTORY};
 use crate::{
-    archive::{self, db_path, publish_staged_file, read_regular_file},
+    archive::{self, db_path, json_field, missing, publish_staged_file, read_regular_file},
     db::StudioDb,
     domain::{ArchivedImage, GenerationRecipe, ModelId, ResolvedPrompt},
     metadata::png_dimensions,
@@ -220,6 +220,17 @@ impl Record {
         let row = archive::IndexRow::new(image, &self.png_sha256)?;
         let mut conn = db.connection();
         let tx = conn.transaction()?;
+        // A separate scan can have indexed this version while we read its
+        // bytes, then the user deleted it. Check both entries under the same
+        // lock as deletion so a stale scan cannot revive a removed record.
+        let path = Path::new(&image.path);
+        if !fs::symlink_metadata(path).is_ok_and(|file| file.is_file())
+            || !fs::symlink_metadata(path.with_extension("json")).is_ok_and(|file| file.is_file())
+        {
+            // A worker must retain its staged bytes for a local-only retry.
+            // Only the scanner may skip a version that disappeared.
+            return Err(missing());
+        }
         if !row.insert(&tx, false)? {
             let identical: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM archived_images a JOIN retouch_history h ON h.archive_id=a.id
@@ -255,6 +266,65 @@ impl Record {
         tx.commit()?;
         Ok(true)
     }
+}
+
+/// Recreate the immutable sidecar from SQLite. Checking just the PNG against
+/// the digest in the adjacent JSON would trust a substituted pair of files.
+pub(super) fn verify_for_deletion(db: &StudioDb, id: &str, path: &Path) -> StudioResult<String> {
+    let (record, size) = db
+        .connection()
+        .query_row(
+            "SELECT a.png_sha256, a.width, a.height, json_quote(a.model) AS model_json,
+                a.recipe_json, a.resolved_json, h.root_id, h.root_filename, h.root_sha256,
+                h.group_id, h.ordinal, h.role, h.draft_json
+             FROM archived_images a JOIN retouch_history h ON h.archive_id=a.id
+             WHERE a.id=?1 AND a.path=?2 AND a.png_sha256 IS NOT NULL
+               AND h.source_id=json_extract(h.draft_json, '$.sourceId')",
+            params![id, db_path(path)?],
+            |row| {
+                let origin = match row.get::<_, Option<String>>("root_filename")? {
+                    Some(filename) => Some(Origin {
+                        filename,
+                        sha256: row.get("root_sha256")?,
+                    }),
+                    None => None,
+                };
+                Ok((
+                    Record {
+                        format: 1,
+                        id: id.into(),
+                        png_sha256: row.get("png_sha256")?,
+                        root_id: row.get("root_id")?,
+                        origin,
+                        group_id: row.get("group_id")?,
+                        ordinal: row.get("ordinal")?,
+                        role: row.get("role")?,
+                        draft: json_field(row, "draft_json")?,
+                        model: json_field(row, "model_json")?,
+                        recipe: json_field(row, "recipe_json")?,
+                        resolved: json_field(row, "resolved_json")?,
+                    },
+                    (row.get("width")?, row.get("height")?),
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(missing)?;
+    let mismatch =
+        || StudioError::Validation("所选微调版本的图片或记录已被更改，未删除任何版本。".into());
+    let png = read_regular_file(path)?;
+    if png_dimensions(&png)? != size || image_sha256(&png) != record.png_sha256 {
+        return Err(mismatch());
+    }
+    drop(png);
+    let expected = serde_json::to_vec(&record).map_err(|_| StudioError::Database)?;
+    let manifest = path.with_extension("json");
+    if fs::symlink_metadata(&manifest)?.len() != expected.len() as u64
+        || read_regular_file(&manifest)? != expected
+    {
+        return Err(mismatch());
+    }
+    Ok(record.png_sha256)
 }
 
 pub(crate) fn archive_version(
@@ -313,7 +383,11 @@ pub(crate) fn reindex(db: &StudioDb, root: &Path) -> StudioResult<usize> {
     if check_dir(&dir).is_err() {
         return Ok(0);
     }
-    let picks = Picks::read(&dir).unwrap_or_default();
+    let picks = {
+        // Deletion can replace the recovery file while publishing a batch.
+        let _guard = db.connection();
+        Picks::read(&dir).unwrap_or_default()
+    };
     let mut count = 0;
     for file in fs::read_dir(&dir)? {
         let file = file?;
@@ -355,9 +429,14 @@ pub(crate) fn reindex(db: &StudioDb, root: &Path) -> StudioResult<usize> {
             |row| row.get(0),
         )?;
         if !occupied {
-            let image = record.image(&png_path, size)?;
-            count +=
-                usize::from(record.insert(db, &image, picks.contains(id, &record.png_sha256))?);
+            let Ok(image) = record.image(&png_path, size) else {
+                continue;
+            };
+            match record.insert(db, &image, picks.contains(id, &record.png_sha256)) {
+                Ok(added) => count += usize::from(added),
+                Err(StudioError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(count)

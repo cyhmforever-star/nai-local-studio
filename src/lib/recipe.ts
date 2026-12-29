@@ -729,6 +729,7 @@ export function expandXyRecipesLocal(spec: XySweepSpec, snippets: readonly Snipp
           const text = literal ? val.slice(5) : val
           if (!/[^,\s]/.test(text)) throw { code: 'Validation', data: '请填写 XY 词条内容' }
           r.prompt = appendPrompt(r.prompt, text)
+          delete r.promptGroup
         }
         break
       }

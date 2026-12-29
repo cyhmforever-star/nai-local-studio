@@ -111,8 +111,8 @@
 .library-panel .form-actions button { min-height: 32px; font-size: 13px; }
 .library-panel .form-actions button[type="submit"] { color: var(--accent); }
 .library-panel .library-card {
-  gap: 6px;
-  padding: 9px 11px 11px;
+  gap: 5px;
+  padding: 5px 9px 9px;
   border: 1px solid var(--border);
   border-radius: 9px;
   background: var(--raised);
@@ -120,6 +120,19 @@
 .library-panel .library-card.selected {
   border-color: color-mix(in srgb, var(--mint) 60%, transparent);
 }
+.library-panel .library-card.editing {
+  border-color: var(--accent);
+}
+.library-card .library-editor { border: 0; }
+.library-card .library-editor-toggle { padding-inline: 0; min-height: 28px; }
+.library-card .compact-form { padding: 0; gap: 6px; }
+.library-panel .compact-form textarea {
+  padding: 6px 8px;
+  line-height: 1.5;
+  max-height: 32vh;
+}
+.library-panel .compact-form .subtle-note { font-size: 12px; line-height: 1.4; }
+.library-panel .library-list { gap: 7px; }
 .library-panel .library-card-title {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
@@ -144,11 +157,16 @@
 .library-panel .library-card-badges:empty { display: none; }
 .library-panel .library-card-badges > * { font-size: 12px; }
 .library-panel .library-reference-fee { color: var(--gold); line-height: 1.5; }
-.library-panel .library-card-main {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 3px;
+.library-panel .library-preview { display: flex; gap: 5px; align-items: center; }
+.library-panel .library-tag {
+  font-size: 12px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: #c4d4ef;
+  background: #172132;
+  user-select: text;
 }
+.library-panel .library-tag:first-child:not(:last-child) { flex-shrink: 0; max-width: 49%; }
 .library-panel .library-excerpt {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -157,31 +175,28 @@
   color: var(--muted);
   user-select: text;
 }
-.library-panel .library-excerpt[data-clipped="true"] {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
-}
 .library-panel .library-expand {
   color: var(--accent);
-  justify-self: start;
-  gap: 3px;
-  font-size: 13px;
-  min-height: 26px;
+  margin-left: auto;
+  flex: none;
+  gap: 1px;
+  font-size: 12px;
+  min-height: 25px;
+  padding-inline: 3px;
 }
-.library-panel .library-expand:hover { text-decoration: underline; }
+.library-panel .library-expand:hover { background: var(--selected); }
 .library-panel .library-expand svg { width: 14px; height: 14px; }
-.library-panel .library-card-actions { margin-top: 3px; }
+.library-panel .library-card-actions { margin-top: 2px; }
 .library-panel .library-card-actions .chip-btn {
-  min-height: 32px;
+  min-height: 28px;
   max-width: 100%;
-  padding-inline: 10px;
-  gap: 5px;
-  font-size: 13px;
+  padding: 3px 8px;
+  gap: 4px;
+  font-size: 12px;
   white-space: normal;
   overflow-wrap: anywhere;
 }
+.library-panel .library-card-actions .library-copy { padding-inline: 7px; color: var(--muted); }
 
 /* Save and confirmation dialogs scroll content independently of their actions. */
 dialog.library-dialog[open] {

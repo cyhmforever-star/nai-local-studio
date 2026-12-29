@@ -42,9 +42,14 @@ _Avoid_: free credits, trial quota
 A local policy that conservatively estimates Anlas consumption (accounting for subscription tier, Opus free eligibility, resolution, steps, uncached Vibe encoding, multi-vibe count, and Precise Reference usage) and blocks or warns before paid Anlas are spent. The service determines actual charges.
 _Avoid_: quota limiter
 
-**Snippet**:
-A named, reusable fragment of prompt tags (such as an artist mix or aesthetic Framing string) stored locally for one-click insertion or XY Matrix Sweep comparison.
+**Snippet** (词条) is a named, reusable fragment of prompt text stored locally for mounting, insertion or XY Matrix Sweep comparison.
 _Avoid_: template, macro
+
+**Mounted Snippet** (挂载词条) is a library entry referenced by ID in a Generation Recipe. Each run reads its current text when execution starts. Inserting a Snippet instead copies the text once.
+
+**Prompt Tag** (提示词标签) is a selectable span of authored text. It can include several comma-separated words inside a weight group, quotation or randomizer. Identical spans at different positions remain separate.
+
+**Library Source** (素材来源) records the ID and name of a Character Card or Prompt Group when copied into a local recipe. Renaming or deleting the original leaves the copy intact.
 
 **Text Preset**:
 A named, locally stored copy of authored text, classified as an Artist String, Prompt Group, or Wardrobe Outfit. Applying it copies text into a Generation Recipe; it creates no live link to the library.

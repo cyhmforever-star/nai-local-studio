@@ -51,27 +51,75 @@
 }
 .right-tab-content[hidden] { display: none; }
 
-.mounted-snippets-bar, .syntax-pills-row, .character-badge-group, .coords-toggle-bar {
+.syntax-pills-row, .character-badge-group, .coords-toggle-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
 }
-.mounted-label, .syntax-pill {
+.syntax-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   color: var(--muted);
   font-size: 13px;
 }
-.mounted-label svg { color: var(--accent); }
-.mounted-snippets-bar .chip-btn {
-  max-width: 100%;
-  white-space: normal;
-  text-align: left;
-  overflow-wrap: anywhere;
-  line-height: 1.5;
+/* Recipe links: edit the name side of a chip, detach with its separate ×. */
+.active-recipe { min-width: 0; padding-bottom: 11px; border-bottom: 1px solid var(--border); }
+.active-recipe-heading, .active-recipe-heading h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
+.active-recipe-heading { justify-content: space-between; color: var(--muted); font-size: 12px; min-height: 24px; }
+.active-recipe-heading h3 { color: var(--text); font-weight: 600; font-size: 14px; }
+.active-recipe-heading svg, .active-recipe-toggle { color: var(--accent); }
+.active-recipe-toggle { min-height: 24px; gap: 4px; }
+.active-recipe-toggle[data-warning="true"] { color: var(--danger); }
+.active-recipe-toggle:hover { color: var(--text); }
+.active-recipe-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.active-recipe-list { display: grid; gap: 6px; margin-top: 6px; grid-template-columns: minmax(0, 1fr); }
+.active-recipe-row {
+  display: grid;
+  grid-template-columns: 4em minmax(0, 1fr);
+  gap: 8px;
+  font-size: 12px;
+  --item-color: var(--accent);
+}
+.active-recipe-label { color: var(--muted); line-height: 26px; }
+.active-recipe-items { display: flex; flex-wrap: wrap; gap: 5px; }
+.mounted-snippets-bar { --item-color: var(--mint); }
+.active-item, .active-unavailable {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 6px;
+  color: var(--item-color);
+  background: color-mix(in srgb, var(--item-color) 10%, transparent);
+}
+.active-unavailable { --item-color: var(--danger); min-height: 26px; padding: 0 7px; }
+.active-item[data-enabled="false"] { --item-color: var(--muted); }
+.active-role-status { color: var(--muted); }
+.active-item[data-enabled="false"] .active-role-status { color: var(--gold); }
+.active-item button { min-height: 26px; border-radius: 5px; }
+.active-item-edit { gap: 4px; min-width: 0; padding: 0 3px 0 7px; }
+.active-item-edit svg, .active-item-remove svg, .active-unavailable svg { height: 13px; width: 13px; }
+.active-item-remove { width: 25px; flex: none; color: var(--muted); }
+.active-item-edit:enabled:hover, .active-unavailable:hover {
+  background: color-mix(in srgb, var(--item-color) 15%, transparent);
+  color: var(--text);
+}
+.active-item-remove:enabled:hover { background: #ff9d9e17; color: var(--danger); }
+.character-source {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.character-source strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--accent); font-weight: 550; }
 .right-inspector .base-prompts { gap: 16px; }
 .prompt-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; }
 .prompt-editor-header {

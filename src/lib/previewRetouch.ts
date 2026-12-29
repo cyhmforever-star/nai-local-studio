@@ -92,6 +92,7 @@ function prepare(draft: RetouchDraft, source: ArchivedImage, rootId: string, dir
     effort: model === 'nai-diffusion-5-full-medium' ? 'medium' : 'high',
     prompt: redraw ? draft.prompt : source.resolved.prompt,
     negativePrompt: redraw ? draft.negativePrompt : source.resolved.negativePrompt,
+    promptGroup: undefined,
     characters: structuredClone(source.resolved.characters),
     negativeVerbatim: true, furryMode: false, autoText: false, transparent: false,
     img2img: null, vibes: [], preciseReferences: [], snippetIds: [],
@@ -172,6 +173,7 @@ function mockAssistant(request: AssistantRequest, source: ArchiveEntry, sessionI
 interface PreviewHost {
   dir(): string
   archive(): ArchivedImage[]
+  removeArchived(ids: ReadonlySet<string>): void
   queue(): QueueItem[]
   quote(recipe: GenerationRecipe): CostEstimate
   submit(recipe: GenerationRecipe, token: string | null): QueueItem
@@ -233,6 +235,35 @@ export function createPreviewRetouch(host: PreviewHost) {
     async setGallery(ids, inGallery) {
       const rows = ids.map(id => versions.get(source(id).id) ?? invalid('这张作品不是微调结果。'))
       for (const row of rows) row.inGallery = inGallery
+    },
+    async deleteVersions(ids) {
+      if (!Array.isArray(ids)) invalid('请提供待删除的微调版本编号列表。')
+      const selected = new Set(ids)
+      if (!selected.size) return null
+      // Validate the whole batch in the current archive before changing any state.
+      const found = new Set<string>()
+      const groups = new Set<string>()
+      for (const image of host.archive()) {
+        if (!selected.has(image.id) || !image.isRetouch || !current(image)) continue
+        const meta = versions.get(image.id)
+        if (!meta) continue
+        found.add(image.id)
+        groups.add(meta.groupId)
+      }
+      if (found.size !== selected.size) throw { code: 'NotFound', data: 'Archived image' } satisfies StudioError
+      for (const row of host.queue()) {
+        const recovering = 'localRetryOnly' in row && row.localRetryOnly === true
+        if (!recovering && !['Pending', 'Running', 'Paused'].includes(row.status)) continue
+        const edit = jobs.get(row.recipe)
+        if (groups.has(row.id) || (edit && selected.has(edit.draft.sourceId))) {
+          invalid('所选微调版本仍有关联的队列任务，请先完成或移除相关任务后再删除。')
+        }
+      }
+      // Keep descendants, completed queue rows and request receipts independent.
+      host.removeArchived(selected)
+      for (const id of selected) versions.delete(id)
+      for (const [id, session] of sessions) if (selected.has(session.sourceId)) sessions.delete(id)
+      return null
     },
     async ask(request) {
       if (!request.consent) invalid('请先确认助手的数据和额度提示。')
