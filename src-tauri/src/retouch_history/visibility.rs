@@ -77,16 +77,20 @@ impl Picks {
         Ok(())
     }
 
-    pub(super) fn prepare(&self, dir: &Path) -> StudioResult<tempfile::NamedTempFile> {
-        check_dir(dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    pub(super) fn encode(&self) -> StudioResult<Vec<u8>> {
         let bytes = serde_json::to_vec(self).map_err(|_| StudioError::Database)?;
         if bytes.len() > MAX_PICK_BYTES {
             return Err(StudioError::Validation(
                 "本目录的微调展示记录已达容量上限。".into(),
             ));
         }
-        tmp.write_all(&bytes)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn prepare(&self, dir: &Path) -> StudioResult<tempfile::NamedTempFile> {
+        check_dir(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&self.encode()?)?;
         tmp.as_file().sync_all()?;
         Ok(tmp)
     }

@@ -201,7 +201,7 @@ fn selection_publication_and_rollback_never_overwrite_a_new_file() {
     let gallery = dir.join(PICKS);
     let mut staged = Staged::default();
     fs::write(&gallery, b"external data").unwrap();
-    assert!(staged.publish(&dir, &Picks::default(), None).is_err());
+    assert!(staged.publish(&dir, Picks::default(), None).is_err());
     staged.restore(&dir).unwrap();
     assert_eq!(fs::read(&gallery).unwrap(), b"external data");
     let image = dir.join("fixture.png");
@@ -215,4 +215,57 @@ fn selection_publication_and_rollback_never_overwrite_a_new_file() {
     assert!(staged.restore(&dir).is_err());
     assert_eq!(fs::read(&image).unwrap(), b"replacement");
     assert_eq!(fs::read(&backup).unwrap(), PNG);
+}
+
+#[test]
+fn rollback_restores_exact_gallery_bytes_after_reusing_a_just_vacated_name() {
+    let tmp = tempdir().unwrap();
+    let dir = history_dir(&fs::canonicalize(tmp.path()).unwrap()).unwrap();
+    let gallery = dir.join(PICKS);
+    let original = b"{\n  \"selected\": {}\n}\n";
+    fs::write(&gallery, original).unwrap();
+    #[cfg(windows)]
+    {
+        // Deliberately separate the old creation time from the temporary
+        // file's time even when Windows caches a just-vacated filename.
+        use std::os::windows::fs::FileTimesExt;
+        let file = fs::File::options().write(true).open(&gallery).unwrap();
+        file.set_times(fs::FileTimes::new().set_created(SystemTime::UNIX_EPOCH))
+            .unwrap();
+    }
+    let mut staged = Staged::default();
+    let old = Identity::read(&gallery).unwrap();
+    staged.publish(&dir, Picks::default(), Some(&old)).unwrap();
+    assert_eq!(
+        fs::read(&gallery).unwrap(),
+        Picks::default().encode().unwrap()
+    );
+    staged.restore(&dir).unwrap();
+    assert_eq!(fs::read(&gallery).unwrap(), original);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+fn rollback_preserves_external_edits_even_at_the_same_length_and_timestamp() {
+    let tmp = tempdir().unwrap();
+    let dir = history_dir(&fs::canonicalize(tmp.path()).unwrap()).unwrap();
+    let gallery = dir.join(PICKS);
+    let original = b"{ \"selected\": {} }";
+    fs::write(&gallery, original).unwrap();
+    let mut staged = Staged::default();
+    let old = Identity::read(&gallery).unwrap();
+    staged.publish(&dir, Picks::default(), Some(&old)).unwrap();
+    let backup = staged.files[0].1.to_path_buf();
+    let timestamp = fs::metadata(&gallery).unwrap().modified().unwrap();
+    let replacement = vec![b'x'; fs::read(&gallery).unwrap().len()];
+    fs::write(&gallery, &replacement).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&gallery)
+        .unwrap()
+        .set_modified(timestamp)
+        .unwrap();
+    assert!(staged.restore(&dir).is_err());
+    assert_eq!(fs::read(&gallery).unwrap(), replacement);
+    assert_eq!(fs::read(backup).unwrap(), original);
 }

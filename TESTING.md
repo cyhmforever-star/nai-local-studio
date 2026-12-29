@@ -4,7 +4,9 @@
 
 ### Local checks on macOS arm64, 2026-12-29 UTC
 
-**736 offline tests passed.** Vitest passed 423 tests in 33 files. Rust passed 232 default tests and the separately selected high-entropy XY test. The release suite passed 80 tests. This count excludes reruns, browser checks and the standalone CLI diagnostic. TypeScript, the production frontend build, Rust formatting, locked offline Clippy with warnings denied and the macOS arm64 release build without bundling passed.
+**738 offline tests passed.** Vitest passed 423 tests in 33 files. Rust passed 234 default tests and the separately selected high-entropy XY test. The release suite passed 80 tests. This count excludes reruns, browser checks and the standalone CLI diagnostic. TypeScript, the production frontend build, Rust formatting, locked offline Clippy with warnings denied and the macOS arm64 release build without bundling passed.
+
+Two jsdom cases timed out on a busy local rerun. Both passed three isolated runs and the full suite passed with `VITEST_MAX_WORKERS=4` and unchanged timeouts. A Windows CI failure during a simulated database commit failure led to two extra rollback tests. They check byte-for-byte recovery after reusing the gallery filename and preservation of external edits even at the same size and modification time.
 
 | Area | Results |
 | --- | --- |

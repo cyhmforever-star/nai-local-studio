@@ -8,7 +8,7 @@ use super::{
     DIRECTORY,
 };
 use crate::{
-    archive::{db_path, missing, sync_archive_dir},
+    archive::{db_path, missing, read_regular_file, sync_archive_dir},
     StudioCore, StudioError, StudioResult,
 };
 use rusqlite::{params, Connection};
@@ -46,6 +46,10 @@ impl Identity {
         if !info.is_file() || fs::canonicalize(path)? != path {
             return Err(changed());
         }
+        Self::from_metadata(info)
+    }
+
+    fn from_metadata(info: fs::Metadata) -> StudioResult<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(unix)]
@@ -79,6 +83,28 @@ impl Identity {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+struct PublishedPicks {
+    file: fs::File,
+    expected: Picks,
+}
+
+impl PublishedPicks {
+    fn undo(self, path: &Path) -> StudioResult<()> {
+        // A reused name can inherit the previous file's creation time on
+        // Windows. Compare with the handle we kept across publication, never
+        // with the timestamps of the temporary name or just the new path.
+        let published = Identity::from_metadata(self.file.metadata()?)?;
+        if Identity::read(path)? != published
+            || read_regular_file(path)? != self.expected.encode()?
+        {
+            return Err(changed());
+        }
+        drop(self.file);
+        fs::remove_file(path)?;
+        Ok(())
     }
 }
 
@@ -132,7 +158,7 @@ impl Version<'_> {
 #[derive(Default)]
 struct Staged {
     files: Vec<(PathBuf, TempPath, Identity)>,
-    published: Option<Identity>,
+    published: Option<PublishedPicks>,
 }
 
 impl Staged {
@@ -162,17 +188,25 @@ impl Staged {
     fn publish(
         &mut self,
         dir: &Path,
-        picks: &Picks,
+        picks: Picks,
         original: Option<&Identity>,
     ) -> StudioResult<()> {
         let path = dir.join(PICKS);
-        let tmp = picks.prepare(dir)?;
+        // Close the writer before comparing file times. Keep a read-only
+        // handle to the actual file in case the database commit fails.
+        let tmp = picks.prepare(dir)?.into_temp_path();
+        let file = fs::File::open(&tmp)?;
+        if Identity::read(&tmp)? != Identity::from_metadata(file.metadata()?)? {
+            return Err(changed());
+        }
         if let Some(expected) = original {
             self.stage(dir, &path, expected)?;
         }
-        let identity = Identity::read(tmp.path())?;
         tmp.persist_noclobber(&path).map_err(|err| err.error)?;
-        self.published = Some(identity);
+        self.published = Some(PublishedPicks {
+            file,
+            expected: picks,
+        });
         Ok(())
     }
 
@@ -183,9 +217,7 @@ impl Staged {
         check_dir(dir)?;
         let mut failed = false;
         if let Some(published) = self.published {
-            let path = dir.join(PICKS);
-            failed |= !Identity::read(&path).is_ok_and(|id| id == published)
-                || fs::remove_file(&path).is_err();
+            failed |= published.undo(&dir.join(PICKS)).is_err();
         }
         for (original, hidden, verified) in self.files.into_iter().rev() {
             failed |= !Identity::read(&hidden).is_ok_and(|id| id == verified)
@@ -246,7 +278,7 @@ impl Staged {
             self.stage(dir, &version.path.with_extension("json"), &version.record)?;
         }
         if picks != old {
-            self.publish(dir, &picks, pick_file.as_ref())?;
+            self.publish(dir, picks, pick_file.as_ref())?;
         }
         sync_archive_dir(dir)?;
         tx.commit()?;
