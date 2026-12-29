@@ -2,7 +2,7 @@
 //! local output, even after restart, source deletion or credential rotation.
 use super::{staging_failure, Failure, Request};
 use crate::{
-    domain::{ModelId, QueueItem, QueueStatus},
+    domain::{CostEstimate, ModelId, QueueItem, QueueStatus},
     metadata::extract_raw_metadata,
     protocol::presets::MAX_SEED,
     queue::{
@@ -28,6 +28,13 @@ use uuid::Uuid;
 struct ResponseInfo {
     roles: Vec<String>,
     interrupted: bool,
+}
+
+fn uses_free_generation(quote: &CostEstimate) -> bool {
+    quote
+        .line_items
+        .iter()
+        .any(|line| line.label == "Opus free generation" && line.quantity > 0)
 }
 
 /// Variations can return in a different order or as a partial group. Never
@@ -100,8 +107,8 @@ async fn generate_and_stage(
         scope,
         id: &item.id,
         model,
-        paid: true,
-        discounted: false,
+        paid: quote.total_anlas > 0,
+        discounted: uses_free_generation(&quote),
         deferred_refresh,
     };
     request.check()?;

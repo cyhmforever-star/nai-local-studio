@@ -4,8 +4,8 @@
 mod plan;
 mod request;
 
-pub(crate) use plan::quote_with_recipe;
-pub use plan::{estimate, estimate_with_resolved};
+pub(crate) use plan::quote_with_recipe_account;
+pub use plan::{estimate, estimate_with_account, estimate_with_resolved};
 pub use request::{prepare, prepare_with_resolved};
 
 use crate::{

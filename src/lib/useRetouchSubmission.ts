@@ -9,13 +9,14 @@ interface Submission {
   account: AccountState | null
   guardrail: boolean
   ready: boolean
+  usePaid?: boolean
   onAccepted: (row: QueueRow) => void
 }
 
-export function useRetouchSubmission({ ipc, draft, account, guardrail, ready, onAccepted }: Submission) {
+export function useRetouchSubmission({ ipc, draft, account, guardrail, ready, usePaid = false, onAccepted }: Submission) {
   const [revision, setRevision] = useState(0)
-  const key = useMemo(() => ({ ipc, draft, account, guardrail, ready, revision }),
-    [ipc, draft, account, guardrail, ready, revision])
+  const key = useMemo(() => ({ ipc, draft, account, guardrail, ready, usePaid, revision }),
+    [ipc, draft, account, guardrail, ready, usePaid, revision])
   const [quote, setQuote] = useState<{ key: typeof key, estimate: CostEstimate | null, error: string }>()
   const [approval, setApproval] = useState<{ key: typeof key, estimate: CostEstimate }>()
   const [failure, setFailure] = useState<{ draft: RetouchDraft, message: string, uncertain: boolean }>()
@@ -28,7 +29,7 @@ export function useRetouchSubmission({ ipc, draft, account, guardrail, ready, on
     let active = true
     const timer = window.setTimeout(async () => {
       try {
-        const { totalAnlas, lineItems } = await ipc.estimate(draft)
+        const { totalAnlas, lineItems } = await (usePaid ? ipc.estimate(draft, true) : ipc.estimate(draft))
         // Never take an approval token from a passive estimate.
         if (active) setQuote({ key, estimate: { totalAnlas, lineItems, allowPaidSpendToken: null }, error: '' })
       } catch (err) {
@@ -51,7 +52,7 @@ export function useRetouchSubmission({ ipc, draft, account, guardrail, ready, on
     setBusy(true)
     setFailure(undefined)
     try {
-      const row = await ipc.enqueue(draft, token)
+      const row = await (usePaid ? ipc.enqueue(draft, token, true) : ipc.enqueue(draft, token))
       accepted.current = draft.requestId
       setApproval(undefined)
       onAccepted(row)

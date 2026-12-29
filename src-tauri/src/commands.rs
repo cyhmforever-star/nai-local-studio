@@ -506,8 +506,12 @@ pub fn adjust_tag_weight(
 pub async fn estimate_retouch_cost(
     core: State<'_, StudioCore>,
     draft: RetouchDraft,
+    use_paid: Option<bool>,
 ) -> Result<CostEstimate, StudioError> {
-    blocking(core, move |core| core.estimate_retouch_cost(&draft)).await
+    blocking(core, move |core| {
+        core.estimate_retouch_cost_with_billing(&draft, use_paid.unwrap_or(false))
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -515,9 +519,14 @@ pub async fn enqueue_retouch(
     core: State<'_, StudioCore>,
     draft: RetouchDraft,
     allow_paid_spend_token: Option<String>,
+    use_paid: Option<bool>,
 ) -> Result<QueueSummary, StudioError> {
     blocking(core, move |core| {
-        let item = core.enqueue_retouch(draft, allow_paid_spend_token)?;
+        let item = core.enqueue_retouch_with_billing(
+            draft,
+            allow_paid_spend_token,
+            use_paid.unwrap_or(false),
+        )?;
         summarize_queue(Some(&core), vec![item])
             .pop()
             .ok_or(StudioError::Database)

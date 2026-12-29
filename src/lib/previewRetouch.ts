@@ -68,6 +68,7 @@ export interface PreviewJob {
   rootId: string
   dir: string
   roles: string[]
+  usePaid: boolean
 }
 
 function prepare(draft: RetouchDraft, source: ArchivedImage, rootId: string, dir: string): PreviewJob {
@@ -130,7 +131,7 @@ function prepare(draft: RetouchDraft, source: ArchivedImage, rootId: string, dir
   const price = lines.reduce((sum, line) => sum + line.totalAnlas, 0)
   const roles = tool === 'background' ? ['原图抠像', '生成补全', '融合']
     : Array.from({ length: count }, (_, i) => '结果 ' + (i + 1))
-  return { id, draft, recipe, lines, price, rootId, dir, roles }
+  return { id, draft, recipe, lines, price, rootId, dir, roles, usePaid: false }
 }
 
 function mockRegion(request: AssistantRequest, source: ArchiveEntry): Region | null {
@@ -175,8 +176,8 @@ interface PreviewHost {
   archive(): ArchivedImage[]
   removeArchived(ids: ReadonlySet<string>): void
   queue(): QueueItem[]
-  quote(recipe: GenerationRecipe): CostEstimate
-  submit(recipe: GenerationRecipe, token: string | null): QueueItem
+  quote(recipe: GenerationRecipe, usePaid?: boolean): CostEstimate
+  submit(recipe: GenerationRecipe, token: string | null, usePaid?: boolean): QueueItem
 }
 
 export function createPreviewRetouch(host: PreviewHost) {
@@ -197,9 +198,10 @@ export function createPreviewRetouch(host: PreviewHost) {
   function summary({ recipe: _, ...entry }: ArchivedImage) {
     return entry
   }
-  function job(draft: RetouchDraft) {
+  function job(draft: RetouchDraft, usePaid = false) {
     const image = source(draft.sourceId)
     const prepared = prepare(structuredClone(draft), image, versions.get(image.id)?.rootId ?? image.id, host.dir())
+    prepared.usePaid = usePaid
     jobs.set(prepared.recipe, prepared)
     return prepared
   }
@@ -208,20 +210,27 @@ export function createPreviewRetouch(host: PreviewHost) {
     return meta ? structuredClone({ ...meta, image: summary(image) }) : null
   }
   const ipc: RetouchIpc = {
-    async estimate(draft) {
-      return host.quote(job(draft).recipe)
+    async estimate(draft, usePaid = false) {
+      const prepared = job(draft, usePaid)
+      const quote = host.quote(prepared.recipe, usePaid)
+      prepared.lines = quote.lineItems
+      prepared.price = quote.totalAnlas
+      return quote
     },
-    async enqueue(draft, token = null) {
+    async enqueue(draft, token = null, usePaid = false) {
       const id = jobId(draft.requestId)
-      const digest = bindPreviewToken(id, JSON.stringify(draft))
+      const digest = bindPreviewToken(id, usePaid ? JSON.stringify([draft, true]) : JSON.stringify(draft))
       if (receipts.has(id)) {
         if (receipts.get(id) !== digest) invalid('同一编号不能提交不同的修改。')
         const row = host.queue().find(item => item.id === id)
         if (!row) throw { code: 'MaybeProcessed', data: '请求已处理。' } satisfies StudioError
         return structuredClone(row)
       }
-      const prepared = job(draft)
-      const row = host.submit(prepared.recipe, token)
+      const prepared = job(draft, usePaid)
+      const quote = host.quote(prepared.recipe, usePaid)
+      prepared.lines = quote.lineItems
+      prepared.price = quote.totalAnlas
+      const row = host.submit(prepared.recipe, token, usePaid)
       receipts.set(id, digest)
       return structuredClone(row)
     },

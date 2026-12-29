@@ -1,9 +1,10 @@
 use super::{is_local, uses_generation, EMOTIONS};
+use crate::domain::AccountState;
 use crate::{
     domain::{CostEstimate, GenerationRecipe, ModelId},
     imaging::{validate_dimensions_and_samples, MAX_PIXELS},
     metadata::png_dimensions,
-    pricing::{add, per_sample, AREA, OPUS_FREE_MAX_PIXELS, STEP_AREA},
+    pricing::{add, free_sample, per_sample, AREA, OPUS_FREE_MAX_PIXELS, STEP_AREA},
     protocol::presets::{GenerationPlan, MAX_SEED},
     retouch::{RetouchDraft, RetouchTool},
     retouch_pixels, StudioError, StudioResult,
@@ -225,6 +226,30 @@ pub fn estimate_with_resolved(
         .map(|(quote, _)| quote)
 }
 
+/// Account-aware variant used by the desktop queue. The compatibility wrapper
+/// above intentionally keeps the old no-account pricing contract for offline
+/// callers and tests.
+pub fn estimate_with_account(
+    draft: &RetouchDraft,
+    source_png: &[u8],
+    source_recipe: Option<&GenerationRecipe>,
+    source_resolved: bool,
+    scope: Uuid,
+    account: Option<&AccountState>,
+    use_paid: bool,
+) -> StudioResult<CostEstimate> {
+    quote_with_recipe_account(
+        draft,
+        source_png,
+        source_recipe,
+        source_resolved,
+        scope,
+        account,
+        use_paid,
+    )
+    .map(|(quote, _)| quote)
+}
+
 /// The pending queue row displays the very same portable settings it priced.
 pub(crate) fn quote_with_recipe(
     draft: &RetouchDraft,
@@ -233,15 +258,69 @@ pub(crate) fn quote_with_recipe(
     source_resolved: bool,
     scope: Uuid,
 ) -> StudioResult<(CostEstimate, GenerationRecipe)> {
+    quote_with_recipe_account(
+        draft,
+        source_png,
+        source_recipe,
+        source_resolved,
+        scope,
+        None,
+        false,
+    )
+}
+
+/// Build a retouch quote and apply the same one-sample Opus free window used by
+/// ordinary generation. Any remaining base cost stays in the Anlas estimate,
+/// so a retouch can consume the free battery and Anlas in the same submission.
+pub(crate) fn quote_with_recipe_account(
+    draft: &RetouchDraft,
+    source_png: &[u8],
+    source_recipe: Option<&GenerationRecipe>,
+    source_resolved: bool,
+    scope: Uuid,
+    account: Option<&AccountState>,
+    use_paid: bool,
+) -> StudioResult<(CostEstimate, GenerationRecipe)> {
     let Plan { recipe, mut quote } = Plan::new(draft, source_png, source_recipe)?;
+    let mut free_samples = 0;
+    if !use_paid && uses_generation(draft.tool) {
+        let plan = GenerationPlan::new(&recipe)?;
+        if recipe.n_samples == 1 && free_sample(&plan, account) {
+            free_samples = 1;
+        }
+    }
+    if free_samples > 0 {
+        // Generation tools have one positive-cost line. Move the waived sample
+        // out of it and record the reduction explicitly for the UI and token.
+        if let Some(index) = quote.line_items.iter().position(|line| line.unit_anlas > 0) {
+            let (unit_anlas, waived) = {
+                let line = &mut quote.line_items[index];
+                let waived = free_samples.min(line.quantity);
+                line.quantity -= waived;
+                line.total_anlas -= line.unit_anlas * u64::from(waived);
+                (line.unit_anlas, waived)
+            };
+            quote.total_anlas -= unit_anlas * u64::from(waived);
+            quote.line_items.insert(
+                0,
+                crate::domain::CostLineItem {
+                    label: "Opus free generation".into(),
+                    quantity: waived,
+                    unit_anlas: 0,
+                    total_anlas: 0,
+                },
+            );
+        }
+        quote.line_items.retain(|line| line.quantity > 0);
+    }
     let mut hash = Sha256::new();
     hash.update(b"nai-studio/retouch/anlas/v1\0");
     hash.update(scope.as_bytes());
     hash.update(Sha256::digest(source_png));
     hash.update([u8::from(source_resolved)]);
-    serde_json::to_writer(&mut hash, &(draft, &recipe, &quote.line_items))
+    serde_json::to_writer(&mut hash, &(draft, &recipe, &quote.line_items, use_paid))
         .map_err(|_| invalid("无法确认本次微调的预计费用。"))?;
-    quote.allow_paid_spend_token = Some(hex::encode(hash.finalize()));
+    quote.allow_paid_spend_token = (quote.total_anlas > 0).then(|| hex::encode(hash.finalize()));
     Ok((quote, recipe))
 }
 

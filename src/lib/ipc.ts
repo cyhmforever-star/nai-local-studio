@@ -140,8 +140,12 @@ const desktop: StudioIpc = {
   retouch: {
     ask: (request) => invoke('ask_assistant', { request }),
     cancel: (sessionId, requestId) => invoke('cancel_assistant', { sessionId, requestId }),
-    estimate: (draft) => invoke('estimate_retouch_cost', { draft }),
-    enqueue: (draft, allowPaidSpendToken = null) => invoke('enqueue_retouch', { draft, allowPaidSpendToken }),
+    estimate: (draft, usePaid = false) => invoke(
+      'estimate_retouch_cost', usePaid ? { draft, usePaid } : { draft },
+    ),
+    enqueue: (draft, allowPaidSpendToken = null, usePaid = false) => invoke(
+      'enqueue_retouch', usePaid ? { draft, allowPaidSpendToken, usePaid } : { draft, allowPaidSpendToken },
+    ),
     history: (rootId = null, limit = 50, offset = 0) => invoke('retouch_history', { rootId, limit, offset }),
     source: (id) => invoke('retouch_source', { id }),
     version: (id) => invoke('retouch_version', { id }),
@@ -692,8 +696,8 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       for (const id of ids) archivedDataUrls.delete(id)
     },
     queue: () => queue,
-    quote: (recipe) => quotePreview([recipe]).estimate,
-    submit: (recipe, token) => enqueuePreview([recipe], token, null)[0],
+    quote: (recipe, usePaid = false) => quotePreview([recipe], undefined, usePaid).estimate,
+    submit: (recipe, token, usePaid = false) => enqueuePreview([recipe], token, null, undefined, usePaid)[0],
   })
 
   const status = () => ({ hasToken, maskedToken: hasToken ? 'pst-••••' : null })
@@ -721,14 +725,16 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     setAccount(null)
   }
 
-  function quotePreview(recipes: GenerationRecipe[], authoredSeed?: number | null) {
+  function quotePreview(
+    recipes: GenerationRecipe[], authoredSeed?: number | null, usePaid = false,
+  ) {
     // An unlocked XY seed is drawn once for each sweep. Just as in queue::xy_recipes,
     // consent covers the authored seed (including null), not this random draw.
     const inputs = authoredSeed === undefined ? recipes : recipes.map((r) => ({ ...r, seed: authoredSeed }))
     const ordinary = inputs.filter(input => !retouch.jobs.has(input))
     // Price ordinary jobs together to retain Vibe deduplication. Keep the
     // original queue order when authorizing a mixed resume.
-    const price = priceBatchLocal(ordinary, account)
+    const price = priceBatchLocal(ordinary, usePaid ? null : account)
     const { estimate } = price
     const edits = inputs.map(input => retouch.jobs.get(input))
     if (ordinary.length !== inputs.length) {
@@ -737,9 +743,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
         if (!edit) return price.perItem[next++]
         if (edit.dir !== archiveRoot()) throw { code: 'InvalidArchiveDirectory' } satisfies StudioError
         retouch.source(edit.draft.sourceId)
-        estimate.lineItems.push(...structuredClone(edit.lines))
-        estimate.totalAnlas += edit.price
-        return edit.price
+        const editPrice = priceBatchLocal([edit.recipe], edit.usePaid ? null : account).estimate
+        estimate.lineItems.push(...structuredClone(editPrice.lineItems))
+        estimate.totalAnlas += editPrice.totalAnlas
+        return editPrice.totalAnlas
       })
       estimate.allowPaidSpendToken = bindPreviewToken(approvalScope,
         JSON.stringify([estimate.allowPaidSpendToken, edits.map(job => job?.draft), estimate.lineItems]))
@@ -753,8 +760,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     return !isV5Model(recipe.model) || account?.usageBattery?.available === true
   }
 
-  function authorizePreview(recipes: GenerationRecipe[], token: string | null, authoredSeed?: number | null) {
-    const { estimate, perItem } = quotePreview(recipes, authoredSeed)
+  function authorizePreview(
+    recipes: GenerationRecipe[], token: string | null, authoredSeed?: number | null, usePaid = false,
+  ) {
+    const { estimate, perItem } = quotePreview(recipes, authoredSeed, usePaid)
     if (
       settings.anlasGuardrailEnabled
       && estimate.totalAnlas > 0
@@ -806,9 +815,10 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
   }
 
   function enqueuePreview(
-    recipes: GenerationRecipe[], token: string | null, sweepId: string | null, authoredSeed?: number | null,
+    recipes: GenerationRecipe[], token: string | null, sweepId: string | null,
+    authoredSeed?: number | null, usePaid = false,
   ) {
-    const perItem = authorizePreview(recipes, token, authoredSeed)
+    const perItem = authorizePreview(recipes, token, authoredSeed, usePaid)
     const created = recipes.map((recipe, index): QueueItem => ({
       id: retouch.jobs.get(recipe)?.id ?? previewId('q'),
       recipe,

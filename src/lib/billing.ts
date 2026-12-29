@@ -31,6 +31,10 @@ export function priceLabel(label: string): string {
   }
 }
 
+export function freeGenerationCount(estimate?: CostEstimate | null): number {
+  return estimate?.lineItems.find((line) => line.label === 'Opus free generation')?.quantity ?? 0
+}
+
 export function billedDimensions(recipe: Pick<GenerationRecipe, 'width' | 'height'>) {
   const width = nearestGrid64(recipe.width)
   const height = nearestGrid64(recipe.height)

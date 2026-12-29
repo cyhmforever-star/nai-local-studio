@@ -44,7 +44,13 @@ pub(crate) fn has_opus_quota(account: Option<&AccountState>, model: ModelId) -> 
     })
 }
 
-fn free_sample(plan: &GenerationPlan<'_>, account: Option<&AccountState>) -> bool {
+/// Whether one ordinary generation can use the Opus free-generation window.
+///
+/// Retouch generation tools deliberately call the same predicate after they
+/// have built their sanitized generation recipe. This keeps the entitlement
+/// rules identical for the generator and the retouch workbench while leaving
+/// the request-specific retouch pricing in `retouch_tools`.
+pub(crate) fn free_sample(plan: &GenerationPlan<'_>, account: Option<&AccountState>) -> bool {
     plan.width * plan.height <= OPUS_FREE_MAX_PIXELS
         && plan.steps <= OPUS_FREE_MAX_STEPS
         && has_opus_quota(account, plan.model)

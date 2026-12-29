@@ -98,7 +98,7 @@ function Editor({ client, source, account, guardrail, panel, onPanel, onAccepted
   const assistant = useRetouchAssistant(client.retouch, source.id, fields.selection)
   const [applied, setApplied] = useState<AssistantPlan | null>(null)
   const submission = useRetouchSubmission({
-    ipc: client.retouch, draft, account, guardrail,
+    ipc: client.retouch, draft, account, guardrail, usePaid: editor.billingMode === 'paid',
     ready: Boolean(media.url) && !editor.issue,
     onAccepted: (row) => {
       editor.renew()

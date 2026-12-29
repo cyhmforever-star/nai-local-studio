@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import {
-  ArrowUpRight, Brush, ChevronDown, ChevronRight, Coins, CopyPlus, Eraser, Focus, ImageUpscale,
+  ArrowUpRight, BatteryCharging, Brush, ChevronDown, ChevronRight, Coins, CopyPlus, Eraser, Focus, ImageUpscale,
   Loader2, Palette, PencilLine, Scissors, ShieldCheck, ShieldOff, Smile, Sparkles, WandSparkles,
 } from 'lucide-react'
-import { formatCount } from '../lib/billing'
+import { formatCount, freeGenerationCount } from '../lib/billing'
 import { isLocal, usesGeneration, type RetouchEditor } from '../lib/useRetouchDraft'
 import type { useRetouchSubmission } from '../lib/useRetouchSubmission'
 import type { ArchiveEntry } from '../types/domain'
@@ -201,6 +201,9 @@ export function RetouchSubmit({ editor, submission, guardrail, preview }: {
   const [details, setDetails] = useState(false)
   const { estimate, quoteError, retry, disabled, submit, busy, error } = submission
   const { draft, issue } = editor
+  const freeCount = freeGenerationCount(estimate)
+  const paid = editor.billingMode === 'paid'
+  const paidChoiceRequired = !preview && !paid && !!estimate && estimate.totalAnlas > 0
   const detail = isLocal(draft.tool) ? draft.blend ? '允许向外融合' : '严格保护' : '整图'
   const summary = actionName(draft) + ' · ' + detail + (draft.count > 1 ? ' · ' + draft.count + ' 张' : '')
   return (
@@ -214,7 +217,13 @@ export function RetouchSubmit({ editor, submission, guardrail, preview }: {
         </div>
       ) : (
         <div className="rt-row" aria-live="polite">
-          <strong className="rt-amber"><Coins />{estimate ? '预计 ' + formatCount(estimate.totalAnlas) + ' Anlas' : '正在预估…'}</strong>
+          <strong className={freeCount ? 'rt-free' : 'rt-amber'}>
+            {freeCount ? <BatteryCharging /> : <Coins />}
+            {!estimate ? '正在预估…' : freeCount && estimate.totalAnlas > 0
+              ? `免费电量 ${freeCount} 次 + 预计 ${formatCount(estimate.totalAnlas)} Anlas`
+              : freeCount ? `预计使用免费电量 ${freeCount} 次 · 0 Anlas`
+                : '预计 ' + formatCount(estimate.totalAnlas) + ' Anlas'}
+          </strong>
           <button type="button" className="text-button" data-help="核对修改范围和预估的 Anlas 明细。"
             disabled={!estimate} onClick={() => setDetails(true)}>费用明细 <ChevronRight /></button>
         </div>
@@ -222,7 +231,22 @@ export function RetouchSubmit({ editor, submission, guardrail, preview }: {
       <p className={guardrail ? 'muted-caption' : 'rt-amber'}>
         {guardrail ? <ShieldCheck /> : <ShieldOff />}{summary} · {guardrail ? '扣费保护已开' : '提交即执行'}
       </p>
-      <button type="button" className="primary" disabled={disabled} aria-haspopup={guardrail ? 'dialog' : undefined}
+      <fieldset className="rt-billing-choice" disabled={busy}>
+        <legend>计费方式</legend>
+        <label className="checkbox-row">
+          <input type="radio" name="retouch-billing" checked={!paid}
+            onChange={() => editor.setBillingMode('free')} />
+          优先使用免费电量
+        </label>
+        <label className="checkbox-row">
+          <input type="radio" name="retouch-billing" checked={paid}
+            onChange={() => editor.setBillingMode('paid')} />
+          手动使用付费点数
+        </label>
+      </fieldset>
+      {!paidChoiceRequired && paid && <p className="subtle-note">已选择付费点数，提交前仍会显示 Anlas 明细。</p>}
+      {paidChoiceRequired && <p className="rt-amber" role="status">本次仍有付费项目，请手动选择付费点数后再提交。</p>}
+      <button type="button" className="primary" disabled={disabled || paidChoiceRequired} aria-haspopup={guardrail ? 'dialog' : undefined}
         data-help={preview ? '预览模式只模拟提交和生成，不会访问真实服务。'
           : '将本次微调加入 NovelAI 队列，收到的图片只进入微调历史。'}
         onClick={(e) => { if (e.detail < 2) void submit() }}>
@@ -234,7 +258,7 @@ export function RetouchSubmit({ editor, submission, guardrail, preview }: {
           <div className="dialog-scroll">
             <strong>{summary}</strong>
             {estimate ? <CostBreakdown estimate={estimate} /> : <p>{issue || quoteError || '重新预估中…'}</p>}
-            <p className="subtle-note">实际扣费和返回数量以 NovelAI 为准。未核实的减免不计入预估。Antigravity 的额度另计。</p>
+            <p className="subtle-note">免费电量只减免符合 Opus 条件的基础生成费，其他项目继续使用 Anlas。实际扣费和返回数量以 NovelAI 为准。Antigravity 的额度另计。</p>
             <p className="subtle-note">收到的结果保存在微调历史中，选中满意的版本后可加入主图库。</p>
           </div>
         </StudioDialog>

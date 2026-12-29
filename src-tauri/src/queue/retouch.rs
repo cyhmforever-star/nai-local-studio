@@ -38,8 +38,17 @@ fn queue_id(draft: &RetouchDraft) -> StudioResult<String> {
 }
 
 fn fingerprint(draft: &RetouchDraft) -> StudioResult<String> {
+    fingerprint_with_billing(draft, false)
+}
+
+fn fingerprint_with_billing(draft: &RetouchDraft, use_paid: bool) -> StudioResult<String> {
     let mut digest = Sha256::new_with_prefix(b"nai-studio/retouch-receipt/v1\0");
     serde_json::to_writer(&mut digest, draft).map_err(|_| StudioError::Database)?;
+    // Keep the digest of legacy free-first submissions stable while making a
+    // deliberate paid override part of the request identity.
+    if use_paid {
+        digest.update([1]);
+    }
     Ok(hex::encode(digest.finalize()))
 }
 
@@ -133,9 +142,15 @@ pub(super) struct Snapshot {
     pub root_id: String,
     pub source_sha256: String,
     pub recipe: Option<GenerationRecipe>,
+    #[serde(default = "legacy_paid_mode")]
+    pub use_paid: bool,
     // Older archives can contain the editable recipe without resolved words.
     #[serde(default)]
     pub source_resolved: bool,
+}
+
+fn legacy_paid_mode() -> bool {
+    true
 }
 
 impl Snapshot {
@@ -147,7 +162,10 @@ impl Snapshot {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let snapshot: Self = serde_json::from_str(&json).map_err(|_| StudioError::Database)?;
-        if queue_id(&snapshot.draft)? != id || fingerprint(&snapshot.draft)? != digest {
+        let current_digest = fingerprint_with_billing(&snapshot.draft, snapshot.use_paid)?;
+        let legacy_digest = fingerprint(&snapshot.draft)?;
+        if queue_id(&snapshot.draft)? != id || (current_digest != digest && legacy_digest != digest)
+        {
             return Err(StudioError::Database);
         }
         Ok(snapshot)
@@ -165,12 +183,14 @@ impl Snapshot {
                 "微调起点已更换，请重新选择作品。".into(),
             ));
         }
-        let quote = retouch_tools::estimate_with_resolved(
+        let quote = retouch_tools::estimate_with_account(
             &self.draft,
             &source,
             self.recipe.as_ref(),
             self.source_resolved,
             scope,
+            core.account_state().as_ref(),
+            self.use_paid,
         )?;
         Ok((quote, source))
     }
@@ -188,16 +208,29 @@ fn confirm(core: &StudioCore, quote: &CostEstimate, token: Option<&str>) -> Stud
 
 impl StudioCore {
     pub fn estimate_retouch_cost(&self, draft: &RetouchDraft) -> StudioResult<CostEstimate> {
+        // The legacy Rust API predates the UI billing selector and has always
+        // meant an explicit paid quote. Desktop IPC uses the new method with
+        // `false` for the free-first default.
+        self.estimate_retouch_cost_with_billing(draft, true)
+    }
+
+    pub fn estimate_retouch_cost_with_billing(
+        &self,
+        draft: &RetouchDraft,
+        use_paid: bool,
+    ) -> StudioResult<CostEstimate> {
         queue_id(draft)?;
         self.require_current_archive(&draft.source_id)?;
         let source = read_indexed_png(self.db(), &draft.source_id)?;
         let (recipe, source_resolved) = source_recipe(self.db(), &draft.source_id)?;
-        retouch_tools::estimate_with_resolved(
+        retouch_tools::estimate_with_account(
             draft,
             &source,
             recipe.as_ref(),
             source_resolved,
             self.credential_scope(),
+            self.account_state().as_ref(),
+            use_paid,
         )
     }
 
@@ -206,8 +239,20 @@ impl StudioCore {
         draft: RetouchDraft,
         allow_paid_spend_token: Option<String>,
     ) -> StudioResult<QueueItem> {
+        // The legacy Rust API predates the UI billing selector and has always
+        // meant an explicit paid submission. Desktop IPC uses the new method
+        // with `false` for the free-first default.
+        self.enqueue_retouch_with_billing(draft, allow_paid_spend_token, true)
+    }
+
+    pub fn enqueue_retouch_with_billing(
+        &self,
+        draft: RetouchDraft,
+        allow_paid_spend_token: Option<String>,
+        use_paid: bool,
+    ) -> StudioResult<QueueItem> {
         let id = queue_id(&draft)?;
-        let digest = fingerprint(&draft)?;
+        let digest = fingerprint_with_billing(&draft, use_paid)?;
         let state = self.queue().lock_submission()?;
         if let Some(item) = replay(self.db(), &id, &digest)? {
             return Ok(item);
@@ -215,13 +260,20 @@ impl StudioCore {
         self.require_current_archive(&draft.source_id)?;
         let source = read_indexed_png(self.db(), &draft.source_id)?;
         let (recipe, source_resolved) = source_recipe(self.db(), &draft.source_id)?;
-        let (quote, display) = retouch_tools::quote_with_recipe(
+        let (quote, display) = retouch_tools::quote_with_recipe_account(
             &draft,
             &source,
             recipe.as_ref(),
             source_resolved,
             self.credential_scope(),
+            self.account_state().as_ref(),
+            use_paid,
         )?;
+        if !use_paid && quote.total_anlas > 0 {
+            return Err(StudioError::Validation(
+                "本次仍有付费项目，请手动选择付费点数后再提交。".into(),
+            ));
+        }
         confirm(self, &quote, allow_paid_spend_token.as_deref())?;
         let root_id = self
             .retouch_version(&draft.source_id)?
@@ -244,6 +296,7 @@ impl StudioCore {
             source_sha256: image_sha256(&source),
             recipe,
             source_resolved,
+            use_paid,
         };
         let json = serde_json::to_string(&snapshot).map_err(|_| StudioError::Database)?;
         {

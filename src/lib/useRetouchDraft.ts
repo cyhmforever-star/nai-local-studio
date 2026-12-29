@@ -62,6 +62,7 @@ function buildDraft(source: ArchiveEntry, fields: Fields, requestId: string): Re
 
 export function useRetouchDraft(source: ArchiveEntry) {
   const [fields, setFields] = useState(() => initialFields(source))
+  const [billingMode, setBillingMode] = useState<'free' | 'paid'>('free')
   const [revision, setRevision] = useState(0)
   const draft = useMemo(() => buildDraft(source, fields, crypto.randomUUID()), [source, fields, revision])
   const hasArea = useMemo(() => hasSelection(fields.selection), [fields.selection])
@@ -96,7 +97,11 @@ export function useRetouchDraft(source: ArchiveEntry) {
       return { ...old, ...changes }
     })
   }
-  return { draft, fields, update, strength, apply, hasArea, issue, seedInvalid, renew: () => setRevision((n) => n + 1) }
+  return {
+    draft, fields, update, strength, apply, hasArea, issue, seedInvalid,
+    billingMode, setBillingMode,
+    renew: () => setRevision((n) => n + 1),
+  }
 }
 
 export type RetouchEditor = ReturnType<typeof useRetouchDraft>

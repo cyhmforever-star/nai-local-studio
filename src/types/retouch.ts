@@ -30,6 +30,8 @@ export interface RetouchDraft {
   seed: number | null
 }
 
+export type RetouchBillingMode = 'free' | 'paid'
+
 export interface RetouchVersion {
   image: ArchiveEntry
   rootId: string
@@ -91,8 +93,8 @@ export interface AssistantReply {
 export interface RetouchIpc {
   ask(request: AssistantRequest): Promise<AssistantReply>
   cancel(sessionId: string | null, requestId: string): Promise<void>
-  estimate(draft: RetouchDraft): Promise<CostEstimate>
-  enqueue(draft: RetouchDraft, allowPaidSpendToken?: string | null): Promise<QueueRow>
+  estimate(draft: RetouchDraft, usePaid?: boolean): Promise<CostEstimate>
+  enqueue(draft: RetouchDraft, allowPaidSpendToken?: string | null, usePaid?: boolean): Promise<QueueRow>
   history(rootId?: string | null, limit?: number, offset?: number): Promise<RetouchVersion[]>
   version(id: string): Promise<RetouchVersion | null>
   source(id: string): Promise<ArchiveEntry>

@@ -146,6 +146,7 @@ dialog.rt-studio[open] { display: flex; flex-direction: column; }
 }
 .rt-scroll:focus-visible { outline-offset: -3px; }
 .rt-amber { color: var(--gold); }
+.rt-free { color: var(--mint); }
 .rt-mint { color: var(--mint); }
 .rt-consent, .rt-disclosure, .rt-tool-settings, .rt-turns article, .rt-plans, .rt-idea,
 .rt-composer, .rt-protection, .rt-gallery-actions, .rt-field, .rt-submit {
@@ -269,6 +270,9 @@ dialog.rt-studio[open] { display: flex; flex-direction: column; }
 .rt-submit .primary { margin-top: 4px; flex: none; }
 .rt-submit > p { font-size: 12px; gap: 5px; }
 .rt-submit > p svg { width: 14px; height: 14px; }
+.rt-billing-choice { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 2px 0 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; }
+.rt-billing-choice legend { padding-inline: 4px; color: var(--muted); font-size: 12px; }
+.rt-billing-choice .checkbox-row { font-size: 12px; }
 .rt-price-dialog .cost-line-row { flex-wrap: wrap; }
 
 /* A single container per image gives both the raster and the mask exactly

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, ShieldAlert, X } from 'lucide-react'
-import { formatCount } from '../lib/billing'
+import { AlertTriangle, BatteryCharging, ShieldAlert, X } from 'lucide-react'
+import { formatCount, freeGenerationCount } from '../lib/billing'
 import type { AccountState, CostEstimate } from '../types/domain'
 import { CostBreakdown } from './CostBreakdown'
 
@@ -42,6 +42,7 @@ export function GuardrailModal({
 
   const balance = account && !account.stale ? account.anlasBalance : null
   const remaining = balance === null ? null : balance - estimate.totalAnlas
+  const freeCount = freeGenerationCount(estimate)
   const canConfirm = !busy && Boolean(token?.trim())
 
   return (
@@ -79,6 +80,12 @@ export function GuardrailModal({
           </p>
         )}
         <div className="guardrail-balance">
+          {freeCount > 0 && (
+            <span>
+              <BatteryCharging /> 免费电量减免
+              <b>{freeCount} 次基础生成</b>
+            </span>
+          )}
           <span>
             {account?.stale ? '上次查询余额（已失效）' : '当前账户余额'}
             <b>{account ? formatCount(account.anlasBalance) + ' Anlas' : '未验证在线余额'}</b>
@@ -110,7 +117,8 @@ export function GuardrailModal({
             onConfirm(token)
           }}
         >
-          确认消耗 {formatCount(estimate.totalAnlas)} Anlas 并执行
+          {freeCount > 0 ? `确认使用免费电量${estimate.totalAnlas > 0 ? `并消耗 ${formatCount(estimate.totalAnlas)} Anlas` : ''} 执行`
+            : `确认消耗 ${formatCount(estimate.totalAnlas)} Anlas 并执行`}
         </button>
       </footer>
     </dialog>
