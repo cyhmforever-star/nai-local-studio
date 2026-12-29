@@ -10,6 +10,8 @@ use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use std::time::Duration;
 
+#[path = "retouch.rs"]
+mod retouch;
 #[path = "zip_prefix.rs"]
 mod zip_prefix;
 
@@ -77,6 +79,41 @@ impl GenerationResponse {
     }
 }
 
+async fn post_image(
+    request: reqwest::RequestBuilder,
+    token: &str,
+    id: &str,
+    initiated: i64,
+) -> StudioResult<reqwest::Response> {
+    request
+        .bearer_auth(token)
+        .header("x-correlation-id", id)
+        .header("x-initiated-at", initiated)
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_connect() || e.is_builder() {
+                StudioError::Network
+            } else {
+                ambiguous()
+            }
+        })
+}
+
+fn check_status(status: StatusCode) -> StudioResult<()> {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(StudioError::Unauthorized),
+        StatusCode::PAYMENT_REQUIRED => Err(StudioError::InsufficientAnlas),
+        StatusCode::TOO_MANY_REQUESTS => Err(StudioError::RateLimited),
+        status if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT => Err(
+            StudioError::MaybeProcessed(format!("NovelAI returned HTTP {}", status.as_u16())),
+        ),
+        status if !status.is_success() => Err(StudioError::HttpStatus(status.as_u16())),
+        _ => Ok(()),
+    }
+}
+
 async fn send_response(
     root: &str,
     client: &Client,
@@ -101,42 +138,24 @@ async fn send_response(
         } else {
             "generate-image"
         };
-        let mut response = client
-            .post(format!("{root}/{route}"))
-            .bearer_auth(token)
-            .header("x-correlation-id", &id)
-            .header("x-initiated-at", initiated)
-            .timeout(Duration::from_secs(180))
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() || e.is_builder() {
-                    StudioError::Network
-                } else {
-                    ambiguous()
-                }
-            })?;
-        match response.status() {
-            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED if stream => {
-                // A missing method/route is the only retry that changes endpoints.
-                stream = false;
-                continue;
-            }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(StudioError::Unauthorized)
-            }
-            StatusCode::PAYMENT_REQUIRED => return Err(StudioError::InsufficientAnlas),
-            StatusCode::TOO_MANY_REQUESTS => return Err(StudioError::RateLimited),
-            status if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT => {
-                return Err(StudioError::MaybeProcessed(format!(
-                    "NovelAI returned HTTP {}",
-                    status.as_u16()
-                )));
-            }
-            status if !status.is_success() => return Err(StudioError::HttpStatus(status.as_u16())),
-            _ => (),
+        let mut response = post_image(
+            client.post(format!("{root}/{route}")).json(&request),
+            token,
+            &id,
+            initiated,
+        )
+        .await?;
+        if stream
+            && matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            )
+        {
+            // A missing method/route is the only retry that changes endpoints.
+            stream = false;
+            continue;
         }
+        check_status(response.status())?;
         let mut decoder = MsgpackStreamDecoder::with_total_steps(steps);
         let mut zip = Vec::new();
         let mut interrupted = false;

@@ -4,6 +4,7 @@ use crate::{
         AccountState, DenoisingFrame, EncodedVibePayload, GeneratedArtifact, ModelId, TagSuggestion,
     },
     error::{StudioError, StudioResult},
+    retouch_tools::{RetouchRequest, RetouchResponse},
 };
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -17,6 +18,9 @@ pub enum GatewayCall {
     GenerateImage {
         request: Value,
         stream_previews: bool,
+    },
+    RetouchImage {
+        request: RetouchRequest,
     },
     EncodeVibe {
         model: ModelId,
@@ -42,6 +46,8 @@ pub struct FakeNovelAiGateway {
     subscription_queue: Mutex<VecDeque<StudioResult<Value>>>,
     generation: Mutex<Option<StudioResult<GenerationFixture>>>,
     generation_queue: Mutex<VecDeque<StudioResult<GenerationFixture>>>,
+    retouch: Mutex<Option<StudioResult<RetouchResponse>>>,
+    retouch_queue: Mutex<VecDeque<StudioResult<RetouchResponse>>>,
     vibe: Mutex<Option<StudioResult<EncodedVibePayload>>>,
     vibe_queue: Mutex<VecDeque<StudioResult<EncodedVibePayload>>>,
     tags: Mutex<Option<StudioResult<Vec<TagSuggestion>>>>,
@@ -71,6 +77,14 @@ impl FakeNovelAiGateway {
 
     pub fn push_generation(&self, result: StudioResult<GenerationFixture>) {
         self.generation_queue.lock().push_back(result);
+    }
+
+    pub fn set_retouch(&self, result: StudioResult<RetouchResponse>) {
+        *self.retouch.lock() = Some(result);
+    }
+
+    pub fn push_retouch(&self, result: StudioResult<RetouchResponse>) {
+        self.retouch_queue.lock().push_back(result);
     }
 
     pub fn set_vibe(&self, result: StudioResult<EncodedVibePayload>) {
@@ -134,6 +148,17 @@ impl NovelAiGateway for FakeNovelAiGateway {
             }
         }
         Ok(artifact)
+    }
+
+    async fn retouch_image(
+        &self,
+        _token: &str,
+        request: RetouchRequest,
+    ) -> StudioResult<RetouchResponse> {
+        self.calls
+            .lock()
+            .push(GatewayCall::RetouchImage { request });
+        next_fixture(&self.retouch_queue, &self.retouch, "retouch_image")
     }
 
     async fn encode_vibe(

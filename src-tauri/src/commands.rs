@@ -9,6 +9,8 @@ use crate::{
     error::StudioError,
     protocol::presets::GenerationPlan,
     queue::StudioEventSink,
+    retouch::RetouchDraft,
+    retouch_history::RetouchVersion,
     studio::StudioCore,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -496,4 +498,67 @@ pub fn adjust_tag_weight(
     delta: f64,
 ) -> TagWeightAdjustment {
     core.adjust_tag_weight(&prompt, selection_start, selection_end, delta)
+}
+
+// Retouch IPC accepts archive IDs, never paths or source image bytes. Keep
+// source validation, mask processing and history I/O off the UI thread.
+#[tauri::command(async)]
+pub async fn estimate_retouch_cost(
+    core: State<'_, StudioCore>,
+    draft: RetouchDraft,
+) -> Result<CostEstimate, StudioError> {
+    blocking(core, move |core| core.estimate_retouch_cost(&draft)).await
+}
+
+#[tauri::command(async)]
+pub async fn enqueue_retouch(
+    core: State<'_, StudioCore>,
+    draft: RetouchDraft,
+    allow_paid_spend_token: Option<String>,
+) -> Result<QueueSummary, StudioError> {
+    blocking(core, move |core| {
+        let item = core.enqueue_retouch(draft, allow_paid_spend_token)?;
+        summarize_queue(Some(&core), vec![item])
+            .pop()
+            .ok_or(StudioError::Database)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn retouch_history(
+    core: State<'_, StudioCore>,
+    root_id: Option<String>,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<RetouchVersion>, StudioError> {
+    blocking(core, move |core| {
+        core.retouch_history(root_id.as_deref(), limit.min(100), offset)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn retouch_source(
+    core: State<'_, StudioCore>,
+    id: String,
+) -> Result<ArchiveSummary, StudioError> {
+    blocking(core, move |core| core.retouch_source(&id)).await
+}
+
+#[tauri::command(async)]
+pub async fn retouch_version(
+    core: State<'_, StudioCore>,
+    id: String,
+) -> Result<Option<RetouchVersion>, StudioError> {
+    blocking(core, move |core| core.retouch_version(&id)).await
+}
+
+#[tauri::command(async)]
+pub async fn set_retouch_gallery(
+    core: State<'_, StudioCore>,
+    ids: Vec<String>,
+    in_gallery: bool,
+) -> Result<(), StudioError> {
+    blocking(core, move |core| core.set_retouch_gallery(&ids, in_gallery)).await
 }

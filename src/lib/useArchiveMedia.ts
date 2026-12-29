@@ -144,8 +144,9 @@ export function useVisibleThumbnails(gridRef: RefObject<HTMLDivElement | null>,
         if (!active) return
         for (const entry of entries) {
           if (!entry.isIntersecting) continue
+          // History can grow past the 62-entry cache. Keep watching so an
+          // evicted thumbnail is requested when the user scrolls back.
           load(entry.target)
-          observer.unobserve(entry.target)
         }
       }, { root: grid, rootMargin: '160px' })
       nodes.forEach((node) => observer.observe(node))

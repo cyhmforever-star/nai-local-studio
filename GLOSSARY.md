@@ -75,8 +75,16 @@ A controlled experiment generated from a seed-locked base Generation Recipe by v
 _Avoid_: batch run
 
 **Archived Image**:
-A locally persisted lossless PNG retaining NovelAI's embedded generation metadata (text chunks, `naidata` vibe bundle, and alpha-channel stealth metadata), indexed locally by tags, recipe fields, and star ratings.
+A locally persisted lossless PNG indexed by tags, recipe fields, and stars. Ordinary generation keeps the returned PNG intact. Locally composited retouches keep provenance in separate records to preserve protected pixels.
 _Avoid_: cache file, export
+
+**Retouch Draft** describes the selected tool, its parameters and the immutable source image ID. An assistant proposal becomes an editable draft only at the user’s direction.
+
+**Selection** records painted and protected runs of source pixels. The larger focus crop provides context. Protection has precedence even when blending is enabled.
+
+**Retouch History** keeps all stored attempts. Each **Version** has one source and one root. Multiple outputs of a single request form a group, ordered by response ordinal with a role for each output.
+
+**Gallery visibility** records a user’s decision to show a version in the main gallery, recent results, searches and starred filters. Removing visibility keeps the version and its star.
 
 ## Relationships
 

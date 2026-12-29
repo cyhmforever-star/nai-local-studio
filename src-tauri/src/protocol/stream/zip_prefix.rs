@@ -1,8 +1,8 @@
 use super::super::{
-    decode_zip_response, protocol, verify_png, MAX_FRAME, MAX_IMAGES, MAX_RESPONSE,
+    decode_zip_response, protocol, read_zip_png, MAX_FRAME, MAX_IMAGES, MAX_RESPONSE,
 };
 use crate::StudioResult;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use zip::{read::read_zipfile_from_stream, ZipArchive};
 
 const LOCAL: &[u8; 4] = b"PK\x03\x04";
@@ -18,8 +18,20 @@ pub(super) fn decode_interrupted_zip(raw: &[u8]) -> StudioResult<Vec<Vec<u8>>> {
         return decode_zip_response(raw);
     }
 
-    let mut rest = raw;
     let mut images = Vec::new();
+    visit_pngs(raw, MAX_FRAME, MAX_FRAME, |_, bytes| images.push(bytes))?;
+    Ok(images)
+}
+
+/// Read only a contiguous prefix of complete, verified local entries. The
+/// retouch worker also needs each name to identify cutouts independent of order.
+pub(super) fn visit_pngs(
+    mut rest: &[u8],
+    max_entry: usize,
+    max_output: usize,
+    mut receive: impl FnMut(&str, Vec<u8>),
+) -> StudioResult<()> {
+    let mut count = 0;
     let mut remaining = MAX_RESPONSE;
     loop {
         if rest.starts_with(CENTRAL) || LOCAL.starts_with(rest) || CENTRAL.starts_with(rest) {
@@ -50,9 +62,9 @@ pub(super) fn decode_interrupted_zip(raw: &[u8]) -> StudioResult<Vec<Vec<u8>>> {
             .flatten()
             .ok_or_else(|| protocol("Invalid generation ZIP local entry"))?;
         let is_png = entry.is_file() && entry.name().to_ascii_lowercase().ends_with(".png");
-        let limit = remaining.min(MAX_FRAME);
+        let limit = remaining.min(max_entry);
         if entry.compressed_size() > MAX_RESPONSE as u64
-            || (is_png && (images.len() >= MAX_IMAGES || entry.size() > limit as u64))
+            || (is_png && (count >= MAX_IMAGES || entry.size() > limit as u64))
         {
             return Err(protocol("Too many or oversized images in ZIP"));
         }
@@ -60,19 +72,12 @@ pub(super) fn decode_interrupted_zip(raw: &[u8]) -> StudioResult<Vec<Vec<u8>>> {
             break;
         }
         if is_png {
-            let mut image = Vec::new();
-            (&mut entry)
-                .take(limit as u64 + 1)
-                .read_to_end(&mut image)
-                .map_err(|_| protocol("Damaged generation ZIP entry"))?;
-            if image.len() > limit || image.len() as u64 != entry.size() {
-                return Err(protocol("Incorrect ZIP image size"));
-            }
-            verify_png(&image)?;
+            let image = read_zip_png(&mut entry, limit, max_output)?;
             remaining -= image.len();
-            images.push(image);
+            count += 1;
+            receive(entry.name(), image);
         }
         // The streaming ZipFile's Drop drains any unread compressed bytes.
     }
-    Ok(images)
+    Ok(())
 }

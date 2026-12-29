@@ -17,7 +17,7 @@ pub const MAX_PER_SAMPLE: u64 = 140;
 pub const OPUS_FREE_MAX_PIXELS: u32 = 1_048_576;
 pub const OPUS_FREE_MAX_STEPS: u32 = 28;
 
-fn per_sample(plan: &GenerationPlan<'_>, strength: f64) -> StudioResult<u64> {
+pub(crate) fn per_sample(plan: &GenerationPlan<'_>, strength: f64) -> StudioResult<u64> {
     let pixels = f64::from(plan.width * plan.height);
     // Only Medium skips the first ceil, and its divisor applies to the whole base.
     let base = if plan.model == ModelId::V5FullMedium {
@@ -50,7 +50,7 @@ fn free_sample(plan: &GenerationPlan<'_>, account: Option<&AccountState>) -> boo
         && has_opus_quota(account, plan.model)
 }
 
-fn add(estimate: &mut CostEstimate, label: &str, quantity: u32, unit_anlas: u64) {
+pub(crate) fn add(estimate: &mut CostEstimate, label: &str, quantity: u32, unit_anlas: u64) {
     if quantity == 0 {
         return;
     }

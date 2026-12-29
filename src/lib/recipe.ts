@@ -592,6 +592,20 @@ export function hasOpus(account: AccountState | null): boolean {
     && account.expiresAt > Math.floor(Date.now() / 1000))
 }
 
+export function previewUnitAnlas(
+  eff: Pick<EffectiveRecipeState, 'pixels' | 'effectiveMedium' | 'effectiveV5' | 'effectiveSteps'>,
+  strength: number,
+) {
+  const { pixels } = eff
+  const base = eff.effectiveMedium
+    ? (AREA_COEFF * pixels + STEP_AREA_COEFF * pixels * 23.0) / 1.75
+    : Math.ceil(AREA_COEFF * pixels + STEP_AREA_COEFF * pixels * eff.effectiveSteps)
+  const multiplier = eff.effectiveV5 ? 1.5 : 1.0
+  const unit = Math.max(2, Math.ceil(base * multiplier * strength))
+  if (unit > MAX_PER_SAMPLE) invalidQuote(`单张费用 ${unit} Anlas 超过 ${MAX_PER_SAMPLE} Anlas 上限`)
+  return unit
+}
+
 export function priceBatchLocal(
   recipes: GenerationRecipe[],
   account: AccountState | null,
@@ -618,14 +632,8 @@ export function priceBatchLocal(
     const before = totalAnlas
     const eff = computeEffectiveState(recipe)
     const activeVibes = validatePlan(recipe, eff)
-    const { pixels } = eff
     const strength = recipe.img2img ? recipe.img2img.strength : 1.0
-    const base = eff.effectiveMedium
-      ? (AREA_COEFF * pixels + STEP_AREA_COEFF * pixels * 23.0) / 1.75
-      : Math.ceil(AREA_COEFF * pixels + STEP_AREA_COEFF * pixels * eff.effectiveSteps)
-    const multiplier = eff.effectiveV5 ? 1.5 : 1.0
-    const unit = Math.max(2, Math.ceil(base * multiplier * strength))
-    if (unit > MAX_PER_SAMPLE) invalidQuote(`单张费用 ${unit} Anlas 超过 ${MAX_PER_SAMPLE} Anlas 上限`)
+    const unit = previewUnitAnlas(eff, strength)
     const opusFree = hasOpus(account)
       && !recipe.img2img
       && recipe.nSamples === 1

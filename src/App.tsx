@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react'
 import { FileUp, Monitor, X } from 'lucide-react'
 import {
   CenterStage,
@@ -44,6 +44,10 @@ import type {
   XySweepSpec,
 } from './types/domain'
 
+const RetouchStudio = lazy(async () => ({
+  default: (await import('./components/RetouchStudio')).RetouchStudio,
+}))
+
 type Operation = 'token' | 'refresh' | 'settings'
 
 interface PendingGuardrailAction {
@@ -57,6 +61,8 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
   const [view, setView] = useState<View>('workbench')
   const [modal, setModal] = useState(false)
   const appUpdate = useAppUpdate(client)
+  // undefined closes the dialog. null opens history without starting analysis.
+  const [retouch, openRetouch] = useState<ArchiveEntry | null>()
   const [xyModalOpen, setXyModalOpen] = useState(false)
   const [rightTab, setRightTab] = useState<RightTab>('prompts')
   const [operation, setOperation] = useState<Operation | null>(null)
@@ -184,7 +190,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
         queueRevision.current += 1
         setQueue(items)
         setQueueRead('ready')
-        const anyRunning = items.some((i) => i.status === 'Running')
+        const anyRunning = items.some((i) => i.status === 'Running' && !i.id.startsWith('rt-'))
         if (!anyRunning) {
           setLiveFrame(null)
         }
@@ -748,7 +754,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
       ['Running', 'Pending', 'Paused', 'MaybeProcessed'].includes(q.status),
     ).length : null,
   }
-  const runningCount = queue.filter((q) => q.status === 'Running').length
+  const runningCount = queue.filter((q) => q.status === 'Running' && !q.id.startsWith('rt-')).length
 
   return (
     <div
@@ -838,6 +844,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onToggleStar={(img) => void handleToggleStar(img)}
             onLockSeed={(seed) => setRecipe((prev) => ({ ...prev, seed }))}
             baseImage={baseImage}
+            onRetouch={openRetouch}
             onLoadRecipeFromImage={handleRestoreImageRecipe}
             onChangeBatchCount={setBatchCount}
             onEnqueueGeneration={handleEnqueueGeneration}
@@ -894,6 +901,7 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onReindexArchive={handleReindexArchive}
             onToggleStar={handleToggleStar}
             onDeleteImage={handleDeleteArchivedImage}
+            onRetouch={openRetouch}
             onRestoreToWorkbench={handleRestoreImageRecipe}
             baseImageUrl={baseImage.url}
             onUseBase={(dataUrl) => {
@@ -903,6 +911,27 @@ export default function App({ client = ipc }: { client?: StudioIpc }) {
             onChooseDirectory={() => directory()}
           />
         </main>
+      )}
+
+      {retouch !== undefined && (
+        <Suspense fallback={<div role="status" className="inline-banner">正在打开微调工作台…</div>}>
+          <RetouchStudio
+            key={archiveDir}
+            initial={retouch}
+            client={client}
+            queue={queue}
+            account={account}
+            guardrail={settings.anlasGuardrailEnabled}
+            onGalleryChange={() => {
+              // Keep the current canvas stable even when the starting image
+              // was the default first item rather than an explicit selection.
+              if (activeImage) setActiveImageId(activeImage.id)
+              invalidateArchive()
+            }}
+            onQueueChange={readQueue}
+            onClose={() => openRetouch(undefined)}
+          />
+        </Suspense>
       )}
 
       {dragOverlay && (

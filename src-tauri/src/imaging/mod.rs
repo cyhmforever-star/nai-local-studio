@@ -105,7 +105,7 @@ pub fn clean_stealth_alpha(png_or_image_bytes: &[u8]) -> StudioResult<DynamicIma
     Ok(DynamicImage::ImageRgba8(rgba))
 }
 
-fn flatten(img: DynamicImage, background: u8) -> DynamicImage {
+pub(crate) fn flatten(img: DynamicImage, background: u8) -> DynamicImage {
     let Some(rgba) = img.as_rgba8() else {
         return img;
     };

@@ -95,6 +95,7 @@ fn resolve_characters(
     model: ModelId,
     rng: &mut impl Rng,
     warnings: &mut Vec<String>,
+    already_resolved: bool,
 ) -> StudioResult<Vec<CharacterPrompt>> {
     let mut taken = Vec::new();
     let mut chars = Vec::new();
@@ -114,10 +115,20 @@ fn resolve_characters(
             )));
         }
         taken.push(pos);
-        let mut character = flatten_outfit(c);
-        character.prompt = expand_inline_choices(&character.prompt, rng)
-            .replacen("1girl", "girl", 1)
-            .replacen("1boy", "boy", 1);
+        // A retouch of an indexed result keeps the literal chosen character
+        // text. The one-time 1girl / 1boy replacement is not idempotent.
+        let mut character = if already_resolved {
+            CharacterPrompt {
+                outfit: None,
+                ..c.clone()
+            }
+        } else {
+            let mut authored = flatten_outfit(c);
+            authored.prompt = expand_inline_choices(&authored.prompt, rng)
+                .replacen("1girl", "girl", 1)
+                .replacen("1boy", "boy", 1);
+            authored
+        };
         if character.prompt.is_empty() {
             warnings.push(format!(
                 "Character {} has an empty prompt and was omitted",
@@ -125,11 +136,11 @@ fn resolve_characters(
             ));
             continue;
         }
-        character.uc = if model == ModelId::V5FullMedium {
-            String::new()
-        } else {
-            expand_inline_choices(&character.uc, rng)
-        };
+        if model == ModelId::V5FullMedium {
+            character.uc.clear();
+        } else if !already_resolved {
+            character.uc = expand_inline_choices(&character.uc, rng);
+        }
         character.position = Some(pos);
         chars.push(character);
     }
@@ -175,7 +186,7 @@ fn first_segment(text: &str) -> (&str, &str) {
     (text, "")
 }
 
-fn append_suffix(input: &str, suffix: &str) -> String {
+pub(crate) fn append_suffix(input: &str, suffix: &str) -> String {
     if suffix.is_empty() {
         return input.to_owned();
     }
@@ -345,6 +356,7 @@ pub(super) fn resolve(
     plan: &GenerationPlan<'_>,
     rng: &mut impl Rng,
     warnings: &mut Vec<String>,
+    resolved_characters: bool,
 ) -> StudioResult<ResolvedPrompt> {
     let base = expand_inline_choices(&recipe.prompt, rng);
     let negative = if plan.model == ModelId::V5FullMedium {
@@ -362,7 +374,7 @@ pub(super) fn resolve(
     } else {
         expand_inline_choices(&recipe.negative_prompt, rng)
     };
-    let characters = resolve_characters(recipe, plan.model, rng, warnings)?;
+    let characters = resolve_characters(recipe, plan.model, rng, warnings, resolved_characters)?;
     let quality = quality_tags(plan.model, plan.quality);
     let suffix = if plan.model.is_v5() && recipe.transparent {
         ["transparent background", quality]

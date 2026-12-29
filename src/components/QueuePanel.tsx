@@ -208,6 +208,7 @@ export function QueuePanel({
     const { icon: Icon, label, tone, group } = STATUS[item.status]
     const local = localOnly(item)
     const incomplete = partialResult(item)
+    const retouch = item.id.startsWith('rt-')
     const maybe = item.status === 'MaybeProcessed'
     const isRunning = item.status === 'Running'
     const cancelling = isRunning && item.error?.startsWith('已请求取消')
@@ -232,6 +233,7 @@ export function QueuePanel({
         <div className="queue-item-actions">
           <span className="queue-model">
             {modelDisplayName('model' in item ? item.model : computeEffectiveState(item.recipe).effectiveModel)}
+            {retouch && <span>微调</span>}
             {item.sweepId && <span>XY 矩阵</span>}
           </span>
           {group === 'active' && (
@@ -240,7 +242,7 @@ export function QueuePanel({
               {cancelling ? '已请求取消' : '取消'}
             </button>
           )}
-          {(maybe || item.status === 'Failed' || item.status === 'Cancelled') && (
+          {((maybe && (!retouch || local)) || item.status === 'Failed' || item.status === 'Cancelled') && (
             <button type="button" className="chip-btn" aria-description={`任务 #${index + 1}`} disabled={blocked || (!local && balance.busy)}
               onClick={command.click(() => onRetryItem(item.id))}>
               <RotateCcw /> {local

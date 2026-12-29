@@ -4,6 +4,7 @@ mod archive_recovery;
 mod controls;
 pub mod events;
 mod install;
+mod retouch;
 pub mod store;
 mod sweeps;
 mod worker;

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
-  Check, CheckCircle2, Expand, ImagePlus, Lock, RefreshCw, RotateCcw, Scan, Sparkles, Star, X,
+  Check, CheckCircle2, Expand, ImagePlus, Lock, RefreshCw, RotateCcw, Scan, Sparkles, Star, WandSparkles, X,
 } from 'lucide-react'
 import type { ArchiveEntry, DenoisingFrame, TokenStatus } from '../types/domain'
 import { computeEffectiveState, modelDisplayName, SAMPLER_OPTIONS } from '../lib/recipe'
@@ -38,6 +38,7 @@ interface CenterStageProps extends GenerationBarProps {
   onToggleStar: (img: ArchiveEntry) => void
   onLockSeed: (seed: number) => void
   baseImage: BaseImageControls
+  onRetouch: (img: ArchiveEntry) => void
   onLoadRecipeFromImage: (img: ArchiveEntry) => void
   onExample: () => void
 }
@@ -72,7 +73,11 @@ export function CenterStage(props: CenterStageProps) {
   return (
     <section className="center-stage" aria-label="实时画布与生成控制">
       <div className="canvas-toolbar">
-        <span><Scan /> {baseImage.url && !activeImage && !isStreaming ? '底图预览' : '画布'}</span>
+        {activeImage && !isStreaming ? (
+          <button type="button" className="chip-btn canvas-retouch" aria-haspopup="dialog"
+            data-help="以这张作品为起点打开微调工作台，原图会保留。"
+            onClick={() => props.onRetouch(activeImage)}><WandSparkles /> 微调</button>
+        ) : <span><Scan /> {baseImage.url && !isStreaming ? '底图预览' : '画布'}</span>}
         <span className="canvas-settings" aria-label="当前生成规格">
           {modelDisplayName(eff.effectiveModel)}<i />{width} × {height}<i />{eff.effectiveSteps} 步
         </span>

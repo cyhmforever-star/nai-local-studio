@@ -74,6 +74,14 @@ pub(crate) fn prepare_generation_request<'a>(
     recipe: &'a GenerationRecipe,
     rng: &mut impl Rng,
 ) -> StudioResult<PreparedRequest<'a>> {
+    prepare_with_character_resolution(recipe, rng, false)
+}
+
+pub(crate) fn prepare_with_character_resolution<'a>(
+    recipe: &'a GenerationRecipe,
+    rng: &mut impl Rng,
+    resolved_characters: bool,
+) -> StudioResult<PreparedRequest<'a>> {
     let plan = GenerationPlan::new(recipe)?;
     let mut warnings = Vec::new();
     if plan.promoted {
@@ -86,7 +94,7 @@ pub(crate) fn prepare_generation_request<'a>(
     if plan.vibes.is_empty() && recipe.vibes.iter().any(|v| v.enabled) {
         warnings.push("Vibes are suspended on V5 and while Precise References are enabled".into());
     }
-    let resolved = resolve(recipe, &plan, rng, &mut warnings)?;
+    let resolved = resolve(recipe, &plan, rng, &mut warnings, resolved_characters)?;
     let mut parameters = settings(recipe, &plan, resolved.seed);
     captions(&mut parameters, &resolved, plan.model, recipe.use_coords);
     submission(&mut parameters, recipe, &plan, resolved.seed)?;
@@ -169,7 +177,7 @@ fn settings(r: &GenerationRecipe, plan: &GenerationPlan<'_>, seed: u64) -> Value
     p
 }
 
-fn captions(p: &mut Value, resolved: &ResolvedPrompt, model: ModelId, use_coords: bool) {
+pub(crate) fn captions(p: &mut Value, resolved: &ResolvedPrompt, model: ModelId, use_coords: bool) {
     let mut positive = Vec::new();
     let mut negative = Vec::new();
     let mut authored = Vec::new();
@@ -326,7 +334,7 @@ fn conditioning(
 }
 
 /// Match JSON.stringify throughout the object, including nested centers and arrays.
-fn whole_numbers(value: &mut Value) {
+pub(crate) fn whole_numbers(value: &mut Value) {
     match value {
         Value::Number(n) if n.is_f64() => {
             let v = n.as_f64().unwrap();

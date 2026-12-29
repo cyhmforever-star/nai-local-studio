@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
-  AlertTriangle, ArrowLeft, ArrowRight, FolderOpen, Grid, Images, Loader2,
+  AlertTriangle, ArrowLeft, ArrowRight, FolderOpen, Grid, History, Images, Loader2,
   RefreshCw, Search, SearchX, Star, X,
 } from 'lucide-react'
 import { errorMessage, type StudioIpc } from '../lib/ipc'
@@ -24,6 +24,7 @@ interface GalleryViewProps {
   onReindexArchive: () => Promise<void>
   onToggleStar: (img: ArchiveEntry) => Promise<void>
   onDeleteImage: (id: string, deleteFile: boolean) => Promise<void>
+  onRetouch?: (image: ArchiveEntry | null) => void
   onRestoreToWorkbench: (img: ArchiveEntry) => void | Promise<void>
   onUseBase?: (dataUrl: string) => void
   baseImageUrl?: string
@@ -92,7 +93,7 @@ function pageTags(images: ArchiveEntry[]) {
 export function GalleryView({
   client, settings, busy, images, thumbnails, inspections, onEnsureThumbnail, onEnsureImage,
   revision, onPageLoaded, onReindexArchive, onToggleStar, onDeleteImage, onRestoreToWorkbench,
-  onChooseDirectory, onUseBase, baseImageUrl,
+  onChooseDirectory, onUseBase, baseImageUrl, onRetouch,
 }: GalleryViewProps) {
   const { query, setQuery, result, navigating, loading } = useGalleryPage(client, revision, onPageLoaded)
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -204,6 +205,11 @@ export function GalleryView({
           </span>
         </div>
         <div className="gallery-toolbar-actions">
+          {onRetouch && (
+            <button type="button" className="outline sm" disabled={locked} aria-haspopup="dialog"
+              data-help="找回所有微调版本，比较结果或选择修改起点。"
+              onClick={() => onRetouch(null)}><History /> 微调历史</button>
+          )}
           <button type="button" className="outline sm" disabled={locked} aria-label="重新扫描归档目录"
             onClick={() => void run('scan', onReindexArchive)}>
             <RefreshCw className={operation === 'scan' ? 'spin' : undefined} />
@@ -305,7 +311,8 @@ export function GalleryView({
                       onDoubleClick={() => view(index, true)} onKeyDown={(event) => tileKey(event, index)}>
                       <span className="gallery-card-thumb">
                         {src ? <img src={src} alt="" /> : <span className="gallery-thumb-fallback" aria-hidden="true">PNG</span>}
-                        {xy && <span className="gallery-xy"><Grid /> XY 对比矩阵</span>}
+                        {item.isRetouch && <span className="gallery-xy">微调</span>}
+                        {xy && !item.isRetouch && <span className="gallery-xy"><Grid /> XY 对比矩阵</span>}
                       </span>
                       <span className="gallery-card-caption">
                         <strong>{modelDisplayName(item.model)}</strong>{' '}
@@ -341,6 +348,7 @@ export function GalleryView({
 
           {selected && <GalleryInspector key={selected.id} client={client} image={selected}
             inspection={inspections[selected.id]} disabled={disabled} loading={loading}
+            onRetouch={onRetouch}
             onUseBase={onUseBase} baseImageUrl={baseImageUrl}
             onExpand={() => view(activeIndex, true)} onRetry={() => onEnsureImage(selected, true)}
             onDelete={(deleteFile) => void run('delete', () => onDeleteImage(selected.id, deleteFile))}

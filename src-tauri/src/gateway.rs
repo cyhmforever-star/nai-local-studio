@@ -9,6 +9,7 @@ use crate::{
         AccountState, DenoisingFrame, EncodedVibePayload, GeneratedArtifact, ModelId, TagSuggestion,
     },
     error::{StudioError, StudioResult},
+    retouch_tools::{RetouchRequest, RetouchResponse},
     vault::validate_token,
 };
 use async_trait::async_trait;
@@ -56,6 +57,16 @@ pub trait NovelAiGateway: Send + Sync {
         })
     }
 
+    /// A retouch job has exactly one destination. The selected tool, not a URL
+    /// supplied by a WebView or an assistant, determines the route.
+    async fn retouch_image(
+        &self,
+        _token: &str,
+        _request: RetouchRequest,
+    ) -> StudioResult<RetouchResponse> {
+        Err(StudioError::NotImplemented("retouch_image"))
+    }
+
     async fn encode_vibe(
         &self,
         _token: &str,
@@ -90,6 +101,8 @@ impl HttpNovelAiGateway {
         let client = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
+            // Chargeable POSTs must never be replayed by an HTTP client policy.
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| StudioError::Network)?;
@@ -154,6 +167,14 @@ impl NovelAiGateway for HttpNovelAiGateway {
         on_preview: PreviewCallback,
     ) -> StudioResult<GenerationResponse> {
         GenerationResponse::send(&self.client, token, request, stream_previews, on_preview).await
+    }
+
+    async fn retouch_image(
+        &self,
+        token: &str,
+        request: RetouchRequest,
+    ) -> StudioResult<RetouchResponse> {
+        RetouchResponse::send(&self.client, token, request).await
     }
 
     async fn encode_vibe(

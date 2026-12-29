@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Check, Download, ImageOff, ImagePlus, Maximize2, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
+import { ArchiveRestore, Check, Download, ImageOff, ImagePlus, Maximize2, RefreshCw, RotateCcw, Trash2, WandSparkles } from 'lucide-react'
 import { errorMessage, type StudioIpc } from '../lib/ipc'
 import { modelDisplayName, SAMPLER_OPTIONS } from '../lib/recipe'
 import type { Inspection } from '../lib/useArchiveMedia'
@@ -17,12 +17,13 @@ interface GalleryInspectorProps {
   onExpand: () => void
   onDelete: (deleteFile: boolean) => void
   onRestore: () => void
+  onRetouch?: (image: ArchiveEntry) => void
   onUseBase?: (dataUrl: string) => void
   baseImageUrl?: string
 }
 
 export function GalleryInspector({
-  client, image, inspection, disabled, loading, onRetry, onExpand, onDelete, onRestore, onUseBase, baseImageUrl,
+  client, image, inspection, disabled, loading, onRetry, onExpand, onDelete, onRestore, onRetouch, onUseBase, baseImageUrl,
 }: GalleryInspectorProps) {
   const [resolved, setResolved] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
@@ -69,6 +70,12 @@ export function GalleryInspector({
         <div className="gallery-inspector-title">
           <h2>作品详情</h2>
           <span title={image.path}>{filename}</span>
+          {onRetouch && (
+            <button type="button" className="chip-btn canvas-retouch" aria-haspopup="dialog"
+              disabled={disabled || loading || exporting}
+              data-help="以这张作品为起点打开微调工作台，原图会保留。"
+              onClick={() => onRetouch(image)}><WandSparkles /> 微调</button>
+          )}
         </div>
         {url && !previewFailed ? (
           <button type="button" className="gallery-preview" onClick={onExpand} disabled={disabled}
@@ -169,11 +176,15 @@ export function GalleryInspector({
             {alreadyBase ? <><Check /> 已用作底图</> : <><ImagePlus /> 设为底图</>}
           </button>
         )}
-        <button type="button" className="outline danger-text" disabled={disabled || exporting || loading}
-          aria-label="删除记录" title="删除记录"
-          onClick={() => setDeleteOpen(true)}>
-          <Trash2 />
-        </button>
+        {image.isRetouch ? (
+          <button type="button" className="outline" disabled={disabled || exporting || loading}
+            aria-label="移回微调历史" data-help="从主图库移回微调历史，保留文件和收藏状态。"
+            onClick={() => onDelete(false)}><ArchiveRestore /></button>
+        ) : (
+          <button type="button" className="outline danger-text" disabled={disabled || exporting || loading}
+            aria-label="删除记录" title="删除记录"
+            onClick={() => setDeleteOpen(true)}><Trash2 /></button>
+        )}
       </div>
       {deleteOpen && !disabled && !loading && (
         <GalleryDeleteDialog image={image} preview={client.preview}

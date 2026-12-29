@@ -1,5 +1,7 @@
 //! One worker owns each claim from Pending through settlement. Only an explicit
 //! 429 may be retried; in particular, a lost paid Vibe response stops dependents.
+mod edit;
+
 use super::{
     archive_recovery::{self, ArchiveJob, RECEIVED, UNAVAILABLE},
     store, sweeps, GenerationQueue, QueueState, SweepContext,
@@ -124,7 +126,9 @@ impl Worker {
             let job = archive_recovery::lookup(core.db(), &item.id)?;
             let local_grid_retry = job.is_none() && sweeps::has_archived_cell(&item);
             let local_only = job.is_some() || local_grid_retry;
-            let result = if local_grid_retry {
+            let result = if super::retouch::is_id(&item.id) {
+                edit::execute(core, &mut item, scope, job, &mut deferred_refresh).await
+            } else if local_grid_retry {
                 finish_xy_cell(core, None, &item).map(|()| false)
             } else {
                 execute(core, &mut item, scope, job, &mut deferred_refresh).await
@@ -416,23 +420,26 @@ async fn generate_and_stage(
         }
     };
     // A response already received must be staged even if cancellation raced it.
-    archive_recovery::stage(core.db(), &item.id, &response.artifact.images).map_err(|message| {
-        // A full disk can also prevent the following status checkpoint. Show
-        // the staging error without claiming a durable status change yet.
-        if let Ok(mut items) = core.list_queue() {
-            if let Some(row) = items.iter_mut().find(|row| row.id == item.id) {
-                row.error = Some(message.clone());
-                core.event_sink().emit_queue(items);
-            }
-        }
-        Failure::uncertain(message, true)
-    })?;
+    archive_recovery::stage(core.db(), &item.id, &response.artifact.images)
+        .map_err(|message| staging_failure(core, &item.id, message))?;
     Ok((
         archive_dir,
         compiled.effective_model,
         response.artifact.images.len(),
         response.interrupted,
     ))
+}
+
+fn staging_failure(core: &StudioCore, id: &str, message: String) -> Failure {
+    // A full disk can also prevent the following status checkpoint. Show
+    // the staging error without claiming a durable status change yet.
+    if let Ok(mut items) = core.list_queue() {
+        if let Some(row) = items.iter_mut().find(|row| row.id == id) {
+            row.error = Some(message.clone());
+            core.event_sink().emit_queue(items);
+        }
+    }
+    Failure::uncertain(message, true)
 }
 
 async fn execute(

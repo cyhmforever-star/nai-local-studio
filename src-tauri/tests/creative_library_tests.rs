@@ -166,7 +166,7 @@ fn upgrade_from_v3_preserves_snippet_ids_old_cards_wildcards_and_reservations() 
             db.connection()
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            4
+            5
         );
         assert_eq!(
             db.connection()
@@ -203,7 +203,7 @@ fn future_schema_is_rejected_before_touching_any_tables() {
     let path = dir.path().join("future.sqlite");
     Connection::open(&path)
         .unwrap()
-        .execute_batch("PRAGMA user_version = 5;")
+        .execute_batch("PRAGMA user_version = 6;")
         .unwrap();
     assert!(matches!(StudioDb::open(&path), Err(StudioError::Database)));
     let db = Connection::open(&path).unwrap();

@@ -14,7 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use rusqlite::{OptionalExtension, Row};
 use serde::Serialize;
-use std::{fs, io::Cursor, path::Path};
+use std::{io::Cursor, path::Path};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,10 +30,11 @@ pub struct ArchiveSummary {
     pub starred: bool,
     pub resolved: ResolvedPrompt,
     pub created_at: i64,
+    pub is_retouch: bool,
 }
 
 impl ArchiveSummary {
-    pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    pub(crate) fn from_row(row: &Row<'_>, is_retouch: bool) -> rusqlite::Result<Self> {
         let model = row.get::<_, String>("model")?;
         let model = serde_json::from_value(model.into()).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
@@ -50,6 +51,7 @@ impl ArchiveSummary {
             tags: json_field(row, "tags_json")?,
             resolved: json_field(row, "resolved_json")?,
             created_at: row.get("created_at")?,
+            is_retouch,
         })
     }
 
@@ -93,9 +95,9 @@ pub(super) fn indexed_recipe(db: &StudioDb, id: &str) -> StudioResult<Generation
 
 impl StudioCore {
     pub(crate) fn require_current_archive(&self, id: &str) -> StudioResult<()> {
-        let path = IndexedPng::get(self.db(), id)?.path;
-        let dir = fs::canonicalize(self.effective_archive_dir()?)?;
-        if Path::new(&path).parent() != Some(&dir) {
+        let record = IndexedPng::get(self.db(), id)?;
+        let dir = self.effective_archive_dir()?;
+        if !crate::retouch_history::in_scope(&dir, Path::new(&record.path), id, record.is_retouch) {
             return Err(missing());
         }
         Ok(())
@@ -110,7 +112,7 @@ impl StudioCore {
         limit: usize,
         offset: usize,
     ) -> StudioResult<Vec<ArchiveSummary>> {
-        let dir = fs::canonicalize(self.effective_archive_dir()?)?;
+        let dir = self.effective_archive_dir()?;
         summary_page(
             self.db(),
             Some(&dir),
@@ -128,8 +130,10 @@ impl StudioCore {
     pub fn star_archive_summary(&self, id: &str, starred: bool) -> StudioResult<ArchiveSummary> {
         self.require_current_archive(id)?;
         self.db().connection().query_row(
-            "UPDATE archived_images SET starred=?1 WHERE id=?2 RETURNING id, path, model, model_hash, seed, width, height, starred, tags_json, resolved_json, created_at",
-            rusqlite::params![starred, id], ArchiveSummary::from_row,
+            "UPDATE archived_images SET starred=?1 WHERE id=?2
+             RETURNING id, path, model, model_hash, seed, width, height, starred, tags_json,
+                resolved_json, created_at, EXISTS(SELECT 1 FROM retouch_history WHERE archive_id=?2) AS is_retouch",
+            rusqlite::params![starred, id], |row| ArchiveSummary::from_row(row, row.get("is_retouch")?),
         ).optional()?.ok_or_else(missing)
     }
 

@@ -33,6 +33,9 @@ import type {
 } from '../types/domain'
 import { validPreset } from './library'
 import { bindPreviewToken } from './previewPricing'
+import { createPreviewArtwork } from './previewArtwork'
+import { createPreviewRetouch } from './previewRetouch'
+import type { RetouchIpc } from '../types/retouch'
 import {
   adjustTagWeightPure,
   appendPrompt,
@@ -56,6 +59,7 @@ export interface ArchiveQueryParams {
 
 export interface StudioIpc {
   readonly preview: boolean
+  readonly retouch: RetouchIpc
   checkForUpdate(): Promise<AppUpdate | null>
   installUpdate(version: string, onProgress: (progress: UpdateProgress) => void): Promise<void>
   getBootstrapState(): Promise<BootstrapState>
@@ -133,6 +137,16 @@ export interface StudioIpc {
 
 const desktop: StudioIpc = {
   preview: false,
+  retouch: {
+    ask: (request) => invoke('ask_assistant', { request }),
+    cancel: (sessionId, requestId) => invoke('cancel_assistant', { sessionId, requestId }),
+    estimate: (draft) => invoke('estimate_retouch_cost', { draft }),
+    enqueue: (draft, allowPaidSpendToken = null) => invoke('enqueue_retouch', { draft, allowPaidSpendToken }),
+    history: (rootId = null, limit = 50, offset = 0) => invoke('retouch_history', { rootId, limit, offset }),
+    source: (id) => invoke('retouch_source', { id }),
+    version: (id) => invoke('retouch_version', { id }),
+    setGallery: (ids, inGallery) => invoke('set_retouch_gallery', { ids, inGallery }),
+  },
   checkForUpdate: () => invoke('check_for_update'),
   installUpdate: (version, onProgress) => invoke('install_update', {
     version,
@@ -667,6 +681,15 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
   let wildcards: Wildcard[] = []
   let archived: ArchivedImage[] = []
   const archivedDataUrls = new Map<string, string>()
+  const artwork = createPreviewArtwork(`data:image/png;base64,${PREVIEW_PNG_BASE64}`)
+  const archiveRoot = () => settings.archiveDir || '/Preview/Archive'
+  const retouch = createPreviewRetouch({
+    dir: archiveRoot,
+    archive: () => archived,
+    queue: () => queue,
+    quote: (recipe) => quotePreview([recipe]).estimate,
+    submit: (recipe, token) => enqueuePreview([recipe], token, null)[0],
+  })
 
   const status = () => ({ hasToken, maskedToken: hasToken ? 'pst-••••' : null })
   function emit<K extends keyof StudioEvents>(event: K, detail: StudioEvents[K]) {
@@ -697,9 +720,27 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     // An unlocked XY seed is drawn once for each sweep. Just as in queue::xy_recipes,
     // consent covers the authored seed (including null), not this random draw.
     const inputs = authoredSeed === undefined ? recipes : recipes.map((r) => ({ ...r, seed: authoredSeed }))
-    const price = priceBatchLocal(inputs, account)
-    const token = price.estimate.allowPaidSpendToken
-    if (token) price.estimate.allowPaidSpendToken = bindPreviewToken(approvalScope, token)
+    const ordinary = inputs.filter(input => !retouch.jobs.has(input))
+    // Price ordinary jobs together to retain Vibe deduplication. Keep the
+    // original queue order when authorizing a mixed resume.
+    const price = priceBatchLocal(ordinary, account)
+    const { estimate } = price
+    const edits = inputs.map(input => retouch.jobs.get(input))
+    if (ordinary.length !== inputs.length) {
+      let next = 0
+      price.perItem = edits.map(edit => {
+        if (!edit) return price.perItem[next++]
+        if (edit.dir !== archiveRoot()) throw { code: 'InvalidArchiveDirectory' } satisfies StudioError
+        retouch.source(edit.draft.sourceId)
+        estimate.lineItems.push(...structuredClone(edit.lines))
+        estimate.totalAnlas += edit.price
+        return edit.price
+      })
+      estimate.allowPaidSpendToken = bindPreviewToken(approvalScope,
+        JSON.stringify([estimate.allowPaidSpendToken, edits.map(job => job?.draft), estimate.lineItems]))
+    } else if (estimate.allowPaidSpendToken) {
+      estimate.allowPaidSpendToken = bindPreviewToken(approvalScope, estimate.allowPaidSpendToken)
+    }
     return price
   }
 
@@ -721,6 +762,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
     // here could lose a discount if the account expired while hashing.
     let remaining = estimate.lineItems.find((line) => line.label === 'Opus free generation')?.quantity ?? 0
     for (const recipe of recipes) {
+      if (retouch.jobs.has(recipe)) continue
       const eff = computeEffectiveState(recipe)
       if (remaining && !recipe.img2img && recipe.nSamples === 1 && eff.withinOpusPixelLimit && eff.withinOpusStepLimit && batteryAllows(recipe)) {
         discounted.add(recipe)
@@ -763,7 +805,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
   ) {
     const perItem = authorizePreview(recipes, token, authoredSeed)
     const created = recipes.map((recipe, index): QueueItem => ({
-      id: previewId('q'),
+      id: retouch.jobs.get(recipe)?.id ?? previewId('q'),
       recipe,
       resolved: null,
       status: queuePaused ? 'Paused' : 'Pending',
@@ -797,6 +839,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       }
       const runningItem = queue[idx]
       const { recipe } = runningItem
+      const edit = retouch.jobs.get(recipe)
       if (discounted.has(recipe) && (!hasOpus(account) || !batteryAllows(recipe))) {
         workerRunning = false
         queuePaused = true
@@ -807,7 +850,11 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       const { effectiveSteps: totalSteps, effectiveModel, effectiveMedium } = computeEffectiveState(recipe)
       let resolved: ResolvedPrompt
       try {
-        resolved = resolvePreview(recipe, seed, effectiveMedium)
+        if (edit) retouch.source(edit.draft.sourceId)
+        resolved = edit ? {
+          prompt: recipe.prompt, negativePrompt: effectiveMedium ? '' : recipe.negativePrompt,
+          characters: recipe.characters, seed,
+        } : resolvePreview(recipe, seed, effectiveMedium)
       } catch (error) {
         queue[idx] = { ...runningItem, status: 'Failed', resolved: null, error: errorMessage(error) }
         emit('QueueUpdated', [...queue])
@@ -820,38 +867,44 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       ))
       emit('QueueUpdated', [...queue])
 
-      emit('DenoisingFrame', {
+      if (!edit) emit('DenoisingFrame', {
         step: Math.max(1, Math.floor(totalSteps / 2)),
         totalSteps,
         imageBase64: PREVIEW_PNG_BASE64,
       })
 
-      setTimeout(() => {
+      const sourceUrl = edit && archivedDataUrls.get(edit.draft.sourceId)
+      setTimeout(async () => {
         const current = queue.find((item) => item.id === runningItem.id)
         if (!current || current.status === 'Cancelled') {
           workerRunning = false
           runPreviewWorker()
           return
         }
-        emit('DenoisingFrame', {
+        if (!edit) emit('DenoisingFrame', {
           step: totalSteps,
           totalSteps,
           imageBase64: PREVIEW_PNG_BASE64,
         })
-        const dataUrl = `data:image/png;base64,${PREVIEW_PNG_BASE64}`
         // Native archive_received indexes each sample in response order with
         // the same request-level resolved prompt and seed. XY always requests one.
         const tags = extractPromptTags(resolved)
-        const records = Array.from({ length: recipe.nSamples }, (_, ordinal): ArchivedImage => {
+        // Local edits are pasted back at source resolution. Director results
+        // may have non-grid dimensions, and the preview models 4x pixel area.
+        const scale = edit?.draft.tool === 'upscale' ? 2 : 1
+        const width = edit ? edit.draft.selection?.width ?? recipe.width * scale : nearestGrid64(recipe.width)
+        const height = edit ? edit.draft.selection?.height ?? recipe.height * scale : nearestGrid64(recipe.height)
+        const records = Array.from({ length: edit?.roles.length ?? recipe.nSamples }, (_, ordinal): ArchivedImage => {
           const id = `img-${runningItem.id}-${ordinal}`
           return {
             id,
-            path: `${settings.archiveDir || '/Preview/Archive'}/${id}.png`,
+            path: edit ? `${edit.dir}/.nai-retouch/${id}.png` : `${archiveRoot()}/${id}.png`,
+            isRetouch: Boolean(edit),
             model: effectiveModel,
             modelHash: isV5Model(effectiveModel) ? '657484A5' : '4BDE2A90',
             seed,
-            width: nearestGrid64(recipe.width),
-            height: nearestGrid64(recipe.height),
+            width,
+            height,
             tags: [...tags],
             starred: false,
             recipe: structuredClone(recipe),
@@ -859,17 +912,21 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
             createdAt: Math.floor(Date.now() / 1000),
           }
         })
+        for (const [index, record] of records.entries()) {
+          const url = await artwork(width, height, index, edit?.draft, sourceUrl)
+          archivedDataUrls.set(record.id, url)
+        }
         const archivedImageIds = records.map((record) => record.id)
         // Publish the complete request before the first event. The gallery
         // displays newest first, while the queue retains response order.
-        archived = [...records.reverse(), ...archived]
-        for (const id of archivedImageIds) archivedDataUrls.set(id, dataUrl)
+        if (edit) records.forEach((image, ordinal) => retouch.record(image, edit, ordinal))
+        archived = [...(edit ? records : records.reverse()), ...archived]
         queue = queue.map((item) => (
           item.id === runningItem.id
             ? { ...item, status: 'Completed', archivedImageIds, error: null }
             : item
         ))
-        for (const id of archivedImageIds) emit('ArchiveIndexed', id)
+        if (!edit) for (const id of archivedImageIds) emit('ArchiveIndexed', id)
 
         const sheet = sheets.get(recipe)
         if (runningItem.sweepId && sheet) {
@@ -907,7 +964,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
               createdAt: Math.floor(Date.now() / 1000),
             }
             archived = [gridRecord, ...archived]
-            archivedDataUrls.set(gridId, dataUrl)
+            archivedDataUrls.set(gridId, archivedDataUrls.get(archivedImageIds[0])!)
             emit('ArchiveIndexed', gridRecord.id)
           }
         }
@@ -921,6 +978,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
 
   return {
     preview: true,
+    retouch: retouch.ipc,
     checkForUpdate: () => Promise.reject('unavailable'),
     installUpdate: () => Promise.reject('unavailable'),
     async getBootstrapState() {
@@ -942,7 +1000,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return subscription
     },
     async updateSettings(next) {
-      if (next.archiveDir.includes('pst-')) throw { code: 'InvalidArchiveDirectory' } satisfies StudioError
+      if (next.archiveDir.includes('pst-') || /(?:^|[\\/])\.nai-retouch(?:[\\/]|$)/i.test(next.archiveDir)) throw { code: 'InvalidArchiveDirectory' } satisfies StudioError
       settings = { ...next }
       return { ...settings }
     },
@@ -1026,6 +1084,9 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       if (['Pending', 'Running', 'Completed'].includes(target.status)) {
         throw { code: 'Validation', data: '排队中、生成中或已完成的任务不能重试。' } satisfies StudioError
       }
+      if (target.id.startsWith('rt-') && target.status === 'MaybeProcessed') {
+        throw { code: 'MaybeProcessed', data: '请核对余额和历史。' } satisfies StudioError
+      }
       const [estimatedAnlas] = authorizePreview([target.recipe], allowPaidSpendToken)
       const nextStatus = queuePaused ? 'Paused' : 'Pending'
       queue = queue.map((item) => (
@@ -1089,7 +1150,7 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return parseReverseImportPayload(bytesBase64)
     },
     async listArchivedImages(params = {}) {
-      let items = [...archived]
+      let items = archived.filter(retouch.visible)
       if (params.starredOnly) items = items.filter((img) => img.starred)
       if (params.model) items = items.filter((img) => img.model === params.model)
       const tag = cleanArchiveTag(params.tag ?? '')
@@ -1109,12 +1170,11 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       return items.slice(offset, offset + limit)
     },
     async readArchiveThumbnail(id) {
+      retouch.source(id)
       return archivedDataUrls.get(id) ?? ''
     },
     async getArchivedRecipe(id) {
-      const img = archived.find((item) => item.id === id)
-      if (!img) throw { code: 'NotFound', data: 'Archived image' } satisfies StudioError
-      return structuredClone(img.recipe)
+      return structuredClone(retouch.source(id).recipe)
     },
     async getArchiveDetails(id) {
       const recipe = await this.getArchivedRecipe(id)
@@ -1126,22 +1186,28 @@ export function createPreviewIpc(subscription?: AccountState): StudioIpc {
       }
     },
     async readArchivedImageDataUrl(id) {
+      retouch.source(id)
       const url = archivedDataUrls.get(id)
       if (!url) throw { code: 'NotFound', data: 'Archived image' } satisfies StudioError
       return url
     },
     async toggleArchivedStar(id, starred) {
-      const idx = archived.findIndex((img) => img.id === id)
+      const idx = archived.findIndex((img) => img.id === id && retouch.current(img))
       if (idx === -1) throw { code: 'NotFound', data: 'Archived image' } satisfies StudioError
       archived[idx] = { ...archived[idx], starred }
       return archived[idx]
     },
-    async deleteArchivedImage(id) {
+    async deleteArchivedImage(id, deleteFile) {
+      if (retouch.source(id).isRetouch) {
+        if (deleteFile) throw { code: 'Validation', data: '微调版本只能移回历史。' } satisfies StudioError
+        return retouch.ipc.setGallery([id], false)
+      }
       archived = archived.filter((img) => img.id !== id)
       archivedDataUrls.delete(id)
     },
     async reindexArchive() {
-      return archived.length
+      // All files in the in-memory archive are already indexed.
+      return 0
     },
     async listSnippets() {
       return structuredClone(snippets)

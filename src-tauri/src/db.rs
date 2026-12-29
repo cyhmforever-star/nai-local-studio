@@ -64,11 +64,11 @@ impl StudioDb {
         conn.pragma_update(None, "synchronous", "FULL")?;
         let tx = conn.transaction()?;
         let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-        if !matches!(version, 0..=4) {
+        if !matches!(version, 0..=5) {
             // Don't let an older binary modify a newer schema.
             return Err(StudioError::Database);
         }
-        if version < 4 {
+        if version < 5 {
             tx.execute_batch(include_str!("schema.sql"))?;
         }
         if version < 3 {
@@ -101,7 +101,34 @@ impl StudioDb {
                  ON CONFLICT(id) DO NOTHING
                  ON CONFLICT(kind, name COLLATE NOCASE) DO NOTHING",
             )?;
-            tx.pragma_update(None, "user_version", 4)?;
+        }
+        if version < 5 {
+            let has_provenance: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('archived_images') WHERE name='reindexed')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_provenance {
+                // Older archives mix local recipes and imported metadata.
+                // Leave those rows unknown rather than guessing their origin.
+                tx.execute_batch("ALTER TABLE archived_images ADD COLUMN reindexed INTEGER CHECK (reindexed IN (0, 1))")?;
+            }
+            tx.prepare(
+                "INSERT INTO retouch_history
+                 (archive_id, root_id, source_id, group_id, ordinal, role, draft_json, in_gallery, root_filename, root_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(archive_id) DO NOTHING
+                 ON CONFLICT(group_id, ordinal) DO NOTHING",
+            )?;
+            tx.prepare(
+                "INSERT INTO queue_retouch (item_id, details_json, source_png, response_json)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(item_id) DO NOTHING",
+            )?;
+            tx.prepare(
+                "INSERT INTO retouch_receipts (item_id, draft_sha256)
+                 VALUES (?1, ?2) ON CONFLICT(item_id) DO NOTHING",
+            )?;
+            tx.pragma_update(None, "user_version", 5)?;
         }
         tx.commit()?;
         Ok(Self {

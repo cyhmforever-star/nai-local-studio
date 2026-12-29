@@ -194,3 +194,16 @@
   .canvas-mark { display: none; }
   .canvas-intro { gap: 4px; }
 }
+
+button.chip-btn.canvas-retouch {
+  flex-shrink: 0;
+  background: var(--selected);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 43%, var(--border));
+}
+button.chip-btn.canvas-retouch:hover { border-color: var(--accent); }
+@container canvas (max-width: 360px) {
+  .canvas-toolbar { padding-inline: 8px; }
+  .canvas-toolbar .canvas-settings { gap: 4px; font-size: 11px; }
+  .canvas-toolbar .canvas-retouch { padding-inline: 6px; }
+}

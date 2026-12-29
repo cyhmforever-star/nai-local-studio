@@ -63,7 +63,7 @@ fn without_auto_text(prompt: &str) -> &str {
     }
 }
 
-fn tags(recipe: &GenerationRecipe, resolved: &ResolvedPrompt) -> Vec<String> {
+pub(crate) fn tags(recipe: &GenerationRecipe, resolved: &ResolvedPrompt) -> Vec<String> {
     let characters = if resolved.characters.is_empty() {
         &recipe.characters
     } else {
@@ -89,23 +89,74 @@ fn tags(recipe: &GenerationRecipe, resolved: &ResolvedPrompt) -> Vec<String> {
         .collect()
 }
 
-fn db_path(path: &Path) -> StudioResult<&str> {
+pub(crate) fn db_path(path: &Path) -> StudioResult<&str> {
     path.to_str().ok_or(StudioError::InvalidArchiveDirectory)
 }
 
-fn insert(db: &StudioDb, image: &ArchivedImage, bytes: &[u8]) -> StudioResult<bool> {
-    let digest = image_sha256(bytes);
-    let tags = serde_json::to_string(&image.tags).map_err(|_| StudioError::Database)?;
-    let recipe = serde_json::to_string(&image.recipe).map_err(|_| StudioError::Database)?;
-    let resolved = serde_json::to_string(&image.resolved).map_err(|_| StudioError::Database)?;
-    let written = db.connection().execute(
-        "INSERT INTO archived_images
-            (id, path, model, model_hash, seed, width, height, tags_json, starred, recipe_json, resolved_json, created_at, png_sha256)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(path) DO NOTHING",
-        params![image.id, image.path, image.model.as_str(), image.model_hash, image.seed, image.width,
-            image.height, tags, image.starred, recipe, resolved, image.created_at, digest],
-    )?;
-    Ok(written == 1)
+/// Serializing an ordinary recipe can include multiple large source images.
+/// Finish that work before taking the database lock or starting a transaction.
+pub(crate) struct IndexRow<'a> {
+    image: &'a ArchivedImage,
+    digest: &'a str,
+    tags: String,
+    recipe: String,
+    resolved: String,
+}
+
+impl<'a> IndexRow<'a> {
+    pub(crate) fn new(image: &'a ArchivedImage, digest: &'a str) -> StudioResult<Self> {
+        Ok(Self {
+            image,
+            digest,
+            tags: serde_json::to_string(&image.tags).map_err(|_| StudioError::Database)?,
+            recipe: serde_json::to_string(&image.recipe).map_err(|_| StudioError::Database)?,
+            resolved: serde_json::to_string(&image.resolved).map_err(|_| StudioError::Database)?,
+        })
+    }
+
+    pub(crate) fn insert(
+        &self,
+        conn: &rusqlite::Connection,
+        reindexed: bool,
+    ) -> StudioResult<bool> {
+        let image = self.image;
+        let written = conn.execute(
+            "INSERT INTO archived_images
+                (id, path, model, model_hash, seed, width, height, tags_json, starred, recipe_json,
+                 resolved_json, created_at, png_sha256, reindexed)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(path) DO NOTHING",
+            params![
+                image.id,
+                image.path,
+                image.model.as_str(),
+                image.model_hash,
+                image.seed,
+                image.width,
+                image.height,
+                self.tags,
+                image.starred,
+                self.recipe,
+                self.resolved,
+                image.created_at,
+                self.digest,
+                reindexed
+            ],
+        )?;
+        Ok(written == 1)
+    }
+}
+
+/// A reverse import can fill absent settings with editable defaults. Keep the
+/// assistant from presenting those as known generation parameters.
+pub(crate) fn was_reindexed(db: &StudioDb, id: &str) -> StudioResult<Option<bool>> {
+    db.connection()
+        .query_row(
+            "SELECT reindexed FROM archived_images WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(missing)
 }
 
 pub fn archive_generated_png(
@@ -120,7 +171,7 @@ pub fn archive_generated_png(
         return Err(StudioError::InvalidArchiveDirectory);
     }
     fs::create_dir_all(archive_dir)?;
-    let dir = fs::canonicalize(archive_dir)?;
+    let dir = crate::retouch_history::canonical_root(archive_dir)?;
     archive_png_as(
         db,
         dir.as_path(),
@@ -163,7 +214,7 @@ fn write_new_png(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn sync_archive_dir(dir: &Path) -> StudioResult<()> {
+pub(crate) fn sync_archive_dir(dir: &Path) -> StudioResult<()> {
     #[cfg(unix)]
     match File::open(dir)?.sync_all() {
         Ok(()) => {}
@@ -177,7 +228,7 @@ fn sync_archive_dir(dir: &Path) -> StudioResult<()> {
     Ok(())
 }
 
-fn publish_staged_png(dir: &Path, path: &Path, bytes: &[u8]) -> StudioResult<()> {
+pub(crate) fn publish_staged_file(dir: &Path, path: &Path, bytes: &[u8]) -> StudioResult<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => {} // A prior retry already published it, or the path is occupied.
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -261,7 +312,7 @@ pub(crate) fn restore_staged_png(
         if fs::canonicalize(dir)? != dir {
             return Err(StudioError::InvalidArchiveDirectory);
         }
-        publish_staged_png(dir, path, bytes)?;
+        publish_staged_file(dir, path, bytes)?;
     }
     indexed_image(db, id).map(Some)
 }
@@ -296,7 +347,7 @@ pub(crate) fn archive_png_as<'a>(
     let (id, path) = match destination {
         ArchiveDestination::Staged { id, path } => {
             db_path(path)?;
-            publish_staged_png(dir, path, png_bytes)?;
+            publish_staged_file(dir, path, png_bytes)?;
             (id.to_owned(), path.to_owned())
         }
         ArchiveDestination::Directory(dir) => loop {
@@ -330,7 +381,8 @@ pub(crate) fn archive_png_as<'a>(
         resolved: resolved.clone(),
         created_at: now.timestamp(),
     };
-    if !insert(db, &image, png_bytes)? {
+    let digest = image_sha256(png_bytes);
+    if !IndexRow::new(&image, &digest)?.insert(&db.connection(), false)? {
         return Err(StudioError::Database);
     }
     Ok(image)
@@ -396,7 +448,7 @@ fn export_items(
     Ok(Some((model, items)))
 }
 
-fn json_field<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+pub(crate) fn json_field<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
     let value = row.get_ref(column)?.as_str()?;
     serde_json::from_str(value).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -409,10 +461,10 @@ fn json_field<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Res
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<ArchivedImage> {
     let recipe: GenerationRecipe = json_field(row, "recipe_json")?;
-    Ok(ArchiveSummary::from_row(row)?.with_recipe(recipe))
+    Ok(ArchiveSummary::from_row(row, false)?.with_recipe(recipe))
 }
 
-fn missing() -> StudioError {
+pub(crate) fn missing() -> StudioError {
     StudioError::NotFound("Archived image".into())
 }
 
@@ -475,16 +527,25 @@ fn summary_page(
         limit,
         offset,
     } = query;
-    let mut sql = String::from("SELECT id, path, model, model_hash, seed, width, height, starred, tags_json, resolved_json, created_at FROM archived_images WHERE 1=1");
+    let mut sql = String::from(
+        "SELECT id, path, model, model_hash, seed, width, height, starred, tags_json,
+                resolved_json, created_at, h.archive_id IS NOT NULL AS is_retouch
+         FROM archived_images AS a LEFT JOIN retouch_history AS h ON a.id=h.archive_id
+         WHERE (h.archive_id IS NULL OR h.in_gallery=1)",
+    );
     let mut args: Vec<Value> = Vec::new();
     // Paths in the index are canonical. Use a literal prefix and exactly one
     // path component, so e.g. %, _, sibling folders and nested roots stay isolated.
     if let Some(dir) = dir {
         let sep = std::path::MAIN_SEPARATOR;
         let prefix = format!("{}{sep}", db_path(dir)?.trim_end_matches(sep));
-        sql.push_str(" AND substr(path,1,length(?1))=?1 AND instr(substr(path,length(?1)+1),?2)=0");
+        sql.push_str(
+            " AND ((h.archive_id IS NULL AND substr(path,1,length(?1))=?1 AND instr(substr(path,length(?1)+1),?2)=0)
+                OR (h.in_gallery=1 AND path=?3 || a.id || '.png'))",
+        );
         args.push(prefix.into());
         args.push(sep.to_string().into());
+        args.push(crate::retouch_history::history_prefix(dir)?.into());
     }
     if let Some(model) = model {
         sql.push_str(" AND model=?");
@@ -516,7 +577,7 @@ fn summary_page(
         args.extend(std::iter::repeat_n(Value::Text(text.to_lowercase()), 8));
     }
     const PAGE: usize = 128;
-    sql.push_str(" ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?");
+    sql.push_str(" ORDER BY created_at DESC, a.rowid DESC LIMIT ? OFFSET ?");
     let page_size = limit.clamp(1, PAGE);
     args.push((page_size as i64).into());
     let mut scanned = 0;
@@ -527,7 +588,9 @@ fn summary_page(
         let paths = {
             let conn = db.connection();
             let mut stmt = conn.prepare_cached(&sql)?;
-            let rows = stmt.query_map(params_from_iter(&args), ArchiveSummary::from_row)?;
+            let rows = stmt.query_map(params_from_iter(&args), |row| {
+                ArchiveSummary::from_row(row, row.get("is_retouch")?)
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         args.pop();
@@ -535,7 +598,10 @@ fn summary_page(
         scanned += count as i64;
         for image in paths {
             let path = Path::new(&image.path);
-            if dir.is_some_and(|root| path.parent() != Some(root)) || !path.is_file() {
+            if dir.is_some_and(|root| {
+                !crate::retouch_history::in_scope(root, path, &image.id, image.is_retouch)
+            }) || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            {
                 continue;
             }
             if skip > 0 {
@@ -574,7 +640,7 @@ fn changed_file() -> StudioError {
 }
 
 // Bound reads even if an externally edited file grows after the metadata check.
-fn read_regular_file(path: &Path) -> StudioResult<Vec<u8>> {
+pub(crate) fn read_regular_file(path: &Path) -> StudioResult<Vec<u8>> {
     const MAX_BYTES: u64 = 128 * 1024 * 1024;
     let info = fs::symlink_metadata(path)?;
     if !info.is_file() || info.len() > MAX_BYTES || fs::canonicalize(path)? != path {
@@ -594,6 +660,7 @@ struct IndexedPng {
     path: String,
     digest: Option<String>,
     dimensions: (u32, u32),
+    is_retouch: bool,
 }
 
 impl IndexedPng {
@@ -603,13 +670,16 @@ impl IndexedPng {
 
     fn get_with_connection(conn: &rusqlite::Connection, id: &str) -> StudioResult<Self> {
         conn.query_row(
-            "SELECT path, png_sha256, width, height FROM archived_images WHERE id=?1",
+            "SELECT path, png_sha256, width, height,
+                    EXISTS(SELECT 1 FROM retouch_history WHERE archive_id=?1)
+             FROM archived_images WHERE id=?1",
             [id],
             |row| {
                 Ok(Self {
                     path: row.get(0)?,
                     digest: row.get(1)?,
                     dimensions: (row.get(2)?, row.get(3)?),
+                    is_retouch: row.get(4)?,
                 })
             },
         )
@@ -658,6 +728,16 @@ pub fn delete_archived_image_record(
     // Keep the check and deletion under the same lock as the worker's cell
     // commit. A sample can already be indexed before its cell link is written.
     let conn = db.connection();
+    let indexed = IndexedPng::get_with_connection(&conn, id)?;
+    if indexed.is_retouch {
+        if delete_file {
+            return Err(StudioError::Validation(
+                "微调版本保存在微调历史里，请选择「移回微调历史」以从主图库移除。".into(),
+            ));
+        }
+        drop(conn);
+        return crate::retouch_history::move_back(db, id, Path::new(&indexed.path));
+    }
     let in_use: bool = conn.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM xy_sweeps AS sweep, json_each(sweep.sweep_json, '$.cells') AS cell
@@ -680,7 +760,7 @@ pub fn delete_archived_image_record(
         ));
     }
     if delete_file {
-        let png = IndexedPng::get_with_connection(&conn, id)?;
+        let png = indexed;
         match fs::symlink_metadata(&png.path) {
             Ok(_) => {
                 if png.digest.is_none() {
@@ -707,9 +787,9 @@ pub fn reindex_archive_directory(db: &StudioDb, archive_dir: &Path) -> StudioRes
     if archive_dir.as_os_str().is_empty() {
         return Err(StudioError::InvalidArchiveDirectory);
     }
-    let dir = fs::canonicalize(archive_dir)?;
-    let mut added = 0;
-    for file in fs::read_dir(dir)? {
+    let dir = crate::retouch_history::canonical_root(archive_dir)?;
+    let mut added = crate::retouch_history::reindex(db, &dir)?;
+    for file in fs::read_dir(&dir)? {
         let file = file?;
         let path = file.path();
         if !path
@@ -748,8 +828,10 @@ pub fn reindex_archive_directory(db: &StudioDb, archive_dir: &Path) -> StudioRes
                 || Local::now().timestamp(),
                 |duration| duration.as_secs() as i64,
             );
+        let digest = image_sha256(&bytes);
         let image = ArchivedImage {
-            id: Uuid::new_v4().simple().to_string(),
+            id: crate::retouch_history::original_id(db, &dir, Path::new(path), &digest)?
+                .unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
             path: path.into(),
             model: record.recipe.model,
             model_hash,
@@ -762,7 +844,7 @@ pub fn reindex_archive_directory(db: &StudioDb, archive_dir: &Path) -> StudioRes
             resolved,
             created_at,
         };
-        added += usize::from(insert(db, &image, &bytes)?);
+        added += usize::from(IndexRow::new(&image, &digest)?.insert(&db.connection(), true)?);
     }
     Ok(added)
 }

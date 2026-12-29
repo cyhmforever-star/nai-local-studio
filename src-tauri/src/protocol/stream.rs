@@ -22,6 +22,10 @@ fn protocol(reason: &str) -> StudioError {
 
 /// Check the compressed pixels, chunk CRCs and IEND without re-encoding metadata.
 fn verify_png(data: &[u8]) -> StudioResult<()> {
+    verify_png_with_limit(data, MAX_FRAME)
+}
+
+fn verify_png_with_limit(data: &[u8], max_output: usize) -> StudioResult<()> {
     if !data.starts_with(PNG_HEADER) {
         return Err(protocol("Expected a PNG image"));
     }
@@ -34,14 +38,40 @@ fn verify_png(data: &[u8]) -> StudioResult<()> {
     let mut decoder = png::Decoder::new_with_options(Cursor::new(data), options);
     decoder.set_limits(png::Limits { bytes: MAX_FRAME });
     let mut reader = decoder.read_info().map_err(invalid)?;
-    if reader
-        .output_buffer_size()
-        .is_none_or(|size| size > MAX_FRAME)
+    let (w, h) = reader.info().size();
+    // A packed 1-bit mask can fit the byte budget while expanding far past
+    // the archive and editor's RGBA budget. Bound both forms before decoding.
+    if w.max(h) > 65_536
+        || u64::from(w) * u64::from(h) > max_output as u64 / 4
+        || reader
+            .output_buffer_size()
+            .is_none_or(|size| size > max_output)
     {
         return Err(protocol("Oversized PNG"));
     }
     while reader.next_row().map_err(invalid)?.is_some() {}
     reader.finish().map_err(invalid)
+}
+
+fn read_zip_png(
+    entry: &mut zip::read::ZipFile<'_, impl Read>,
+    encoded_limit: usize,
+    decoded_limit: usize,
+) -> StudioResult<Vec<u8>> {
+    if entry.size() > encoded_limit as u64 {
+        return Err(protocol("Oversized image in ZIP"));
+    }
+    let size = entry.size();
+    let mut png = Vec::new();
+    entry
+        .take(size + 1)
+        .read_to_end(&mut png)
+        .map_err(|_| protocol("Damaged generation ZIP entry"))?;
+    if png.len() as u64 != size {
+        return Err(protocol("Incorrect ZIP image size"));
+    }
+    verify_png_with_limit(&png, decoded_limit)?;
+    Ok(png)
 }
 
 pub fn decode_zip_response(zip_bytes: &[u8]) -> StudioResult<Vec<Vec<u8>>> {
@@ -53,23 +83,15 @@ pub fn decode_zip_response(zip_bytes: &[u8]) -> StudioResult<Vec<Vec<u8>>> {
     let mut images = Vec::new();
     let mut remaining = MAX_RESPONSE;
     for i in 0..zip.len() {
-        let entry = zip.by_index(i).map_err(invalid)?;
+        let mut entry = zip.by_index(i).map_err(invalid)?;
         if !entry.is_file() || !entry.name().to_ascii_lowercase().ends_with(".png") {
             continue;
         }
         let limit = remaining.min(MAX_FRAME);
-        if images.len() >= MAX_IMAGES || entry.size() > limit as u64 {
+        if images.len() >= MAX_IMAGES {
             return Err(protocol("Too many or oversized images in ZIP"));
         }
-        let mut png = Vec::new();
-        entry
-            .take(limit as u64 + 1)
-            .read_to_end(&mut png)
-            .map_err(|_| protocol("Damaged generation ZIP entry"))?;
-        if png.len() > limit {
-            return Err(protocol("Oversized image in ZIP"));
-        }
-        verify_png(&png)?;
+        let png = read_zip_png(&mut entry, limit, MAX_FRAME)?;
         remaining -= png.len();
         images.push(png);
     }

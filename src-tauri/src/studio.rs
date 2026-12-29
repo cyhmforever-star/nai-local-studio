@@ -132,18 +132,18 @@ impl StudioCore {
             if !dir.is_absolute() || !dir.is_dir() {
                 return Err(StudioError::InvalidArchiveDirectory);
             }
-            return Ok(dir);
+            return crate::retouch_history::canonical_root(&dir);
         }
         let dir = self.inner.default_archive_dir.read().clone();
         if dir.as_os_str().is_empty() {
             return Err(StudioError::InvalidArchiveDirectory);
         }
         fs::create_dir_all(&dir)?;
-        Ok(dir)
+        crate::retouch_history::canonical_root(&dir)
     }
 
     pub(crate) fn writable_archive_dir(&self) -> StudioResult<PathBuf> {
-        let dir = fs::canonicalize(self.effective_archive_dir()?)?;
+        let dir = self.effective_archive_dir()?;
         let probe = dir.join(format!(".nai-write-{}", Uuid::new_v4().simple()));
         drop(fs::File::create_new(&probe).map_err(|_| StudioError::InvalidArchiveDirectory)?);
         fs::remove_file(probe).map_err(|_| StudioError::InvalidArchiveDirectory)?;
@@ -283,6 +283,7 @@ impl StudioCore {
             if !path.is_absolute() || !path.is_dir() {
                 return Err(StudioError::InvalidArchiveDirectory);
             }
+            crate::retouch_history::canonical_root(path)?;
         }
         self.inner.db.save_settings(&settings)?;
         *current = settings.clone();
@@ -511,7 +512,7 @@ impl StudioCore {
         limit: usize,
         offset: usize,
     ) -> StudioResult<Vec<ArchivedImage>> {
-        let dir = fs::canonicalize(self.effective_archive_dir()?)?;
+        let dir = self.effective_archive_dir()?;
         full_page(
             self.db(),
             Some(&dir),

@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod archive;
 pub mod commands;
 pub mod data;
@@ -12,6 +13,10 @@ pub mod metadata;
 pub mod pricing;
 pub mod protocol;
 pub mod queue;
+pub mod retouch;
+pub mod retouch_history;
+pub mod retouch_pixels;
+pub mod retouch_tools;
 pub mod studio;
 pub mod tags;
 mod updater;
@@ -31,6 +36,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(updater::Updates::default())
+        .manage(agy::Assistant::default())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -67,6 +73,14 @@ pub fn run() {
             commands::clear_api_token,
             commands::refresh_account_state,
             commands::update_settings,
+            agy::ask_assistant,
+            agy::cancel_assistant,
+            commands::estimate_retouch_cost,
+            commands::enqueue_retouch,
+            commands::retouch_history,
+            commands::retouch_version,
+            commands::retouch_source,
+            commands::set_retouch_gallery,
             commands::estimate_cost,
             commands::estimate_xy_cost,
             commands::enqueue_generation,

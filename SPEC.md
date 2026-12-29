@@ -7,17 +7,19 @@ NovelAI's official web generator (`novelai.net/image`) delivers distinctive V5 a
 1. Ephemeral browser storage risks losing history and forces manual file management instead of archiving every image directly into an open local folder ready for external asset managers.
 2. There is no background **Generation Queue** or **Anlas Guardrail** to run unattended batches or **XY Matrix Sweeps** without risking accidental Anlas expenditure when parameters step outside Opus free limits.
 3. Reusable **Snippets**, **Character Cards** (bundling character tags, undesired content, spatial placement, and bound references), **Wildcards**, and bilingual Chinese-to-Danbooru tag lookup with keyboard weight shortcuts are absent.
-4. Legacy model controls and built-in raster painting/inpainting canvases clutter the workspace for creators who exclusively use V5 and V4.5 pure generation and reference-conditioning workflows.
+4. Creators want to revise a saved image without losing earlier attempts, uploading unrelated material, or mixing every variation into the main gallery.
 
 ## Solution
 
-Build a cross-platform native desktop application (macOS local build + Windows cloud CI installer) powered by Tauri v2 that achieves **1:1 wire-protocol and output parity** with NovelAI's official V5 and V4.5 generator whenever given a NovelAI Persistent API Token, while stripping out legacy models, drawing/inpainting canvases, and post-processing tools in favor of five integrated local productivity workflows:
+Build a cross-platform native desktop application (macOS local build + Windows cloud CI installer) powered by Tauri v2 for NovelAI V5 and V4.5, with separate generation and retouch workspaces. Target the documented request behavior and verify protocol assumptions against offline fixtures.
 
-1. **Official V5 & V4.5 Parity Engine**: Identical prompt assembly, Quality Tags, Undesired Content presets, inline `||a|b||` randomizers, multi-character coordinates (up to 32 free positions on V5; 5x5 grid up to 6 on V4.5), Txt2Img, upload-only Img2Img, **Precise Reference** (including V5 Outfit and automatic Medium-to-High **Effort Mode** elevation), **Vibe** encoding with permanent local SHA-256 deduplication and `.naiv4vibe` / `.naiv4vibebundle` interoperability, and live MessagePack denoising previews.
+1. **Official V5 & V4.5 Parity Engine**: Identical prompt assembly, Quality Tags, Undesired Content presets, inline `||a|b||` randomizers, multi-character coordinates (up to 32 free positions on V5; 5x5 grid up to 6 on V4.5), Txt2Img, Img2Img from an upload or an archived image, **Precise Reference** (including V5 Outfit and automatic Medium-to-High **Effort Mode** elevation), **Vibe** encoding with permanent local SHA-256 deduplication and `.naiv4vibe` / `.naiv4vibebundle` interoperability, and live MessagePack denoising previews.
 2. **Generation Queue & Anlas Guardrail**: Sequential background batch execution with rate-limit backoff, exact per-run and whole-batch Anlas preflight calculation (accounting for Opus tier, V5 **Usage Battery**, resolution, steps, Precise References, and uncached/excess Vibes), and mandatory confirmation whenever the **Anlas Guardrail** is active and estimated spend exceeds 0 Anlas.
 3. **Modular Preset & Wildcard Library**: Local CRUD, search and composition for **Artist Strings**, **Prompt Groups**, **Character Cards**, **Wardrobe Outfits**, **Snippets**, and `__name__` **Wildcards**.
 4. **Bilingual Tag Autocomplete & Weight Shortcuts**: Instant offline Chinese/English Danbooru tag completion fused with NovelAI's live `/suggest-tags` endpoint, plus keyboard shortcuts (`Cmd/Ctrl + Up/Down`) to adjust `weight::tag::` numeric weights.
 5. **Local PNG Archive, Reverse Metadata Import & XY Matrix Sweep**: Open-directory lossless PNG persistence preserving official text chunks, `naidata`, and stealth metadata alongside a fast local search index, drag-and-drop PNG recipe restoration, and seed-locked 1D/2D **XY Matrix Sweeps** producing labeled comparison sheets.
+
+6. **Retouch Studio** lets users plan a change in Chinese, adjust a selection, submit a guarded edit and compare branches of the resulting work.
 
 ## User Stories
 
@@ -36,6 +38,8 @@ Build a cross-platform native desktop application (macOS local build + Windows c
 13. **Drag-and-Drop Metadata Reverse Import**: As a creator, I want to drag any NovelAI PNG (whether carrying `Comment` tEXt/iTXt/zTXt, `naidata` vibes, EXIF `UserComment`, or alpha-channel `stealth_pngcomp` / `stealth_pnginfo`) onto the window and choose whether to import prompts, **Character Prompts**, settings, seed, or embedded **Vibes**, so that any NovelAI artwork restores cleanly into an editable **Generation Recipe**.
 14. **XY Matrix Sweep**: As a creator, I want to lock a base seed and vary 1 or 2 parameters (up to 40 cells across **Snippets**, samplers, guidance scale, steps, **Effort Mode**, or reference/vibe strength) to generate both individual **Archived Images** and an automatically composed, labeled comparison grid PNG, so that I can evaluate artist mixes and parameters systematically.
 15. **Three-Pane Workbench & Cross-Platform Delivery**: As a creator using both macOS and Windows, I want a three-pane dark desktop studio (left parameters/references and library, center live viewport and generation/XY actions, right prompts, 2D character stage and queue, plus one-click fullscreen gallery) packaged natively for macOS locally and Windows via cloud CI.
+
+As a creator I can open any archived result, discuss changes using the official Antigravity client or work manually, inspect cost and scope, keep every result and show selected versions in my gallery. I can hover over any button for two seconds to learn its purpose.
 
 ## Implementation Decisions (Module Interfaces, Contracts, Invariants)
 
@@ -105,9 +109,18 @@ Build a cross-platform native desktop application (macOS local build + Windows c
 - Cancel or supersede stale image reads. Apply the latest slider values at completion. Pending attachment or recipe imports invalidate both normal and XY quotes until all selected inputs settle. Keep primary actions keyboard accessible and dialogs dismissible at the 920×620 minimum.
 
 ### 5. Archive, Reverse Import & XY Matrix Sweep Contracts
-- **Open Archive Persistence**: Generated PNG bytes from NovelAI are written verbatim (preserving original `Comment` / `Description` / `Software` / stealth LSB bits, and optionally injecting `naidata` when exporting vibe-Bearing PNGs) into the user-configured output directory using sanitized filename templates, while indexing recipe JSON, resolved tags, model hash/slug, seed, star flag, and file path in SQLite.
+- **Open Archive Persistence**: Ordinary generation PNG bytes from NovelAI are written verbatim (preserving original `Comment` / `Description` / `Software` / stealth LSB bits, and optionally injecting `naidata` when exporting vibe-Bearing PNGs) into the user-configured output directory using sanitized filename templates, while indexing recipe JSON, resolved tags, model hash/slug, seed, star flag, and file path in SQLite.
 - **Metadata Extraction Fallback Chain**: Drag-and-drop import inspects (1) PNG `Comment` (`tEXt`, `iTXt`, `zTXt`), (2) WebP/EXIF `UserComment`, and (3) column-major alpha-channel LSB `stealth_pngcomp` (gzip) / `stealth_pnginfo`, plus `naidata` vibe bundles; it strips auto-injected Quality Tags, UC Presets, `fur dataset, `, and `teXt:` blocks back into clean user-editable **Generation Recipe** fields.
 - **XY Matrix Sweep**: Accepts a base **Generation Recipe** (drawing and locking one shared random seed if seed is unset) plus X-axis and optional Y-axis parameter lists (`1..=40` total cells, rejecting duplicate parameters across axes). Each cell runs sequentially through the **Generation Queue**; upon completion, a composite comparison PNG is rendered with crisp column/row headers (truncated cleanly at 39 chars + `…`) and archived alongside the cell images.
+
+### 6. Retouch Studio (0.6.0)
+
+- Open from the canvas or gallery. An independent gallery history entry works even with no visible image. Display the current source and distinguish changes to the whole picture from a local edit. Every button, including disabled controls, gets one Chinese explanation after 2,000 ms on the same target. Moving to a new target starts over. Leaving, clicking and Escape dismiss help and cancel pending timers. Suppress competing native titles.
+- The official `agy acp` process is the only assistant. Require informed opt-in per running client before proactive analysis. Limit analysis to explicitly opened sources. Isolate the profile, check inline image capability and refuse file, terminal and tool access. Supply visible image data and an allowlist of archived authored and effective values, preserving unknowns. Exclude unrelated sources, paths, credentials and hidden image data. Follow-up requests use the same session. Discard stale results on source or selection changes. Never let an assistant call the generation queue.
+- Support one editable plan, two or three alternatives with a recommendation, and clarification. Accept validated normalized boxes or simple contours. Check target and exclusion points. Keep user edits on failure. Preserve manual painting and protection through suggestion changes. Empty or downsampled-away selections cannot submit.
+- Store runs at source resolution. Strict inpainting and focused inpainting preserve every outside RGBA value. Only explicit blending can affect the displayed eight-pixel outer band. Protected pixels always retain their original values. The enlarged crop is separate from edit permission.
+- The other tools operate on the whole image. Provide emotion with intensity, cleanup, enhance, variations, independent upscale, background removal, line art or sketch, and colorize. Record actual returned variants. Estimate the selected operation, display its cost, and validate consent again at dispatch through the shared queue. Never automatically repeat a possibly processed request.
+- SQLite v5 associates every attempt with its parent, root, request, ordinal, role, draft and gallery visibility. Write independent PNGs and recovery records beneath `.nai-retouch`. Preserve responses for local-only retries. Compare branches, inspect changes, select multiple results, and resume from a saved version when the parent is missing. Filter before search and pagination. Keep stars independent and leave the ordinary canvas untouched by retouch events.
 
 ## Testing Decisions (Agreed Public Seams)
 
@@ -124,6 +137,5 @@ Build a cross-platform native desktop application (macOS local build + Windows c
 
 - Legacy NovelAI models (`Anime V3`, `Furry V3`, `V4.0`, `V2`, `V1`), V3 Prompt Mixing (`cat|frog` vector averaging), and SMEA / DYN toggles.
 - Built-in raster drawing/editing canvas (`Paint New Image` / `Edit Image` pen, bucket, lasso, layers).
-- Inpaint masking UI, mask feathering/compositing, Focus crop, and `-inpainting` model endpoints.
-- Post-processing endpoints and buttons: **Enhance**, standalone **4x Upscale** (`/ai/upscale`), **Director Tools** (`/ai/augment-image`: Remove BG, Line Art, Sketch, Colorize, Emotion, Declutter), and browser pixel-snapping.
+- Browser pixel snapping, standalone segmentation models, alternative assistant providers and automatic submission of assistant-generated plans.
 - NovelAI text/story generation (`/oa/v1`, `/ai/generate`) and TTS (`/ai/generate-voice`).

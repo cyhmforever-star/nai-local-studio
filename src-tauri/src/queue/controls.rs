@@ -2,7 +2,7 @@
 //! held over network I/O, and a running request stays non-removable until settled.
 use super::{
     archive_recovery::{self, ArchiveJob, RECEIVED, UNAVAILABLE},
-    store, sweeps, GenerationQueue,
+    retouch, store, sweeps, GenerationQueue,
 };
 use crate::{
     domain::{QueueItem, QueueStatus},
@@ -79,12 +79,12 @@ impl StudioCore {
                     item.status = QueueStatus::MaybeProcessed;
                     item.error = Some(UNAVAILABLE.into());
                 }
-                None => network.push(item),
+                None => network.push(&mut **item),
             }
         }
         if !network.is_empty() {
-            let recipes: Vec<_> = network.iter().map(|i| &i.recipe).collect();
-            let prices = self.authorize_batch(&recipes, allow_paid_spend_token.as_deref())?;
+            let items: Vec<_> = network.iter().map(|item| &**item).collect();
+            let prices = retouch::authorize_queue(self, &items, allow_paid_spend_token.as_deref())?;
             for (item, price) in network.into_iter().zip(prices) {
                 item.status = QueueStatus::Pending;
                 item.error = None;
@@ -108,6 +108,14 @@ impl StudioCore {
             QueueStatus::Running => {
                 state.cancel_requested = Some(id.to_owned());
                 item.error = Some("已请求取消；已经发出的请求仍会等待结果并归档。".into());
+                store::update_queue_item(self.db(), &item)?;
+            }
+            QueueStatus::Pending | QueueStatus::Paused
+                if retouch::is_id(id) && self.queue_item_has_staged_images(id)? =>
+            {
+                // Cancelling a local recovery only stops this save attempt.
+                item.status = QueueStatus::MaybeProcessed;
+                item.error = Some(RECEIVED.into());
                 store::update_queue_item(self.db(), &item)?;
             }
             QueueStatus::Pending | QueueStatus::Paused => {
@@ -145,12 +153,14 @@ impl StudioCore {
             }
             Some(_) => return Err(StudioError::MaybeProcessed(UNAVAILABLE.into())),
             None if sweeps::has_archived_cell(&item) => item.status = state.initial_status(),
-            None if !item.archived_image_ids.is_empty() => {
+            None if !item.archived_image_ids.is_empty()
+                || (retouch::is_id(id) && item.status == QueueStatus::MaybeProcessed) =>
+            {
                 return Err(StudioError::MaybeProcessed(UNAVAILABLE.into()));
             }
             None => {
                 item.estimated_anlas =
-                    self.authorize_batch(&[&item.recipe], allow_paid_spend_token.as_deref())?[0];
+                    retouch::authorize_queue(self, &[&item], allow_paid_spend_token.as_deref())?[0];
                 item.status = state.initial_status();
             }
         }

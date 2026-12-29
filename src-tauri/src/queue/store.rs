@@ -1,4 +1,5 @@
 use super::archive_recovery::{self, RECEIVED, UNAVAILABLE};
+use super::retouch;
 use super::sweeps::{self, SweepContext};
 use crate::{
     db::StudioDb,
@@ -103,21 +104,30 @@ pub(super) fn insert_queue_items_with_sweep(
     if let Some(sweep) = sweep {
         sweeps::insert(&tx, sweep)?;
     }
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO queue_items (id, status, item_json, created_at) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for item in items {
-            let json = serde_json::to_string(item).map_err(|_| StudioError::Database)?;
-            stmt.execute(params![
-                item.id,
-                status_str(item.status),
-                json,
-                item.created_at
-            ])?;
+    insert_items(&tx, items)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn insert_items(
+    tx: &rusqlite::Transaction<'_>,
+    items: &[QueueItem],
+) -> StudioResult<()> {
+    let mut stmt = tx.prepare(
+        "INSERT INTO queue_items (id, status, item_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for item in items {
+        let json = serde_json::to_string(item).map_err(|_| StudioError::Database)?;
+        if stmt.execute(params![
+            item.id,
+            status_str(item.status),
+            json,
+            item.created_at
+        ])? != 1
+        {
+            return Err(StudioError::Database);
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -134,6 +144,13 @@ pub(super) fn finish_archived_item(db: &StudioDb, item: &QueueItem) -> StudioRes
         "DELETE FROM queue_archive_jobs WHERE item_id=?1",
         [&item.id],
     )?;
+    if retouch::is_id(&item.id) {
+        // The durable history owns the version now. Discard the temporary source
+        // snapshot, but keep the tiny receipt even when the queue is cleared.
+        if tx.execute("DELETE FROM queue_retouch WHERE item_id=?1", [&item.id])? != 1 {
+            return Err(StudioError::Database);
+        }
+    }
     tx.commit()?;
     Ok(())
 }

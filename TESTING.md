@@ -1,5 +1,37 @@
 # Empirical Verification & Packaging Audit (`TESTING.md`)
 
+## 0.6.0 — retouch studio and button help
+
+### Local results — 2026-12-29 UTC, macOS arm64
+
+**629 offline tests passed.** Vitest passed 329 tests across 25 files, Rust passed 219 default tests and the separately selected high-entropy XY test, and the release suite passed 80 tests. These totals exclude browser checks and repeat runs. TypeScript, the production build, Rust formatting, locked offline Clippy with warnings denied, version checks and release script syntax passed.
+
+The offline runs used generated PNGs, an in-memory credential vault, temporary archives and databases, a fake gateway, loopback HTTP and simulated ACP sessions. No personal gallery, installed app, Google or NovelAI account was used. No Anlas or Google credits were spent.
+
+| Area | Checks |
+| --- | --- |
+| Assistant | First-use disclosure, session replacement, cancellation, late replies, invalid geometry, inclusion and exclusion points, missing fields, actual model and resolved character words, limited parameter export, hidden PNG data, refusal of extra permissions and tool calls. The Unix process tests launch a temporary mock program. |
+| Editing | All ten tools, both line-art outputs, grouped responses, converted model and crop coordinates, protection priority, brush edits, undo, resize and zoom. Rust tests compare the source and output including 8-bit and 16-bit RGBA, transparent and semi-transparent edges. |
+| Queue and charges | Quotes and approvals include the source, draft and credential scope. Tests exercise simultaneous submission, changed parameters, mixed queues, cancellation, restart, unknown outcomes, truncated archives, local-only recovery and replay after queue cleanup. |
+| History | SQLite v4 → v5, interrupted migration, selected versions only in search and paging, multi-select, branches, missing originals, directory changes, reindexing, private-directory aliases and scrolling back after 63 thumbnails. |
+| Button help | Virtual time at 1,999 and 2,000 ms, nested SVGs, disabled controls, native titles, dialogs, tooltip descriptions for every tool, changing targets, click, Escape and teardown. |
+| Chromium 149 and Edge 159 | Library and retouch flows at 920×620 and 1440×920 with off-origin requests blocked. Checked layout, simulated Chinese conversation, focus, approval, comparison, gallery picks and moving back. The original canvas kept its image. |
+| Pixel comparison in both browsers | An 832×1216 sample changed 64,491 pixels inside the mask. Strict mode preserved 946,472 exterior pixels and 749 protected pixels. Blending changed an additional 8,464 pixels in the displayed band. The saved mask matched the approved overlay in both cases. |
+| macOS WebKit | A separate nonpersistent WKWebView loaded the production frontend in preview mode over loopback. Both window sizes passed generation, disclosure, assistant, focus, help and Escape, tools, approval, comparison, gallery picks and moving back. |
+
+The browser uses a simulated scene and a local tint to make a selection measurable. Actual model access, official agy login, extension behavior, Google overage enforcement, recognition accuracy, remote prices, output formats, native upgrades and Windows UI behavior remain unverified.
+
+### Recheck the 0.6.0 workflows
+
+Run the [offline commands](#reproduce-from-the-repository-root) with dependencies cached. The optional end-to-end test uses an existing Playwright installation. Set `NAI_PLAYWRIGHT_CORE` to the path of its `playwright-core` package if Node cannot resolve it, and `NAI_CHROMIUM` to a local Chromium executable if the default browser is unavailable.
+
+```bash
+node scripts/verify-retouch.mjs
+node scripts/verify-retouch.mjs --edge
+```
+
+Both commands use loopback port 4199 and write screenshots under `src-tauri/target/codex-checks/`. The Edge run needs an existing Edge installation. For additional checks, follow the [retouch acceptance list](.scratch/nai-client/issues/11-retouch.md).
+
 ## 0.5.0 — workbench, base images and generation costs
 
 ### Local results — 2026-12-28 UTC, macOS arm64

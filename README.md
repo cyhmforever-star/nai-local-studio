@@ -1,12 +1,45 @@
 # NAI Local Studio
 
-**NAI Local Studio** 是 NovelAI Diffusion V5 和 V4.5 的桌面工作台。你可以编写提示词、安排角色、用现有图片重绘，生成前先核对费用。生成队列、六类常用素材和 PNG 图库都保存在本机。支持中英标签补全、参考图、实时去噪预览、XY 矩阵对比和从图片恢复配方。
+**NAI Local Studio** 是 NovelAI Diffusion V5 和 V4.5 的桌面工作台。你可以编写提示词、安排角色、用现有图片重绘，生成前先核对费用。可以从任意归档作品开始微调，比较不同改法，挑选满意的版本加入主图库。生成队列、六类常用素材、PNG 图库和微调历史都保存在本机。支持中英标签补全、参考图、实时去噪预览、XY 矩阵对比和从图片恢复配方。
 
 这是非官方客户端，源码按 [MIT 许可证](LICENSE) 开放。下载和检查更新不需要 GitHub 账号。生成图片需要你自己的 NovelAI 账户和令牌。
 
 [下载最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest) · [更新说明](CHANGELOG.md) · [测试与验证](TESTING.md)
 
-[安装与升级](#upgrade) · [0.5.0 施工方案](docs/PLAN-0.5.0.md)
+[安装与升级](#upgrade) · [0.6.0 设计与验收](docs/PLAN-0.6.0.md)
+
+## 0.6.0 微调工作台
+
+从画布或图库选中已有作品，点 **微调**。标题栏标出修改起点，原图会保留。鼠标在任一按钮上停留 **2 秒**可查看中文用途，禁用按钮也能查看。移开、点击或按 Esc 收起，换按钮重新计时。
+
+### 从建议到出图
+
+1. **选择助手或手动调整。** 桌面端可使用已安装并登录的官方 [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/)（`agy`），需要支持 ACP 与图片输入。第一次使用前核对数据与额度提示。也可直接点「微调工具」手动操作。
+2. **讨论改法。** 可用中文说明「笑得自然一点，发型和背景别动」，让助手给一套方案、提供备选或继续讨论。点选方案会把建议填进可编辑草稿。自动圈选和点击识别可能只给出粗略位置，请核对并修正。定位失败时原有草稿仍保留。
+3. **检查范围。** 拖动选框或边角，用画笔、橡皮和保护笔调整。蓝色标出可改范围，粉色为保护区，聚焦虚线框表示放大查看的区域。默认严格保留选区外像素。勾选「自然融合」才允许向外过渡最多 8 个原图像素，黄色标出额外范围，保护笔始终优先。编辑和撤销在本机完成。
+4. **核对费用和目标。** 「全部工具」展开十项操作。查看本次影响范围和预计 Anlas，在「微调工具」提交。开启扣费保护时，收费操作还需要单独确认。实际扣费、分辨率和返回张数以 NovelAI 为准。请求结果不明时先核对余额与历史，已收图但保存失败时只重试本地归档。
+
+| 用途 | 操作 | 影响范围 |
+| --- | --- | --- |
+| 局部与人物 | 局部重绘、聚焦重绘 | 合成回当前起点。V5 Curated 局部使用 V4.5 Curated |
+| 局部与人物 | 表情调整、杂物清理 | 可能改变整张图。只想改嘴角时优先用局部重绘 |
+| 整体与输出 | 画面增强、相似变体、高清放大 | 调整重绘幅度、生成 1 至 4 个变体，或单独提高分辨率 |
+| 背景与绘画 | 背景移除、线稿与草图、自动上色 | 处理整图。线稿和草图可分别选用，背景移除保留实际收到的各个结果 |
+
+![修图助手在模拟作品上标出可调整的选区并列出方案](docs/ui/retouch-0.6.0.png)
+
+### 谁会收到图片
+
+- **Google** 在启用助手后处理选中作品的可见副本和生成参数，包括实际提示词、角色位置、模型、采样器和种子。客户端重新编码图片，去除附带信息，另按字段提供参数。底图、参考图和 Vibe 只描述设置，排除素材原件、路径、缩略图、向量与令牌。提示词和画面本身也可能含私人内容，请先检查。
+- **本次运行内**，主动打开作品微调或换到另一个修改起点会自动分析。浏览图库、比较历史和收图不会触发。可关闭助手。讨论和点选使用 Google 账号额度，超额可能使用 AI 积分，请先确认官方设置。工作台不保管 Google 凭据，不下载分割模型。登录、兼容性或网络问题可在官方客户端处理，仍可手动编辑。
+- **NovelAI** 在用户提交出图时接收相关图片与工具参数。微调与普通生成共用队列和扣费保护。工具不会重新上传原配方中的其他底图、精准参考或 Vibe。
+- **浏览器预览** 只使用内存中的模拟图片、预设回复和选区，刷新即清空。上图为预览示例，无法代表识别精度或生成质量。
+
+### 比较、挑选与继续微调
+
+打开 **图库 → 微调历史**，或在工作台点「查看结果」。同一次返回的版本排在一起。拖动分隔线或并排比较，展开「选区与参数差异」查看修改，从任一版继续。即使原图已移走，仍可从独立历史入口找到保存完好的结果。
+
+默认只有原图和普通生成结果进入主图库。可勾选一张或多张「加入主图库」。**移回微调历史**只改变展示位置，保留文件、来源和收藏。未挑选的尝试仍占磁盘空间。备份时请包含归档目录下隐藏的 `.nai-retouch/`，保留其中的 PNG、同名 JSON 和 `gallery.json`。
 
 ## 0.5.0 工作台
 
@@ -46,7 +79,7 @@
 
 ## 安装与升级
 
-**0.5.0 沿用 0.4.0 的 SQLite 第 4 版结构。** 升级前请先退出应用，按下文备份整个数据目录和自选图库。从 0.3.0 或更早版本直接升级时，首次启动会迁移数据库。0.3.0 起可在备份后打开应用检查更新。0.2.0 及更早版本没有更新入口，可直接手动安装[最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest)。
+**0.6.0 使用 SQLite 第 5 版结构。** 升级前请先退出应用，按下文备份整个数据目录和自选图库。从 0.5.0 或更早版本升级时，首次启动会迁移数据库。0.3.0 起可在备份后打开应用检查更新。0.2.0 及更早版本没有更新入口，可直接手动安装[最新稳定版](https://github.com/cyhmforever-star/nai-local-studio/releases/latest)。
 
 | 平台 | 首次安装或手动升级 |
 | --- | --- |
@@ -67,7 +100,7 @@
    - macOS：`~/Library/Application Support/com.cyhm.nai-desktop-studio/`
    - Windows：`%APPDATA%\com.cyhm.nai-desktop-studio\`
 2. **核对 SHA-256，再安装。** Apple Silicon 选 `nai-local-studio-macos-arm64.dmg`；Windows x64 在 `nai-local-studio-windows-x64-setup.exe` 与 `nai-local-studio-windows-x64.msi` 中选一种，升级时优先沿用原安装方式。在下载目录运行 `shasum -a 256 nai-local-studio-macos-arm64.dmg` 或 PowerShell `Get-FileHash .\nai-local-studio-windows-x64-setup.exe -Algorithm SHA256`（MSI 请换文件名），与清单对应行比较。校验和不等于发行者签名：macOS 未使用 Developer ID 或公证，Windows 未配置 Authenticode。若来源、校验和或系统策略有疑问，请停止安装，不要关闭系统防护。
-3. **首次启动自动迁移，不重写 PNG。** 从 0.4.0 起，本地数据库使用第 4 版结构（SQLite `user_version = 4`），保留既有预设、设置、队列与图库索引。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。若要退回 0.3.0，先退出程序，另存升级后新增的图片与素材，再恢复旧程序和升级前的整份 v3 备份；不要用旧程序打开 v4 数据库。
+3. **首次启动自动迁移，不重写 PNG。** 升级到 0.6.0 后，本地数据库使用第 5 版结构（SQLite `user_version = 5`），保留既有预设、设置、队列与图库索引。无指纹的旧图在首次成功读取尺寸匹配的文件时绑定 SHA-256，无法识别此前被替换的同尺寸图片。`studio.sqlite.lock` 是常驻的空锁文件，退出后系统释放锁，无需手动删除。若要退回旧版，先退出程序，另存升级后新增的图片与素材，再恢复旧程序和升级前的整份备份。旧版不能打开 v5 数据库。
 4. **核对图库和暂停任务。** 图库拒绝读取或删除已检测到替换、为符号链接或超过 128 MiB 的文件。用 Finder 或资源管理器核对后，必要时选「仅移出索引」并重新扫描。未发任务可能处于暂停状态；`MaybeProcessed` 表示服务端可能已经扣费，先检查余额与收图情况。标有「仅重试本地归档」或「仅重试本地拼图」的操作不会重新请求生成。
 
 ---
@@ -94,7 +127,7 @@ flowchart LR
 
   subgraph Storage["三层本地持久化存储"]
     Vault["OS Credential Vault (macOS Keychain / Windows Credential Manager)"]
-    SQLite["SQLite（结构版本 4）素材库、索引、恢复记录与 Vibe 缓存"]
+    SQLite["SQLite（结构版本 5）素材库、索引、恢复记录与 Vibe 缓存"]
     PNGDir["开放无损 PNG 归档目录 (Finder / Explorer / Eagle 直读)"]
   end
 
@@ -119,7 +152,7 @@ flowchart LR
 
 ## 2. V5 与 V4.5 本地协议支持矩阵
 
-仅聚焦现代 `params_version: 4` 模型族，剔除旧版 V1–V4.0、内置画板涂鸦/局部重绘与后处理冗余控件：
+下表列出 `params_version: 4` 的常规生成能力。局部重绘和整图后处理集中在独立的微调工作台。
 
 | 能力维度 | `nai-diffusion-5-full` (**Effort Mode**: High) | `nai-diffusion-5-full-medium` (**Effort Mode**: Medium) | `nai-diffusion-5-curated` | `nai-diffusion-4-5-full` | `nai-diffusion-4-5-curated` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -159,7 +192,7 @@ flowchart LR
    - 离线内置高频中文别名与英文 Danbooru 标签索引，可选融合在线 `/ai/generate-image/suggest-tags` 实时建议。
    - 在任意提示词输入框选中标签或将光标置于标签上，按 `Cmd/Ctrl + Up` / `Cmd/Ctrl + Down` 即可按步进精准增减 `1.2::tag::` 数值权重（回到 `1.0` 时自动还原纯标签）。
 5. **开放本地 PNG 归档、全链路元数据逆向导入与 XY Matrix Sweep**
-   - **开放目录无损归档**：NovelAI 返回的原始 PNG 字节流原样写入用户指定归档目录（完整保留 `Comment`、`Description`、`Software`、隐写 Alpha LSB 位与可选 `naidata`），同时在 SQLite 中建立标签、模型、Seed、星标与完整 **Generation Recipe** / **Resolved Prompt** 索引。
+   - **开放目录无损归档**。普通生成收到的原始 PNG 字节流原样写入用户指定归档目录（完整保留 `Comment`、`Description`、`Software`、隐写 Alpha LSB 位与可选 `naidata`），同时在 SQLite 中建立标签、模型、Seed、星标与完整 **Generation Recipe** / **Resolved Prompt** 索引。
    - **拖拽逆向导入（Reverse Metadata Import）**：支持将任意 NovelAI 原图或 `.naiv4vibe` / `.naiv4vibebundle` 直接拖入窗口，按 `PNG Comment (tEXt / iTXt / zTXt)` $\rightarrow$ `WebP / EXIF UserComment` $\rightarrow$ `列优先 Alpha LSB stealth_pngcomp / stealth_pnginfo` + `naidata` 顺序解析，并自动剥离官方自动注入的 Quality Tags、UC Preset、`fur dataset, ` 与 `teXt:` 尾块，还原为干净可编辑的 **Generation Recipe**（可按组切换导入前后的内容，其他组的后续编辑会保留）。
    - **分享与备份**：Vibe 包默认只导出已有向量，不发起编码。仅选择「私用备份（含参考素材）」才应把素材随包保存。图库的「导出含 Vibe 向量的 PNG 副本」不改归档原件，不附加参考原图或遮罩；副本仍可能含原图已有的提示词等元数据，不能当作匿名化工具。原生保存对话框取消不会落盘。
    - **XY Matrix Sweep**：锁定共享种子，沿 X 轴与可选 Y 轴测试 1–40 格。词条轴支持单行逗号分隔或多行逐条填写，多行时每行内的逗号属于提示词。快捷添加的词条会单独占一个取值。持久化轴值和格序，重启后可在余格完成时继续拼图。含标题的画布最多 29,360,128 像素；必要时等比缩小拼图单元，不改变原图。本地图库保留角色的手写词和穿搭快照。拼图 PNG 元数据将两者合并为普通提示词，重新扫描后可以还原合并内容，无法单独移除原穿搭。
@@ -174,7 +207,7 @@ flowchart LR
 2. **开放无损 PNG 归档目录（零厂商锁定）**
    - 所有 **Archived Images** 均为标准无损 PNG 文件，可直接用 macOS Finder、Windows Explorer、Eagle、Pixcall 等外部资产管理工具浏览与备份；支持随时执行 `reindexArchive` 重新扫描同步。
 3. **内置 Bundled SQLite 索引与 Vibe SHA-256 永久缓存**
-   - `rusqlite` 内置 SQLite，无需系统预装。除设置、缓存、预设、队列与图片索引外，v4 继续使用 `vibe_encode_reservations`、`queue_archive_jobs`、`queue_archive_samples` 和 `xy_sweeps` 记录未确认编码、收图与矩阵进度。图库按当前目录分页，按需载入缩略图与大图。
+   - `rusqlite` 内置 SQLite，无需系统预装。v5 新增微调来源、展示状态、请求回执和恢复记录。除设置、缓存、预设、队列与图片索引外，继续使用 `vibe_encode_reservations`、`queue_archive_jobs`、`queue_archive_samples` 和 `xy_sweeps` 记录未确认编码、收图与矩阵进度。图库按当前目录分页，按需载入缩略图与大图。
    - `/ai/encode-vibe` 以源图内容、模型、编码参数为缓存键。命中本地有效结果时复用；清空缓存、更换模型或修改提取参数可能重新产生费用。
 4. **最小权限 Tauri v2 Capabilities 与严格 CSP**
    - `src-tauri/capabilities/default.json` 仅授予主窗口 `core:event:allow-listen`、`core:event:allow-unlisten` 与 `dialog:allow-open`，不暴露任意 Shell 或未授权文件系统写入接口。
@@ -218,7 +251,7 @@ CI=true pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":fals
 
 构建完成后，macOS 原生安装包输出路径为：
 - 应用包：`src-tauri/target/release/bundle/macos/NAI Local Studio.app`
-- 磁盘映像：`src-tauri/target/release/bundle/dmg/NAI Local Studio_0.5.0_aarch64.dmg`
+- 磁盘映像：`src-tauri/target/release/bundle/dmg/NAI Local Studio_0.6.0_aarch64.dmg`
 
 ---
 

@@ -248,6 +248,7 @@ export interface XySweepSpec {
 }
 
 export interface ArchivedImage {
+  isRetouch?: boolean
   id: string
   path: string
   model: ModelId
