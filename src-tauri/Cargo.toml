@@ -1,6 +1,6 @@
 [package]
 name = "nai-desktop-studio"
-version = "1.0.1"
+version = "1.0.2"
 license = "MIT"
 description = "Local desktop studio for NovelAI image generation"
 edition = "2021"

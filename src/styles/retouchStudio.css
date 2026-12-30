@@ -54,8 +54,8 @@ dialog.rt-studio[open] { display: flex; flex-direction: column; }
 }
 .rt-top nav button {
   border-radius: 6px;
-  min-height: 32px;
-  color: var(--muted);
+  min-height: 36px;
+  color: var(--text);
   font-size: 13px;
   font-weight: 600;
   padding: 0 13px;
@@ -71,7 +71,12 @@ dialog.rt-studio[open] { display: flex; flex-direction: column; }
   flex: none;
   overflow-wrap: anywhere;
 }
-.rt-job > span { margin-right: auto; max-height: 12vh; overflow: auto; }
+.rt-job-copy { min-width: 0; display: grid; gap: 1px; margin-right: auto; max-height: 12vh; overflow: auto; }
+.rt-job-copy strong { color: var(--accent); font-size: 12px; }
+.rt-job-copy span { line-height: 1.5; }
+.rt-job-completed { background: color-mix(in srgb, var(--mint) 12%, var(--surface)); }
+.rt-job-completed .rt-job-copy strong { color: var(--mint); }
+.rt-job-failed, .rt-job-maybeprocessed { background: color-mix(in srgb, var(--gold) 12%, var(--surface)); }
 .rt-job .text-button { min-height: 30px; }
 .rt-body {
   flex: 1 1 0;
@@ -241,14 +246,14 @@ dialog.rt-studio[open] { display: flex; flex-direction: column; }
 .rt-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .rt-options button {
   min-width: 0;
-  min-height: 35px;
+  min-height: 42px;
   border: 1px solid var(--border);
   background: var(--input);
-  color: var(--muted);
-  font-size: 13px;
+  color: var(--text);
+  font-size: 14px;
   gap: 5px;
-  font-weight: 550;
-  padding: 4px;
+  font-weight: 600;
+  padding: 6px 5px;
 }
 .rt-options button:hover:enabled { border-color: var(--border-strong); color: var(--text); }
 .rt-options button[aria-pressed='true'] { color: var(--accent); border-color: var(--accent); background: var(--selected); }
@@ -257,6 +262,10 @@ dialog.rt-studio[open] { display: flex; flex-direction: column; }
 .rt-toolbox .text-button[aria-expanded='true'] svg { transform: rotate(180deg); }
 .rt-toolbox .section-header { margin-bottom: 5px; }
 .rt-toolbox p { margin-block: 8px 5px; }
+.rt-tool-directory { display: grid; gap: 12px; }
+.rt-tool-group { padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--input) 72%, var(--surface)); }
+.rt-tool-group > .muted-caption { color: var(--text); font-size: 13px; font-weight: 650; margin: 0 0 7px; }
+.rt-tool-group .rt-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .rt-inspector .text-button, .rt-job .text-button { font-size: 13px; padding: 0 5px; gap: 5px; }
 .rt-protection { padding: 10px 12px; background: var(--input); font-size: 13px; border-radius: 8px; gap: 5px; }
 .rt-protection .text-button { align-self: flex-start; min-height: 25px; }
@@ -265,14 +274,33 @@ dialog.rt-studio[open] { display: flex; flex-direction: column; }
 .rt-field { gap: 5px; }
 .rt-field textarea { max-height: 32vh; }
 .rt-tool-settings .parameter-slider input { display: block; }
-.rt-submit { gap: 5px; font-size: 13px; }
+.rt-submit { gap: 8px; font-size: 13px; position: sticky; bottom: 0; z-index: 2; box-shadow: 0 -10px 24px #0b101988; }
 .rt-submit > .rt-row strong { font-size: 15px; }
 .rt-submit .primary { margin-top: 4px; flex: none; }
 .rt-submit > p { font-size: 12px; gap: 5px; }
 .rt-submit > p svg { width: 14px; height: 14px; }
-.rt-billing-choice { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 2px 0 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; }
-.rt-billing-choice legend { padding-inline: 4px; color: var(--muted); font-size: 12px; }
-.rt-billing-choice .checkbox-row { font-size: 12px; }
+.rt-billing-card { display: flex; flex-direction: column; gap: 7px; padding: 11px 12px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--input); }
+.rt-billing-card.is-free { border-color: color-mix(in srgb, var(--mint) 55%, var(--border)); }
+.rt-billing-card.is-paid { border-color: color-mix(in srgb, var(--gold) 55%, var(--border)); }
+.rt-billing-card-head { display: flex; align-items: flex-start; gap: 8px; }
+.rt-billing-card-head > div { min-width: 0; display: grid; gap: 2px; }
+.rt-billing-card-head strong { color: var(--text); font-size: 14px; line-height: 1.35; }
+.rt-billing-card-head span { color: var(--muted); line-height: 1.5; }
+.rt-billing-card-head .text-button { margin-left: auto; min-height: 26px; padding-inline: 4px; flex: none; }
+.rt-billing-rule { color: var(--muted); font-size: 12px; line-height: 1.55; }
+.rt-billing-lines { display: grid; gap: 4px; border-top: 1px solid var(--border); padding-top: 6px; }
+.rt-billing-lines li { display: flex; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 12px; }
+.rt-billing-lines b { color: var(--gold); white-space: nowrap; }
+.rt-billing-choice { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin: 2px 0 0; padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.rt-billing-choice legend { grid-column: 1 / -1; padding-inline: 4px; color: var(--text); font-size: 12px; font-weight: 650; }
+.rt-billing-choice .checkbox-row { align-items: flex-start; justify-content: flex-start; min-height: 52px; padding: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); font-size: 12px; }
+.rt-billing-choice .checkbox-row.is-selected { border-color: var(--accent); background: var(--selected); }
+.rt-billing-choice .checkbox-row > span { display: grid; gap: 2px; line-height: 1.3; }
+.rt-billing-choice .checkbox-row b { color: var(--text); font-size: 13px; }
+.rt-billing-choice .checkbox-row small { color: var(--muted); font-size: 11px; }
+.rt-price-explanation { display: grid; gap: 7px; padding: 11px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--input); }
+.rt-price-explanation h3 { font-size: 14px; }
+.rt-price-explanation p { color: var(--muted); font-size: 13px; line-height: 1.65; }
 .rt-price-dialog .cost-line-row { flex-wrap: wrap; }
 
 /* A single container per image gives both the raster and the mask exactly

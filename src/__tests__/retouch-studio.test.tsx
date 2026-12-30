@@ -58,6 +58,18 @@ function reply(request: AssistantRequest): AssistantReply {
 }
 
 describe('微调工作台', () => {
+  it('工具目录和免费额度说明默认可见，不需要寻找隐藏菜单', async () => {
+    const { props } = await fixture()
+    render(<RetouchStudio {...props} />)
+    click('只用手动工具')
+    await advance(200)
+    const box = within(screen.getByRole('region', { name: '微调工具箱' }))
+    expect(box.getByText('全部十项工具已展开，按用途分组显示。')).toBeVisible()
+    expect(box.getAllByRole('button')).toHaveLength(11)
+    expect(screen.getByRole('region', { name: '免费额度与费用' })).toHaveTextContent('免费额度')
+    expect(screen.getByRole('button', { name: '为什么收费？' })).toBeVisible()
+  })
+
   it('选择与追问仅改变草稿，核对参数并通过保护确认后只生成一次', async () => {
     const { props, ipc, client, initial } = await fixture()
     const ask = vi.spyOn(ipc, 'ask')

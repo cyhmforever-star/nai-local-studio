@@ -60,21 +60,28 @@ function JobNotice({ row, busy, onHistory, onDismiss }: {
   const saved = row.archivedImageIds.length
   const local = 'localRetryOnly' in row && row.localRetryOnly
   const notice = {
-    Pending: '微调已排队，完成后只进入微调历史。',
-    Running: '正在微调，完成后只进入微调历史。',
+    Pending: '已提交到微调队列，完成后会自动保存到微调历史。',
+    Running: '微调正在执行，完成后会自动保存到微调历史。',
     Paused: '微调已暂停，可到生成队列核对后继续。',
-    Completed: '已收到 ' + saved + ' 张，保存在微调历史。',
+    Completed: saved ? '微调完成，已收到 ' + saved + ' 张并保存到微调历史。' : '微调已完成，正在整理结果。',
     Cancelled: '微调已取消。已发出的请求仍可能扣费。',
     Failed: '本次微调失败，请到生成队列核对。',
     MaybeProcessed: local ? '已收图，请到生成队列仅重试本地归档。'
       : '请求可能已扣费，已停止重发。请核对收图与余额。',
   }
   return (
-    <div className="rt-job rt-row" role="status">
-      <span>{notice[row.status]}{row.error && ' ' + row.error}</span>
+    <div className={`rt-job rt-row rt-job-${row.status.toLowerCase()}`} role="status" aria-live="polite">
+      <div className="rt-job-copy">
+        <strong>{row.status === 'Completed' ? '微调完成' : row.status === 'Failed' ? '微调未完成' : '微调状态'}</strong>
+        <span>{notice[row.status]}{row.error && ' ' + row.error}</span>
+      </div>
       {!!saved && (
         <button type="button" className="text-button" data-help="打开微调历史查看收到的图片，保留当前编辑。"
           disabled={busy} onClick={onHistory}>查看结果 <ArrowRight /></button>
+      )}
+      {row.status === 'Completed' && !saved && (
+        <button type="button" className="text-button" data-help="打开微调历史核对本次任务的归档状态。"
+          disabled={busy} onClick={onHistory}>打开微调历史 <ArrowRight /></button>
       )}
       <button type="button" className="icon-btn-sm" aria-label="收起微调进度" data-help="收起进度提示，队列任务继续保留。"
         onClick={onDismiss}><X /></button>
@@ -161,7 +168,8 @@ function Editor({ client, source, account, guardrail, panel, onPanel, onAccepted
         {panel === 'tools' && (
           <>
             <RetouchStudioTools editor={editor} image={source} />
-            <RetouchSubmit editor={editor} submission={submission} guardrail={guardrail} preview={client.preview} />
+            <RetouchSubmit editor={editor} submission={submission} guardrail={guardrail} preview={client.preview}
+              account={account} />
           </>
         )}
       </aside>

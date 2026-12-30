@@ -1,12 +1,12 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
   ArrowUpRight, BatteryCharging, Brush, ChevronDown, ChevronRight, Coins, CopyPlus, Eraser, Focus, ImageUpscale,
   Loader2, Palette, PencilLine, Scissors, ShieldCheck, ShieldOff, Smile, Sparkles, WandSparkles,
 } from 'lucide-react'
-import { formatCount, freeGenerationCount } from '../lib/billing'
+import { formatCount, freeGenerationCount, opusStatus, priceLabel } from '../lib/billing'
 import { isLocal, usesGeneration, type RetouchEditor } from '../lib/useRetouchDraft'
 import type { useRetouchSubmission } from '../lib/useRetouchSubmission'
-import type { ArchiveEntry } from '../types/domain'
+import type { AccountState, ArchiveEntry, CostEstimate } from '../types/domain'
 import type { RetouchDraft, RetouchTool } from '../types/retouch'
 import { CostBreakdown } from './CostBreakdown'
 import { ParameterSlider } from './ParameterSlider'
@@ -46,15 +46,13 @@ export function emotionLabel(value: string) {
 }
 
 function ToolPicker({ active, onPick }: { active: RetouchTool, onPick: (tool: RetouchTool) => void }) {
-  const [expanded, setExpanded] = useState(false)
-  const quick: RetouchTool[] = ['inpaint', 'focus', 'enhance']
-  if (!quick.includes(active)) quick[1] = active
+  const directory = useRef<HTMLDivElement>(null)
 
   function button(tool: RetouchTool) {
     const { name, icon: Icon, help } = tools[tool]
     return (
       <button type="button" key={tool} data-help={help} aria-pressed={tool === active}
-        onClick={() => { onPick(tool); setExpanded(false) }}>
+        onClick={() => onPick(tool)}>
         <Icon />{name}
       </button>
     )
@@ -62,19 +60,24 @@ function ToolPicker({ active, onPick }: { active: RetouchTool, onPick: (tool: Re
   return (
     <section className="rt-toolbox" aria-label="微调工具箱">
       <div className="section-header">
-        <h3>选择工具</h3>
-        <button type="button" className="text-button" aria-expanded={expanded}
-          data-help={expanded ? '收起工具箱，保留常用工具和当前选择。' : '按用途查看全部十项微调工具。'}
-          onClick={() => setExpanded(!expanded)}>
-          {expanded ? '收起' : '全部工具'}<ChevronDown />
+        <div>
+          <h3>选择工具</h3>
+          <p className="muted-caption">全部十项工具已展开，按用途分组显示。</p>
+        </div>
+        <button type="button" className="text-button" aria-expanded="true"
+          data-help="十项微调工具一直显示在下方，点击这里可把焦点移到工具列表。"
+          onClick={() => directory.current?.querySelector<HTMLButtonElement>('button')?.focus()}>
+          全部工具<ChevronDown />
         </button>
       </div>
-      {expanded ? groups.map((group) => (
-        <div key={group.name} role="group" aria-label={group.name}>
+      <div ref={directory} className="rt-tool-directory" aria-label="全部微调工具">
+        {groups.map((group) => (
+          <div key={group.name} className="rt-tool-group" role="group" aria-label={group.name}>
           <p className="muted-caption">{group.name}</p>
           <div className="rt-options">{group.items.map(button)}</div>
-        </div>
-      )) : <div className="rt-options rt-quick">{quick.map(button)}</div>}
+          </div>
+        ))}
+      </div>
     </section>
   )
 }
@@ -192,11 +195,77 @@ export function RetouchStudioTools({ image, editor }: { image: ArchiveEntry, edi
   )
 }
 
-export function RetouchSubmit({ editor, submission, guardrail, preview }: {
+function RetouchBillingStatus({ draft, estimate, account, preview, paid, freeCount, onDetails }: {
+  draft: RetouchDraft
+  estimate: CostEstimate | null | undefined
+  account: AccountState | null
+  preview: boolean
+  paid: boolean
+  freeCount: number
+  onDetails: () => void
+}) {
+  const total = estimate?.totalAnlas ?? 0
+  const generation = usesGeneration(draft.tool)
+  const status = account ? opusStatus(account) : '账户未验证'
+  const surcharges = estimate?.lineItems.filter((line) => line.totalAnlas > 0)
+    .filter((line) => !line.label.startsWith('Generation (')) ?? []
+  let title = '正在核对费用…'
+  let description = '正在读取本次修改的免费资格和 Anlas 预估。'
+  if (preview) {
+    title = '离线预览，不会扣费'
+    description = '浏览器预览只模拟提交和生成，不会访问 NovelAI。'
+  } else if (estimate && freeCount > 0 && total === 0) {
+    title = '本次使用免费电量'
+    description = '符合条件的基础生成费已由 Opus 免费电量覆盖，本次预计扣费为 0 Anlas。'
+  } else if (estimate && freeCount > 0) {
+    title = `基础生成免费，附加项目预计 ${formatCount(total)} Anlas`
+    description = '免费电量只覆盖一张基础生成图，精准参考、Vibe 或其他附加项目仍按 Anlas 计费。'
+  } else if (estimate && paid) {
+    title = `已选择付费点数，预计 ${formatCount(total)} Anlas`
+    description = '提交前会再次核对费用。只有你选择付费点数后，工作台才会发送收费请求。'
+  } else if (estimate) {
+    title = total > 0 ? `免费额度不可用，预计 ${formatCount(total)} Anlas` : '本次预计免费'
+    description = total > 0
+      ? '当前未命中免费额度，工作台会阻止自动扣费。切换到“手动使用付费点数”后才会提交。'
+      : '本次报价不包含 Anlas 费用。'
+  }
+
+  const rule = generation
+    ? `免费额度只适用于有效 Opus、生成类工具、单张图片，以及不超过 ${formatCount(1_048_576)} 像素和 28 步的基础生成。`
+    : '表情、清理、背景、线稿、上色和高清放大使用 NovelAI 专用工具价格，不能套用基础生成免费额度。'
+  const accountNote = !preview && freeCount === 0 && status ? `当前状态：${status}。` : ''
+
+  return (
+    <section className={`rt-billing-card ${total > 0 ? 'is-paid' : 'is-free'}`} aria-label="免费额度与费用" aria-live="polite">
+      <div className="rt-billing-card-head">
+        <div>
+          <strong>{title}</strong>
+          <span>{description}</span>
+        </div>
+        <button type="button" className="text-button" data-help="查看免费额度适用范围、收费原因和结果保存位置。"
+          onClick={onDetails}>为什么收费？</button>
+      </div>
+      <p className="rt-billing-rule">{accountNote}{rule}</p>
+      {surcharges.length > 0 && (
+        <ul className="rt-billing-lines" aria-label="附加费用">
+          {surcharges.map((line, index) => (
+            <li key={`${line.label}-${index}`}>
+              <span>{priceLabel(line.label)}</span>
+              <b>{formatCount(line.totalAnlas)} Anlas</b>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+export function RetouchSubmit({ editor, submission, guardrail, preview, account = null }: {
   editor: RetouchEditor
   submission: ReturnType<typeof useRetouchSubmission>
   guardrail: boolean
   preview: boolean
+  account?: AccountState | null
 }) {
   const [details, setDetails] = useState(false)
   const { estimate, quoteError, retry, disabled, submit, busy, error } = submission
@@ -228,20 +297,22 @@ export function RetouchSubmit({ editor, submission, guardrail, preview }: {
             disabled={!estimate} onClick={() => setDetails(true)}>费用明细 <ChevronRight /></button>
         </div>
       )}
+      <RetouchBillingStatus draft={draft} estimate={estimate} account={account} preview={preview}
+        paid={paid} freeCount={freeCount} onDetails={() => setDetails(true)} />
       <p className={guardrail ? 'muted-caption' : 'rt-amber'}>
         {guardrail ? <ShieldCheck /> : <ShieldOff />}{summary} · {guardrail ? '扣费保护已开' : '提交即执行'}
       </p>
       <fieldset className="rt-billing-choice" disabled={busy}>
         <legend>计费方式</legend>
-        <label className="checkbox-row">
+        <label className={`checkbox-row ${!paid ? 'is-selected' : ''}`}>
           <input type="radio" name="retouch-billing" checked={!paid}
             onChange={() => editor.setBillingMode('free')} />
-          优先使用免费电量
+          <span><b>免费优先</b><small>优先使用免费电量</small><small>无免费额度时不提交</small></span>
         </label>
-        <label className="checkbox-row">
+        <label className={`checkbox-row ${paid ? 'is-selected' : ''}`}>
           <input type="radio" name="retouch-billing" checked={paid}
             onChange={() => editor.setBillingMode('paid')} />
-          手动使用付费点数
+          <span><b>手动付费</b><small>手动使用付费点数</small><small>确认后使用 Anlas</small></span>
         </label>
       </fieldset>
       {!paidChoiceRequired && paid && <p className="subtle-note">已选择付费点数，提交前仍会显示 Anlas 明细。</p>}
@@ -258,8 +329,12 @@ export function RetouchSubmit({ editor, submission, guardrail, preview }: {
           <div className="dialog-scroll">
             <strong>{summary}</strong>
             {estimate ? <CostBreakdown estimate={estimate} /> : <p>{issue || quoteError || '重新预估中…'}</p>}
-            <p className="subtle-note">免费电量只减免符合 Opus 条件的基础生成费，其他项目继续使用 Anlas。实际扣费和返回数量以 NovelAI 为准。Antigravity 的额度另计。</p>
-            <p className="subtle-note">收到的结果保存在微调历史中，选中满意的版本后可加入主图库。</p>
+            <section className="rt-price-explanation">
+              <h3>免费额度适用范围</h3>
+              <p>只有有效 Opus 账户的生成类工具，单张且不超过 1,048,576 像素、28 步时，基础生成费才会使用免费电量。导演工具、高清放大、超规格、多人批量和附加项目仍按 NovelAI 规则计费。</p>
+              <p>当前报价和实际扣费以 NovelAI 为准。Antigravity 的分析额度单独计算。</p>
+            </section>
+            <p className="subtle-note">提交后状态会固定显示在工作台顶部，完成的图片会自动保存到“微调历史”，可从提示中的按钮立即查看。</p>
           </div>
         </StudioDialog>
       )}
